@@ -1,0 +1,27 @@
+{"case":"asin_column_limit0","query":"SELECT asin(note) FROM sensors LIMIT 0","columns":[{"name":"asin(note)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"asin_numeric_string","query":"SELECT asin('0.5') FROM sensors LIMIT 1","columns":[{"name":"asin('0.5')","type":"DOUBLE"}],"dataset":[[0.5235987755982989]],"count":1}
+{"case":"asin_invalid_string","query":"SELECT asin('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"asin_invalid_char","query":"SELECT asin('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> DOUBLE]","position":0}
+{"case":"asin_varchar_error","query":"SELECT asin(tag) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"asin_domain_or_integer","query":"SELECT asin('2') FROM sensors LIMIT 1","columns":[{"name":"asin('2')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"asin_nan","query":"SELECT asin('NaN') FROM sensors LIMIT 1","columns":[{"name":"asin('NaN')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"asin_qualified_null","query":"SELECT s.id, asin(s.note) FROM sensors AS s WHERE s.id=2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"asin(s.note)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"asin_qualified_where_error","query":"SELECT s.id FROM sensors AS s WHERE asin(s.note)>0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"acos_column_limit0","query":"SELECT acos(note) FROM sensors LIMIT 0","columns":[{"name":"acos(note)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"acos_numeric_string","query":"SELECT acos('0.5') FROM sensors LIMIT 1","columns":[{"name":"acos('0.5')","type":"DOUBLE"}],"dataset":[[1.0471975511965979]],"count":1}
+{"case":"acos_invalid_string","query":"SELECT acos('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"acos_invalid_char","query":"SELECT acos('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> DOUBLE]","position":0}
+{"case":"acos_varchar_error","query":"SELECT acos(tag) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"acos_domain_or_integer","query":"SELECT acos('2') FROM sensors LIMIT 1","columns":[{"name":"acos('2')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"acos_nan","query":"SELECT acos('NaN') FROM sensors LIMIT 1","columns":[{"name":"acos('NaN')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"acos_qualified_null","query":"SELECT s.id, acos(s.note) FROM sensors AS s WHERE s.id=2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"acos(s.note)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"acos_qualified_where_error","query":"SELECT s.id FROM sensors AS s WHERE acos(s.note)>0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"atan_column_limit0","query":"SELECT atan(note) FROM sensors LIMIT 0","columns":[{"name":"atan(note)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"atan_numeric_string","query":"SELECT atan('0.5') FROM sensors LIMIT 1","columns":[{"name":"atan('0.5')","type":"DOUBLE"}],"dataset":[[0.4636476090008061]],"count":1}
+{"case":"atan_invalid_string","query":"SELECT atan('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"atan_invalid_char","query":"SELECT atan('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> DOUBLE]","position":0}
+{"case":"atan_varchar_error","query":"SELECT atan(tag) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"atan_domain_or_integer","query":"SELECT atan('2') FROM sensors LIMIT 1","columns":[{"name":"atan('2')","type":"DOUBLE"}],"dataset":[[1.1071487177940904]],"count":1}
+{"case":"atan_nan","query":"SELECT atan('NaN') FROM sensors LIMIT 1","columns":[{"name":"atan('NaN')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"atan_qualified_null","query":"SELECT s.id, atan(s.note) FROM sensors AS s WHERE s.id=2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"atan(s.note)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"atan_qualified_where_error","query":"SELECT s.id FROM sensors AS s WHERE atan(s.note)>0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}

@@ -1,0 +1,36 @@
+{"case":"degrees_column_limit0","query":"SELECT degrees(note) FROM sensors LIMIT 0","columns":[{"name":"degrees(note)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"degrees_numeric_string","query":"SELECT degrees('0.5') FROM sensors LIMIT 1","columns":[{"name":"degrees('0.5')","type":"DOUBLE"}],"dataset":[[28.64788975654116]],"count":1}
+{"case":"degrees_invalid_string","query":"SELECT degrees('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"degrees_invalid_char_literal","query":"SELECT degrees('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> DOUBLE]","position":0}
+{"case":"degrees_string_column_error","query":"SELECT degrees(note) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"degrees_varchar_column_error","query":"SELECT degrees(tag) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"degrees_char_column_limit0","query":"SELECT degrees(ch) FROM sensors LIMIT 0","columns":[{"name":"degrees(ch)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"degrees_char_column_error","query":"SELECT degrees(ch) FROM sensors LIMIT 1","error":"inconvertible value: A [CHAR -> DOUBLE]","position":0}
+{"case":"degrees_nan","query":"SELECT degrees('NaN') FROM sensors LIMIT 1","columns":[{"name":"degrees('NaN')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"degrees_infinity","query":"SELECT degrees('Infinity') FROM sensors LIMIT 1","columns":[{"name":"degrees('Infinity')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"degrees_qualified_null","query":"SELECT s.id, degrees(s.note) FROM sensors AS s WHERE s.id=2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"degrees(s.note)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"degrees_qualified_where_error","query":"SELECT s.id FROM sensors AS s WHERE degrees(s.note)>0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"radians_column_limit0","query":"SELECT radians(note) FROM sensors LIMIT 0","columns":[{"name":"radians(note)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"radians_numeric_string","query":"SELECT radians('0.5') FROM sensors LIMIT 1","columns":[{"name":"radians('0.5')","type":"DOUBLE"}],"dataset":[[0.008726646259971648]],"count":1}
+{"case":"radians_invalid_string","query":"SELECT radians('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"radians_invalid_char_literal","query":"SELECT radians('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> DOUBLE]","position":0}
+{"case":"radians_string_column_error","query":"SELECT radians(note) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"radians_varchar_column_error","query":"SELECT radians(tag) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"radians_char_column_limit0","query":"SELECT radians(ch) FROM sensors LIMIT 0","columns":[{"name":"radians(ch)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"radians_char_column_error","query":"SELECT radians(ch) FROM sensors LIMIT 1","error":"inconvertible value: A [CHAR -> DOUBLE]","position":0}
+{"case":"radians_nan","query":"SELECT radians('NaN') FROM sensors LIMIT 1","columns":[{"name":"radians('NaN')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"radians_infinity","query":"SELECT radians('Infinity') FROM sensors LIMIT 1","columns":[{"name":"radians('Infinity')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"radians_qualified_null","query":"SELECT s.id, radians(s.note) FROM sensors AS s WHERE s.id=2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"radians(s.note)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"radians_qualified_where_error","query":"SELECT s.id FROM sensors AS s WHERE radians(s.note)>0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"cot_column_limit0","query":"SELECT cot(note) FROM sensors LIMIT 0","columns":[{"name":"cot(note)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"cot_numeric_string","query":"SELECT cot('0.5') FROM sensors LIMIT 1","columns":[{"name":"cot('0.5')","type":"DOUBLE"}],"dataset":[[1.830487721712452]],"count":1}
+{"case":"cot_invalid_string","query":"SELECT cot('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"cot_invalid_char_literal","query":"SELECT cot('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> DOUBLE]","position":0}
+{"case":"cot_string_column_error","query":"SELECT cot(note) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"cot_varchar_column_error","query":"SELECT cot(tag) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"cot_char_column_limit0","query":"SELECT cot(ch) FROM sensors LIMIT 0","columns":[{"name":"cot(ch)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"cot_char_column_error","query":"SELECT cot(ch) FROM sensors LIMIT 1","error":"inconvertible value: A [CHAR -> DOUBLE]","position":0}
+{"case":"cot_nan","query":"SELECT cot('NaN') FROM sensors LIMIT 1","columns":[{"name":"cot('NaN')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"cot_infinity","query":"SELECT cot('Infinity') FROM sensors LIMIT 1","columns":[{"name":"cot('Infinity')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"cot_qualified_null","query":"SELECT s.id, cot(s.note) FROM sensors AS s WHERE s.id=2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"cot(s.note)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"cot_qualified_where_error","query":"SELECT s.id FROM sensors AS s WHERE cot(s.note)>0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}

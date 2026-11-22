@@ -1,0 +1,11 @@
+eq_date_column	SELECT ts FROM sensors WHERE ts::date = day ORDER BY ts
+timestamp_comparison	SELECT ts FROM sensors WHERE day::timestamp <= ts ORDER BY ts
+cast_date_column	SELECT ts FROM sensors WHERE CAST(ts AS DATE) = day ORDER BY ts
+qualified_cast_date	SELECT ts FROM sensors s WHERE s.ts::date = s.day ORDER BY s.ts
+qualified_cast_comparison	SELECT ts FROM sensors AS s WHERE CAST(s.ts AS DATE) >= s.day ORDER BY s.ts
+boolean_expression	SELECT ts FROM sensors WHERE (ts::date = day OR id = 1) ORDER BY ts
+limit_zero	SELECT ts FROM sensors WHERE ts::date = day LIMIT 0
+invalid_cast_date_limit0	SELECT ts FROM sensors WHERE CAST(ts AS DATE) = 'bad' LIMIT 0
+invalid_cast_infix_date_limit0	SELECT ts FROM sensors WHERE ts::date = 'bad' LIMIT 0
+invalid_qualified_cast_date_limit0	SELECT ts FROM sensors s WHERE CAST(s.ts AS DATE) = 'bad' LIMIT 0
+invalid_cast_timestamp_limit0	SELECT ts FROM sensors WHERE CAST(ts AS TIMESTAMP) = 'bad' LIMIT 0

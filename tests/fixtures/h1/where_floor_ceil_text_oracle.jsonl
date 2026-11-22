@@ -1,0 +1,26 @@
+{"case":"floor_string_column_limit0","query":"SELECT floor(note) FROM sensors LIMIT 0","columns":[{"name":"floor(note)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"floor_numeric_string_literal","query":"SELECT floor('2.5') FROM sensors LIMIT 1","columns":[{"name":"floor('2.5')","type":"DOUBLE"}],"dataset":[[2.0]],"count":1}
+{"case":"floor_char_literal","query":"SELECT floor('2') FROM sensors LIMIT 1","columns":[{"name":"floor('2')","type":"FLOAT"}],"dataset":[[2.0]],"count":1}
+{"case":"floor_invalid_string_literal","query":"SELECT floor('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"floor_invalid_char_literal","query":"SELECT floor('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> FLOAT]","position":0}
+{"case":"floor_string_column_error","query":"SELECT floor(note) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"floor_varchar_column_error","query":"SELECT floor(tag) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"floor_qualified_null","query":"SELECT s.id, floor(s.note) FROM sensors AS s WHERE s.id = 2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"floor(s.note)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"floor_qualified_where_limit0","query":"SELECT s.id FROM sensors AS s WHERE floor(s.note) > 0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"floor_nan","query":"SELECT floor('NaN') FROM sensors LIMIT 1","columns":[{"name":"floor('NaN')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"floor_null","query":"SELECT floor(NULL) FROM sensors LIMIT 1","columns":[{"name":"floor(NULL)","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"ceil_string_column_limit0","query":"SELECT ceil(note) FROM sensors LIMIT 0","columns":[{"name":"ceil(note)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"ceil_numeric_string_literal","query":"SELECT ceil('2.5') FROM sensors LIMIT 1","columns":[{"name":"ceil('2.5')","type":"DOUBLE"}],"dataset":[[3.0]],"count":1}
+{"case":"ceil_char_literal","query":"SELECT ceil('2') FROM sensors LIMIT 1","columns":[{"name":"ceil('2')","type":"FLOAT"}],"dataset":[[2.0]],"count":1}
+{"case":"ceil_invalid_string_literal","query":"SELECT ceil('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"ceil_invalid_char_literal","query":"SELECT ceil('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> FLOAT]","position":0}
+{"case":"ceil_string_column_error","query":"SELECT ceil(note) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"ceil_varchar_column_error","query":"SELECT ceil(tag) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"ceil_qualified_null","query":"SELECT s.id, ceil(s.note) FROM sensors AS s WHERE s.id = 2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"ceil(s.note)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"ceil_qualified_where_limit0","query":"SELECT s.id FROM sensors AS s WHERE ceil(s.note) > 0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"ceil_nan","query":"SELECT ceil('NaN') FROM sensors LIMIT 1","columns":[{"name":"ceil('NaN')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"ceil_null","query":"SELECT ceil(NULL) FROM sensors LIMIT 1","columns":[{"name":"ceil(NULL)","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"floor_char_column_limit0","query":"SELECT floor(ch) FROM sensors LIMIT 0","columns":[{"name":"floor(ch)","type":"FLOAT"}],"dataset":[],"count":0}
+{"case":"floor_char_column_error","query":"SELECT floor(ch) FROM sensors","error":"inconvertible value: A [CHAR -> FLOAT]","position":0}
+{"case":"ceil_char_column_limit0","query":"SELECT ceil(ch) FROM sensors LIMIT 0","columns":[{"name":"ceil(ch)","type":"FLOAT"}],"dataset":[],"count":0}
+{"case":"ceil_char_column_error","query":"SELECT ceil(ch) FROM sensors","error":"inconvertible value: A [CHAR -> FLOAT]","position":0}

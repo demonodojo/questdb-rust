@@ -1,0 +1,6 @@
+{"case":"numeric_string_valid","query":"SELECT id FROM sensors WHERE id = '1' ORDER BY ts","columns":[{"name":"id","type":"LONG"}],"timestamp":-1,"dataset":[[1]],"count":1}
+{"case":"numeric_char_valid","query":"SELECT id FROM sensors WHERE id = 'a' LIMIT 0","columns":[{"name":"id","type":"LONG"}],"timestamp":-1,"dataset":[],"count":0}
+{"case":"eq_invalid_string_limit0","query":"SELECT id FROM sensors WHERE id = 'bad' LIMIT 0","error":"inconvertible value: `bad` [STRING -> LONG]","position":0}
+{"case":"neq_invalid_string_limit0","query":"SELECT id FROM sensors WHERE id <> 'bad' LIMIT 0","error":"inconvertible value: `bad` [STRING -> LONG]","position":0}
+{"case":"qualified_invalid_string_limit0","query":"SELECT s.id FROM sensors s WHERE s.id = '1x' LIMIT 0","error":"inconvertible value: `1x` [STRING -> LONG]","position":0}
+{"case":"cast_invalid_string_limit0","query":"SELECT s.id FROM sensors s WHERE CAST(s.id AS LONG) = 'bad' LIMIT 0","error":"inconvertible value: `bad` [STRING -> LONG]","position":0}

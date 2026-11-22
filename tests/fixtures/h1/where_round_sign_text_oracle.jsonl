@@ -1,0 +1,18 @@
+{"case":"round_sign_text_0","query":"SELECT round(note) FROM sensors LIMIT 0","columns":[{"name":"round(note)","type":"DOUBLE"}],"timestamp":-1,"dataset":[],"count":0}
+{"case":"round_sign_text_1","query":"SELECT sign(note) FROM sensors LIMIT 0","columns":[{"name":"sign(note)","type":"DOUBLE"}],"timestamp":-1,"dataset":[],"count":0}
+{"case":"round_sign_text_2","query":"SELECT round('2.5') FROM sensors LIMIT 1","columns":[{"name":"round('2.5')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[3.0]],"count":1}
+{"case":"round_sign_text_3","query":"SELECT sign('2.5') FROM sensors LIMIT 1","columns":[{"name":"sign('2.5')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[1.0]],"count":1}
+{"case":"round_sign_text_4","query":"SELECT sign('2') FROM sensors LIMIT 1","columns":[{"name":"sign('2')","type":"SHORT"}],"timestamp":-1,"dataset":[[1]],"count":1}
+{"case":"round_sign_text_5","query":"SELECT round('NaN') FROM sensors LIMIT 1","columns":[{"name":"round('NaN')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[null]],"count":1}
+{"case":"round_sign_text_6","query":"SELECT sign('NaN') FROM sensors LIMIT 1","columns":[{"name":"sign('NaN')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[null]],"count":1}
+{"case":"round_sign_text_7","query":"SELECT s.id, round(s.note), sign(s.note) FROM sensors AS s WHERE s.id = 2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"round(s.note)","type":"DOUBLE"},{"name":"sign(s.note)","type":"DOUBLE"}],"timestamp":-1,"dataset":[[2,null,null]],"count":1}
+{"case":"round_sign_text_8","query":"SELECT round(note) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"round_sign_text_9","query":"SELECT sign(note) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"round_sign_text_10","query":"SELECT round('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"round_sign_text_11","query":"SELECT sign('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"round_sign_text_12","query":"SELECT round('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> DOUBLE]","position":0}
+{"case":"round_sign_text_13","query":"SELECT sign('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> SHORT]","position":0}
+{"case":"round_sign_text_14","query":"SELECT s.id FROM sensors s WHERE round(s.note) > 0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"round_sign_text_15","query":"SELECT s.id FROM sensors s WHERE sign(s.note) > 0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"round_sign_text_16","query":"SELECT round(tag) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"round_sign_text_17","query":"SELECT sign(tag) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}

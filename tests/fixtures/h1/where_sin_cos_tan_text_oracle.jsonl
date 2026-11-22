@@ -1,0 +1,33 @@
+{"case":"sin_column_limit0","query":"SELECT sin(note) FROM sensors LIMIT 0","columns":[{"name":"sin(note)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"sin_numeric_string","query":"SELECT sin('0.5') FROM sensors LIMIT 1","columns":[{"name":"sin('0.5')","type":"DOUBLE"}],"dataset":[[0.479425538604203]],"count":1}
+{"case":"sin_invalid_string","query":"SELECT sin('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"sin_invalid_char_literal","query":"SELECT sin('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> DOUBLE]","position":0}
+{"case":"sin_string_column_error","query":"SELECT sin(note) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"sin_varchar_column_error","query":"SELECT sin(tag) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"sin_char_column_limit0","query":"SELECT sin(ch) FROM sensors LIMIT 0","columns":[{"name":"sin(ch)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"sin_char_column_error","query":"SELECT sin(ch) FROM sensors LIMIT 1","error":"inconvertible value: A [CHAR -> DOUBLE]","position":0}
+{"case":"sin_nan","query":"SELECT sin('NaN') FROM sensors LIMIT 1","columns":[{"name":"sin('NaN')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"sin_qualified_null","query":"SELECT s.id, sin(s.note) FROM sensors AS s WHERE s.id=2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"sin(s.note)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"sin_qualified_where_error","query":"SELECT s.id FROM sensors AS s WHERE sin(s.note)>0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"cos_column_limit0","query":"SELECT cos(note) FROM sensors LIMIT 0","columns":[{"name":"cos(note)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"cos_numeric_string","query":"SELECT cos('0.5') FROM sensors LIMIT 1","columns":[{"name":"cos('0.5')","type":"DOUBLE"}],"dataset":[[0.8775825618903728]],"count":1}
+{"case":"cos_invalid_string","query":"SELECT cos('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"cos_invalid_char_literal","query":"SELECT cos('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> DOUBLE]","position":0}
+{"case":"cos_string_column_error","query":"SELECT cos(note) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"cos_varchar_column_error","query":"SELECT cos(tag) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"cos_char_column_limit0","query":"SELECT cos(ch) FROM sensors LIMIT 0","columns":[{"name":"cos(ch)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"cos_char_column_error","query":"SELECT cos(ch) FROM sensors LIMIT 1","error":"inconvertible value: A [CHAR -> DOUBLE]","position":0}
+{"case":"cos_nan","query":"SELECT cos('NaN') FROM sensors LIMIT 1","columns":[{"name":"cos('NaN')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"cos_qualified_null","query":"SELECT s.id, cos(s.note) FROM sensors AS s WHERE s.id=2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"cos(s.note)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"cos_qualified_where_error","query":"SELECT s.id FROM sensors AS s WHERE cos(s.note)>0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"tan_column_limit0","query":"SELECT tan(note) FROM sensors LIMIT 0","columns":[{"name":"tan(note)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"tan_numeric_string","query":"SELECT tan('0.5') FROM sensors LIMIT 1","columns":[{"name":"tan('0.5')","type":"DOUBLE"}],"dataset":[[0.5463024898437905]],"count":1}
+{"case":"tan_invalid_string","query":"SELECT tan('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"tan_invalid_char_literal","query":"SELECT tan('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> DOUBLE]","position":0}
+{"case":"tan_string_column_error","query":"SELECT tan(note) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"tan_varchar_column_error","query":"SELECT tan(tag) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"tan_char_column_limit0","query":"SELECT tan(ch) FROM sensors LIMIT 0","columns":[{"name":"tan(ch)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"tan_char_column_error","query":"SELECT tan(ch) FROM sensors LIMIT 1","error":"inconvertible value: A [CHAR -> DOUBLE]","position":0}
+{"case":"tan_nan","query":"SELECT tan('NaN') FROM sensors LIMIT 1","columns":[{"name":"tan('NaN')","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"tan_qualified_null","query":"SELECT s.id, tan(s.note) FROM sensors AS s WHERE s.id=2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"tan(s.note)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"tan_qualified_where_error","query":"SELECT s.id FROM sensors AS s WHERE tan(s.note)>0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}

@@ -1,0 +1,7 @@
+{"case":"sqrt_text_0","query":"SELECT sqrt(note) FROM sensors LIMIT 0","columns":[{"name":"sqrt(note)","type":"DOUBLE"}],"timestamp":-1,"dataset":[],"count":0}
+{"case":"sqrt_text_1","query":"SELECT sqrt('2.5') FROM sensors LIMIT 1","columns":[{"name":"sqrt('2.5')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[1.5811388300841898]],"count":1}
+{"case":"sqrt_text_2","query":"SELECT sqrt('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"sqrt_text_3","query":"SELECT s.id FROM sensors s WHERE sqrt(s.note) > 0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"sqrt_text_4","query":"SELECT sqrt(tag) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"sqrt_text_5","query":"SELECT sqrt('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> DOUBLE]","position":0}
+{"case":"sqrt_text_null_alias","query":"SELECT s.id, sqrt(s.note) FROM sensors AS s WHERE s.id = 2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"sqrt(s.note)","type":"DOUBLE"}],"timestamp":-1,"dataset":[[2,null]],"count":1}

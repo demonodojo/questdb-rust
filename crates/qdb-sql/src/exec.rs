@@ -135,6 +135,20 @@ fn expand_symbol_cursor(
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
     });
     let cast_suffix_start = cast_to_symbol.then_some(cast_suffix_candidate).flatten();
+    let projection_cursor = projection_cursor_lhs(sql, &lower, in_marker);
+    let is_projection_cursor = projection_cursor.is_some();
+    let cursor_lhs = filter_cursor_lhs(sql, &lower, in_marker).or(projection_cursor.clone());
+    let scalar_cursor_lhs = cursor_lhs.as_ref().is_some_and(|(expression, _)| {
+        expression
+            .bytes()
+            .any(|byte| !(byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.'))
+            && !cast_to_symbol
+            && cast_suffix_candidate.is_none()
+            && !expression
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("make_geohash(")
+    });
     let mut parseable = sql.to_string();
     while let Some((_, parse_open, _)) = find_in_cursor_subquery(&parseable.to_ascii_lowercase()) {
         let Some(parse_end) = matching_sql_paren(&parseable, parse_open) else {
@@ -142,7 +156,10 @@ fn expand_symbol_cursor(
         };
         parseable.replace_range(parse_open..=parse_end, "(NULL)");
     }
-    let outer = if cast_suffix_candidate.is_some() && !cast_to_symbol {
+    let outer = if is_projection_cursor
+        || (cast_suffix_candidate.is_some() && !cast_to_symbol)
+        || scalar_cursor_lhs
+    {
         parse_query(&cursor_outer_source_sql(sql, &lower)?)?
     } else {
         parse_query(&parseable)?
@@ -172,14 +189,20 @@ fn expand_symbol_cursor(
     } else {
         None
     };
-    let lhs = if cast_to_symbol {
-        cast_base.unwrap_or("")
+    let lhs = if scalar_cursor_lhs {
+        cursor_lhs
+            .clone()
+            .map(|(expression, _)| expression)
+            .unwrap_or_default()
+    } else if cast_to_symbol {
+        cast_base.unwrap_or("").to_string()
     } else {
         lhs_prefix
             .trim_end()
             .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
             .next()
             .unwrap_or("")
+            .to_string()
     };
     if lhs.is_empty() {
         if let Some((FilterOperand::Projection(expression), position)) =
@@ -198,12 +221,34 @@ fn expand_symbol_cursor(
         }
         return Err(Error::at("constant expected", start));
     }
-    let lhs_index = in_list_column_index(&outer_table, lhs).or_else(|| {
+    let lhs_index = in_list_column_index(&outer_table, &lhs).or_else(|| {
         lhs.rsplit('.')
             .next()
             .and_then(|bare| outer_table.column_index(bare))
     });
+    // Infer the type of non-column scalar operands before rejecting their
+    // unsupported CURSOR comparison, matching QuestDB's validation order.
+    let scalar_lhs_tag = if scalar_cursor_lhs && cast_projection.is_none() {
+        cursor_lhs.clone().and_then(|(expression, _)| {
+            let expression = strip_expression_column_qualifiers(&expression);
+            let query = parse_query(&format!("SELECT {expression} FROM {}", outer.table)).ok()?;
+            let projection = match query.columns {
+                SelectList::Projection(projections) => projections.items.into_iter().next()?,
+                SelectList::Columns(columns) => Proj::Column(columns.into_iter().next()?.name),
+                _ => return None,
+            };
+            select_operand_tag(
+                &outer_table,
+                &FilterOperand::Projection(Box::new(projection)),
+            )
+            .ok()
+        })
+    } else {
+        None
+    };
     let lhs_tag = if let Some((tag, _)) = cast_projection {
+        tag
+    } else if let Some(tag) = scalar_lhs_tag {
         tag
     } else if let Some(lhs_index) = lhs_index {
         outer_table.meta.columns[lhs_index].tag
@@ -213,9 +258,28 @@ fn expand_symbol_cursor(
         }
         return Err(Error::at(
             format!("Invalid column: {lhs}"),
-            lhs_prefix.rfind(lhs).unwrap_or(in_marker - lhs.len()),
+            lhs_prefix.rfind(&lhs).unwrap_or(in_marker - lhs.len()),
         ));
     };
+    if scalar_cursor_lhs
+        && !matches!(
+            lhs_tag,
+            qdb_types::TAG_BOOLEAN
+                | qdb_types::TAG_BYTE
+                | qdb_types::TAG_SHORT
+                | qdb_types::TAG_INT
+                | qdb_types::TAG_LONG
+                | qdb_types::TAG_FLOAT
+                | qdb_types::TAG_DOUBLE
+                | qdb_types::TAG_DATE
+                | qdb_types::TAG_TIMESTAMP
+        )
+    {
+        if let Some(error) = later_cursor_error(&outer_table, data_dir, sql, &lower, end + 1) {
+            return Err(error);
+        }
+        return Err(Error::at("constant expected", start));
+    }
     let symbol_cast_source = (cast_to_symbol || cast_projection.is_some())
         && matches!(
             lhs_tag,
@@ -266,7 +330,11 @@ fn expand_symbol_cursor(
         } else {
             start
         };
-        return Err(Error::at(message, position));
+        let current_error = Error::at(message, position);
+        if let Some(error) = later_cursor_error(&outer_table, data_dir, sql, &lower, end + 1) {
+            return Err(error);
+        }
+        return Err(current_error);
     }
     let numeric_symbol_cast = (cast_to_symbol || cast_projection.is_some())
         && matches!(
@@ -307,7 +375,7 @@ fn expand_symbol_cursor(
     let negated = lower[..in_marker].trim_end().ends_with(" not");
     if members.is_empty() {
         let left_start = cast_projection.map_or_else(
-            || lhs_prefix.rfind(lhs).unwrap_or(in_marker - lhs.len()),
+            || lhs_prefix.rfind(&lhs).unwrap_or(in_marker - lhs.len()),
             |(_, position)| position,
         );
         let mut expanded = sql.to_string();
@@ -463,12 +531,86 @@ fn projection_cursor_lhs(sql: &str, lower: &str, in_marker: usize) -> Option<(St
             expression_end -= 1;
         }
     }
+    let bytes = sql.as_bytes();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut index = item_start;
+    while index < in_marker {
+        if bytes[index] == b'\'' {
+            if quoted && bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+                continue;
+            }
+            quoted = !quoted;
+        } else if !quoted {
+            match bytes[index] {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    let target_depth = depth;
     let mut expression_start = item_start;
-    while expression_start < expression_end
-        && (sql.as_bytes()[expression_start].is_ascii_whitespace()
-            || sql.as_bytes()[expression_start] == b'(')
-    {
-        expression_start += 1;
+    depth = 0;
+    quoted = false;
+    index = item_start;
+    while index < in_marker {
+        if bytes[index] == b'\'' {
+            if quoted && bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+                continue;
+            }
+            quoted = !quoted;
+            index += 1;
+            continue;
+        }
+        if quoted {
+            index += 1;
+            continue;
+        }
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == target_depth {
+            for keyword in [b"and".as_slice(), b"or".as_slice()] {
+                let end = index + keyword.len();
+                if bytes
+                    .get(index..end)
+                    .is_some_and(|word| word.eq_ignore_ascii_case(keyword))
+                    && (index == item_start
+                        || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_'))
+                    && bytes
+                        .get(end)
+                        .is_some_and(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
+                {
+                    expression_start = end;
+                    break;
+                }
+            }
+        }
+        index += 1;
+    }
+    loop {
+        while expression_start < expression_end
+            && (bytes[expression_start].is_ascii_whitespace() || bytes[expression_start] == b'(')
+        {
+            expression_start += 1;
+        }
+        if bytes
+            .get(expression_start..expression_start + 3)
+            .is_some_and(|word| word.eq_ignore_ascii_case(b"not"))
+            && bytes
+                .get(expression_start + 3)
+                .is_some_and(u8::is_ascii_whitespace)
+        {
+            expression_start += 3;
+        } else {
+            break;
+        }
     }
     let expression = sql
         .get(expression_start..expression_end)?
@@ -894,6 +1036,149 @@ fn filter_cursor_lhs_start(sql: &str, lower: &str, in_marker: usize) -> Option<u
         }
     }
     Some(lhs_start)
+}
+
+fn later_cursor_error(
+    table: &Table,
+    data_dir: &Path,
+    sql: &str,
+    lower: &str,
+    mut search_from: usize,
+) -> Option<Error> {
+    let mut last_invalid = None;
+    while search_from < lower.len() {
+        let Some((in_marker, open, cursor_start)) = find_in_cursor_subquery(&lower[search_from..])
+        else {
+            break;
+        };
+        let in_marker = search_from + in_marker;
+        let open = search_from + open;
+        let cursor_start = search_from + cursor_start;
+        let Some(end) = matching_sql_paren(sql, open) else {
+            break;
+        };
+        if let Some((expression, _)) = filter_cursor_lhs(sql, lower, in_marker)
+            .or_else(|| projection_cursor_lhs(sql, lower, in_marker))
+        {
+            let cast_to_symbol = expression
+                .trim_end()
+                .to_ascii_lowercase()
+                .ends_with("::symbol");
+            let source_expression = if cast_to_symbol {
+                expression[..expression.len() - "::symbol".len()].trim_end()
+            } else {
+                expression.as_str()
+            };
+            let source_expression = strip_expression_column_qualifiers(source_expression);
+            let simple_column = source_expression
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.');
+            let source_tag = if simple_column {
+                source_expression
+                    .rsplit('.')
+                    .next()
+                    .and_then(|name| table.column_index(name))
+                    .map(|index| table.meta.columns[index].tag)
+            } else {
+                let query =
+                    parse_query(&format!("SELECT {source_expression} FROM {}", table.name)).ok();
+                query.and_then(|query| {
+                    let projection = match query.columns {
+                        SelectList::Projection(projections) => {
+                            projections.items.into_iter().next()?
+                        }
+                        SelectList::Columns(columns) => {
+                            Proj::Column(columns.into_iter().next()?.name)
+                        }
+                        _ => return None,
+                    };
+                    select_operand_tag(table, &FilterOperand::Projection(Box::new(projection))).ok()
+                })
+            };
+            let lhs_tag = if cast_to_symbol {
+                Some(qdb_types::TAG_SYMBOL)
+            } else {
+                source_tag
+            };
+            if let Some(lhs_tag) = lhs_tag {
+                if lhs_tag == qdb_types::TAG_SYMBOL {
+                    let member_tag =
+                        cursor_first_column_tag(data_dir, &sql[cursor_start..end]).ok();
+                    if !matches!(
+                        member_tag,
+                        Some(
+                            qdb_types::TAG_STRING | qdb_types::TAG_SYMBOL | qdb_types::TAG_VARCHAR
+                        )
+                    ) {
+                        let member_type = member_tag.map(qdb_types::type_name).unwrap_or("CURSOR");
+                        last_invalid = Some(Error::at(
+                            format!(
+                                "supported column types are VARCHAR, SYMBOL and STRING, found: {}",
+                                member_type
+                            ),
+                            in_marker,
+                        ));
+                    }
+                } else {
+                    last_invalid = Some(cursor_operand_error(
+                        data_dir,
+                        sql,
+                        lhs_tag,
+                        in_marker,
+                        cursor_start,
+                        end,
+                    ));
+                }
+            }
+        }
+        search_from = end + 1;
+    }
+    last_invalid
+}
+
+fn cursor_operand_error(
+    data_dir: &Path,
+    sql: &str,
+    lhs_tag: i32,
+    in_marker: usize,
+    start: usize,
+    end: usize,
+) -> Error {
+    let (message, position) = match lhs_tag {
+        qdb_types::TAG_BOOLEAN => {
+            let member = cursor_first_column_tag(data_dir, &sql[start..end]).ok();
+            let member_type = if member == Some(qdb_types::TAG_BOOLEAN) {
+                "BOOLEAN"
+            } else {
+                "CURSOR"
+            };
+            (
+                format!("there is no matching operator `in` with the argument types: BOOLEAN in {member_type}"),
+                in_marker,
+            )
+        }
+        qdb_types::TAG_STRING | qdb_types::TAG_VARCHAR | qdb_types::TAG_CHAR => {
+            ("constant expected".to_string(), start)
+        }
+        qdb_types::TAG_LONG | qdb_types::TAG_INT | qdb_types::TAG_SHORT | qdb_types::TAG_BYTE => {
+            ("cannot compare LONG with type CURSOR".to_string(), start)
+        }
+        qdb_types::TAG_FLOAT | qdb_types::TAG_DOUBLE => {
+            ("cannot compare DOUBLE with type CURSOR".to_string(), start)
+        }
+        qdb_types::TAG_DATE | qdb_types::TAG_TIMESTAMP => (
+            "cannot compare TIMESTAMP with type CURSOR".to_string(),
+            start,
+        ),
+        other => (
+            format!(
+                "cannot compare {} with type CURSOR",
+                qdb_types::type_name(other)
+            ),
+            in_marker,
+        ),
+    };
+    Error::at(message, position)
 }
 
 fn cursor_first_column_tag(data_dir: &Path, sql: &str) -> Result<i32, Error> {
@@ -1695,11 +1980,13 @@ fn execute_projection(table: &Table, query: &Query, items: &[Proj]) -> Result<Qu
             | ResolvedProj::Ilike { label, .. }
             | ResolvedProj::Like { label, .. }
             | ResolvedProj::Switch { label, .. }
+            | ResolvedProj::Case { label, .. }
             | ResolvedProj::Bar { label, .. }
             | ResolvedProj::TimestampSequence { label, .. }
             | ResolvedProj::StrPos { label, .. }
             | ResolvedProj::SplitPart { label, .. }
             | ResolvedProj::Pad { label, .. }
+            | ResolvedProj::PadNested { label, .. }
             | ResolvedProj::QuoteIdent { label, .. }
             | ResolvedProj::SizePretty { label, .. }
             | ResolvedProj::Abs { label, .. }
@@ -2317,6 +2604,12 @@ enum ResolvedProj {
         else_value: Option<Scalar>,
         result_tag: i32,
     },
+    Case {
+        label: String,
+        arms: Vec<ResolvedCaseArm>,
+        else_result: Option<ResolvedCaseValue>,
+        result_tag: i32,
+    },
     Bar {
         label: String,
         value: SqrtInput,
@@ -2345,6 +2638,13 @@ enum ResolvedProj {
     Pad {
         label: String,
         value: ResolvedArg,
+        width: CountArg,
+        fill: Option<ResolvedArg>,
+        from_right: bool,
+    },
+    PadNested {
+        label: String,
+        value: Box<ResolvedProj>,
         width: CountArg,
         fill: Option<ResolvedArg>,
         from_right: bool,
@@ -2787,6 +3087,8 @@ enum SqrtInput {
     Long(i64),
     Double(f64),
     Column { index: usize },
+    TextLiteral { text: String, tag: i32 },
+    TextColumn { index: usize, tag: i32 },
 }
 
 enum SinInput {
@@ -2801,6 +3103,8 @@ enum SignInput {
     Long(i64),
     Double(f64),
     Column { index: usize },
+    TextLiteral { text: String, tag: i32 },
+    TextColumn { index: usize, tag: i32 },
 }
 
 enum FloorInput {
@@ -2808,6 +3112,8 @@ enum FloorInput {
     Long(i64),
     Double(f64),
     Column { index: usize },
+    TextLiteral { text: String, tag: i32 },
+    TextColumn { index: usize, tag: i32 },
 }
 
 enum RoundInput {
@@ -2815,6 +3121,8 @@ enum RoundInput {
     Long(i64),
     Double(f64),
     Column { index: usize },
+    TextLiteral { text: String, tag: i32 },
+    TextColumn { index: usize, tag: i32 },
 }
 
 enum RoundScale {
@@ -2829,6 +3137,8 @@ enum AbsInput {
     Long(i64),
     Double(f64),
     Column { index: usize },
+    TextLiteral { text: String, tag: i32 },
+    TextColumn { index: usize, tag: i32 },
 }
 
 enum ReplaceMode {
@@ -2892,11 +3202,13 @@ impl ResolvedProj {
             | Self::Ilike { label, .. }
             | Self::Like { label, .. }
             | Self::Switch { label, .. }
+            | Self::Case { label, .. }
             | Self::Bar { label, .. }
             | Self::TimestampSequence { label, .. }
             | Self::StrPos { label, .. }
             | Self::SplitPart { label, .. }
             | Self::Pad { label, .. }
+            | Self::PadNested { label, .. }
             | Self::QuoteIdent { label, .. }
             | Self::SizePretty { label, .. }
             | Self::Abs { label, .. }
@@ -3096,6 +3408,7 @@ impl ResolvedProj {
             | Self::Ilike { .. }
             | Self::Like { .. } => qdb_types::TAG_BOOLEAN,
             Self::Switch { result_tag, .. } => *result_tag,
+            Self::Case { result_tag, .. } => *result_tag,
             Self::Bar { .. } => qdb_types::TAG_VARCHAR,
             Self::TimestampSequence { .. } => qdb_types::TAG_TIMESTAMP,
             Self::Netmask { .. } => qdb_types::TAG_IPV4,
@@ -3133,6 +3446,15 @@ enum ResolvedArg {
     Text(String),
     Null,
     Column { index: usize, tag: i32 },
+}
+
+struct ResolvedCaseArm {
+    condition: Filter,
+    result: ResolvedCaseValue,
+}
+
+enum ResolvedCaseValue {
+    Operand(FilterOperand),
 }
 
 enum CountArg {
@@ -5432,7 +5754,7 @@ fn resolve_ln(table: &Table, expr: &LnExpr) -> Result<ResolvedProj, Error> {
 }
 
 fn ln_input(table: &Table, arg: &ConcatArg) -> Result<SqrtInput, Error> {
-    match power_input(table, arg) {
+    match power_text_input(table, arg) {
         Ok(input) => Ok(input),
         Err(err) if err.message.starts_with("expression type mismatch") => {
             Err(match concat_arg_type(table, arg) {
@@ -5453,13 +5775,45 @@ fn resolve_power(table: &Table, expr: &PowerExpr) -> Result<ResolvedProj, Error>
             expr.args.len()
         )));
     }
-    let base = power_input(table, &expr.args[0])?;
-    let exponent = power_input(table, &expr.args[1])?;
+    let base = power_text_input(table, &expr.args[0])?;
+    let exponent = power_text_input(table, &expr.args[1])?;
     Ok(ResolvedProj::Power {
         label: expr.label.clone(),
         base,
         exponent,
     })
+}
+
+fn power_text_input(table: &Table, arg: &ConcatArg) -> Result<SqrtInput, Error> {
+    match arg {
+        ConcatArg::Literal(Scalar::Text(text)) => {
+            let tag = if text.encode_utf16().count() == 1 {
+                qdb_types::TAG_CHAR
+            } else {
+                qdb_types::TAG_STRING
+            };
+            numeric_text_value(text, tag, "DOUBLE").map_err(where_comparison_error)?;
+            Ok(SqrtInput::TextLiteral {
+                text: text.clone(),
+                tag,
+            })
+        }
+        ConcatArg::Column(column) => {
+            let Some(index) = table.column_index(column) else {
+                return Err(Error::new(format!("Invalid column: {column}")));
+            };
+            let tag = table.meta.columns[index].tag;
+            if matches!(
+                tag,
+                qdb_types::TAG_STRING | qdb_types::TAG_VARCHAR | qdb_types::TAG_CHAR
+            ) {
+                Ok(SqrtInput::TextColumn { index, tag })
+            } else {
+                power_input(table, arg)
+            }
+        }
+        _ => power_input(table, arg),
+    }
 }
 
 fn resolve_mid(table: &Table, expr: &MidExpr) -> Result<ResolvedProj, Error> {
@@ -5471,8 +5825,8 @@ fn resolve_mid(table: &Table, expr: &MidExpr) -> Result<ResolvedProj, Error> {
     }
     Ok(ResolvedProj::Mid {
         label: expr.label.clone(),
-        bid: power_input(table, &expr.args[0])?,
-        ask: power_input(table, &expr.args[1])?,
+        bid: power_text_input(table, &expr.args[0])?,
+        ask: power_text_input(table, &expr.args[1])?,
     })
 }
 
@@ -5496,8 +5850,8 @@ fn resolve_spread(table: &Table, expr: &SpreadExpr) -> Result<ResolvedProj, Erro
     }
     Ok(ResolvedProj::Spread {
         label: expr.label.clone(),
-        bid: power_input(table, &expr.args[0])?,
-        ask: power_input(table, &expr.args[1])?,
+        bid: power_text_input(table, &expr.args[0])?,
+        ask: power_text_input(table, &expr.args[1])?,
     })
 }
 
@@ -6376,10 +6730,10 @@ fn resolve_wmid(table: &Table, expr: &WmidExpr) -> Result<ResolvedProj, Error> {
     }
     Ok(ResolvedProj::Wmid {
         label: expr.label.clone(),
-        bid_size: power_input(table, &expr.args[0])?,
-        bid_price: power_input(table, &expr.args[1])?,
-        ask_price: power_input(table, &expr.args[2])?,
-        ask_size: power_input(table, &expr.args[3])?,
+        bid_size: power_text_input(table, &expr.args[0])?,
+        bid_price: power_text_input(table, &expr.args[1])?,
+        ask_price: power_text_input(table, &expr.args[2])?,
+        ask_size: power_text_input(table, &expr.args[3])?,
     })
 }
 
@@ -6422,8 +6776,8 @@ fn resolve_spread_bps(table: &Table, expr: &SpreadBpsExpr) -> Result<ResolvedPro
     }
     Ok(ResolvedProj::SpreadBps {
         label: expr.label.clone(),
-        bid: power_input(table, &expr.args[0])?,
-        ask: power_input(table, &expr.args[1])?,
+        bid: power_text_input(table, &expr.args[0])?,
+        ask: power_text_input(table, &expr.args[1])?,
     })
 }
 
@@ -7321,9 +7675,10 @@ fn resolve_real_arg(table: &Table, name: &str, args: &[ConcatArg]) -> Result<Sin
             match parse_questdb_f64(&ch.to_string()) {
                 Some(number) => SinInput::Number(number),
                 None => {
-                    return Err(Error::new(format!(
-                        "inconvertible value: {ch} [CHAR -> DOUBLE]"
-                    )));
+                    return Err(Error::at(
+                        format!("inconvertible value: {ch} [CHAR -> DOUBLE]"),
+                        0,
+                    ));
                 }
             }
         }
@@ -7366,9 +7721,12 @@ fn resolve_real_arg(table: &Table, name: &str, args: &[ConcatArg]) -> Result<Sin
 fn sin_text_error(text: &str) -> Error {
     if text.chars().count() == 1 {
         let ch = text.chars().next().unwrap_or('\u{0}');
-        Error::new(format!("inconvertible value: {ch} [CHAR -> DOUBLE]"))
+        Error::at(format!("inconvertible value: {ch} [CHAR -> DOUBLE]"), 0)
     } else {
-        Error::new(format!("inconvertible value: `{text}` [STRING -> DOUBLE]"))
+        Error::at(
+            format!("inconvertible value: `{text}` [STRING -> DOUBLE]"),
+            0,
+        )
     }
 }
 
@@ -7391,6 +7749,14 @@ fn sqrt_input(table: &Table, arg: &ConcatArg) -> Result<SqrtInput, Error> {
         ConcatArg::Literal(Scalar::Null) => Ok(SqrtInput::Null),
         ConcatArg::Literal(Scalar::Long(number)) => Ok(SqrtInput::Long(*number)),
         ConcatArg::Literal(Scalar::Double(number)) => Ok(SqrtInput::Double(*number)),
+        ConcatArg::Literal(Scalar::Text(text)) => Ok(SqrtInput::TextLiteral {
+            text: text.clone(),
+            tag: if text.chars().count() == 1 {
+                qdb_types::TAG_CHAR
+            } else {
+                qdb_types::TAG_STRING
+            },
+        }),
         ConcatArg::Column(name) => {
             let index = table
                 .column_index(name)
@@ -7406,6 +7772,11 @@ fn sqrt_input(table: &Table, arg: &ConcatArg) -> Result<SqrtInput, Error> {
                     | qdb_types::TAG_DOUBLE
             ) {
                 Ok(SqrtInput::Column { index })
+            } else if matches!(
+                tag,
+                qdb_types::TAG_STRING | qdb_types::TAG_VARCHAR | qdb_types::TAG_CHAR
+            ) {
+                Ok(SqrtInput::TextColumn { index, tag })
             } else {
                 Err(sqrt_type_error(table, arg))
             }
@@ -7449,6 +7820,24 @@ fn sign_input(table: &Table, arg: &ConcatArg) -> Result<(SignInput, i32), ()> {
         ConcatArg::Literal(Scalar::Double(number)) => {
             Ok((SignInput::Double(*number), qdb_types::TAG_DOUBLE))
         }
+        ConcatArg::Literal(Scalar::Text(text)) => {
+            let tag = if text.chars().count() == 1 {
+                qdb_types::TAG_CHAR
+            } else {
+                qdb_types::TAG_STRING
+            };
+            Ok((
+                SignInput::TextLiteral {
+                    text: text.clone(),
+                    tag,
+                },
+                if tag == qdb_types::TAG_CHAR {
+                    qdb_types::TAG_SHORT
+                } else {
+                    qdb_types::TAG_DOUBLE
+                },
+            ))
+        }
         ConcatArg::Column(name) => {
             let index = table.column_index(name).ok_or(())?;
             let tag = table.meta.columns[index].tag;
@@ -7462,6 +7851,15 @@ fn sign_input(table: &Table, arg: &ConcatArg) -> Result<(SignInput, i32), ()> {
                     | qdb_types::TAG_DOUBLE
             ) {
                 Ok((SignInput::Column { index }, tag))
+            } else if is_text_tag(tag) {
+                Ok((
+                    SignInput::TextColumn { index, tag },
+                    if tag == qdb_types::TAG_CHAR {
+                        qdb_types::TAG_SHORT
+                    } else {
+                        qdb_types::TAG_DOUBLE
+                    },
+                ))
             } else {
                 Err(())
             }
@@ -7530,6 +7928,20 @@ fn floor_input(table: &Table, arg: &ConcatArg) -> Result<(FloorInput, bool), ()>
             Ok((FloorInput::Long(*number), i32::try_from(*number).is_err()))
         }
         ConcatArg::Literal(Scalar::Double(number)) => Ok((FloorInput::Double(*number), true)),
+        ConcatArg::Literal(Scalar::Text(text)) => {
+            let tag = if text.encode_utf16().count() == 1 {
+                qdb_types::TAG_CHAR
+            } else {
+                qdb_types::TAG_STRING
+            };
+            Ok((
+                FloorInput::TextLiteral {
+                    text: text.clone(),
+                    tag,
+                },
+                tag != qdb_types::TAG_CHAR,
+            ))
+        }
         ConcatArg::Column(name) => {
             let index = table.column_index(name).ok_or(())?;
             let tag = table.meta.columns[index].tag;
@@ -7544,6 +7956,14 @@ fn floor_input(table: &Table, arg: &ConcatArg) -> Result<(FloorInput, bool), ()>
                 )
             {
                 Ok((FloorInput::Column { index }, wide))
+            } else if matches!(
+                tag,
+                qdb_types::TAG_STRING | qdb_types::TAG_VARCHAR | qdb_types::TAG_CHAR
+            ) {
+                Ok((
+                    FloorInput::TextColumn { index, tag },
+                    tag != qdb_types::TAG_CHAR,
+                ))
             } else {
                 Err(())
             }
@@ -10166,7 +10586,8 @@ fn dateadd_leap(year: i32) -> bool {
 }
 
 fn resolve_cast(table: &Table, expr: &CastExpr) -> Result<ResolvedProj, Error> {
-    let Some(index) = table.column_index(&expr.column) else {
+    let column_name = expr.column.rsplit('.').next().unwrap_or(&expr.column);
+    let Some(index) = table.column_index(column_name) else {
         return Err(Error::new(format!("Invalid column: {}", expr.column)));
     };
     let Some(type_tag) = cast_type_tag(&expr.type_name) else {
@@ -11000,6 +11421,14 @@ fn round_input(table: &Table, arg: &ConcatArg) -> Result<RoundInput, ()> {
         ConcatArg::Literal(Scalar::Null) => Ok(RoundInput::Null),
         ConcatArg::Literal(Scalar::Long(number)) => Ok(RoundInput::Long(*number)),
         ConcatArg::Literal(Scalar::Double(number)) => Ok(RoundInput::Double(*number)),
+        ConcatArg::Literal(Scalar::Text(text)) => Ok(RoundInput::TextLiteral {
+            text: text.clone(),
+            tag: if text.chars().count() == 1 {
+                qdb_types::TAG_CHAR
+            } else {
+                qdb_types::TAG_STRING
+            },
+        }),
         ConcatArg::Column(name) => {
             let index = table.column_index(name).ok_or(())?;
             let tag = table.meta.columns[index].tag;
@@ -11013,6 +11442,8 @@ fn round_input(table: &Table, arg: &ConcatArg) -> Result<RoundInput, ()> {
                     | qdb_types::TAG_DOUBLE
             ) {
                 Ok(RoundInput::Column { index })
+            } else if is_text_tag(tag) {
+                Ok(RoundInput::TextColumn { index, tag })
             } else {
                 Err(())
             }
@@ -11052,6 +11483,21 @@ fn resolve_abs(table: &Table, expr: &AbsExpr) -> Result<ResolvedProj, Error> {
         ConcatArg::Literal(Scalar::Double(number)) => {
             (AbsInput::Double(*number), qdb_types::TAG_DOUBLE)
         }
+        ConcatArg::Literal(Scalar::Text(text)) => (
+            AbsInput::TextLiteral {
+                text: text.clone(),
+                tag: if text.chars().count() == 1 {
+                    qdb_types::TAG_CHAR
+                } else {
+                    qdb_types::TAG_STRING
+                },
+            },
+            if text.chars().count() == 1 {
+                qdb_types::TAG_SHORT
+            } else {
+                qdb_types::TAG_DOUBLE
+            },
+        ),
         ConcatArg::Column(name) => {
             let index = table
                 .column_index(name)
@@ -11062,9 +11508,15 @@ fn resolve_abs(table: &Table, expr: &AbsExpr) -> Result<ResolvedProj, Error> {
                 qdb_types::TAG_INT => qdb_types::TAG_INT,
                 qdb_types::TAG_LONG => qdb_types::TAG_LONG,
                 qdb_types::TAG_FLOAT | qdb_types::TAG_DOUBLE => qdb_types::TAG_DOUBLE,
+                qdb_types::TAG_STRING | qdb_types::TAG_VARCHAR => qdb_types::TAG_DOUBLE,
                 _ => return Err(abs_type_error(table, &expr.args)),
             };
-            (AbsInput::Column { index }, result_tag)
+            let input = if matches!(tag, qdb_types::TAG_STRING | qdb_types::TAG_VARCHAR) {
+                AbsInput::TextColumn { index, tag }
+            } else {
+                AbsInput::Column { index }
+            };
+            (input, result_tag)
         }
         ConcatArg::Literal(_) => return Err(abs_type_error(table, &expr.args)),
     };
@@ -11127,10 +11579,11 @@ fn resolve_pad(table: &Table, expr: &PadExpr) -> Result<ResolvedProj, Error> {
             .get(2)
             .is_some_and(|arg| replace_text_ok(table, arg));
     if !matches!(expr.args.len(), 2 | 3)
-        || expr
-            .args
-            .first()
-            .is_none_or(|arg| !replace_text_ok(table, arg))
+        || (expr.nested_value.is_none()
+            && expr
+                .args
+                .first()
+                .is_none_or(|arg| !replace_text_ok(table, arg)))
         || width.is_none()
         || !fill_ok
     {
@@ -11141,6 +11594,15 @@ fn resolve_pad(table: &Table, expr: &PadExpr) -> Result<ResolvedProj, Error> {
     } else {
         None
     };
+    if let Some(value) = &expr.nested_value {
+        return Ok(ResolvedProj::PadNested {
+            label: expr.label.clone(),
+            value: Box::new(resolve_lower(table, value)?),
+            width: width.expect("width already checked"),
+            fill,
+            from_right: expr.from_right,
+        });
+    }
     Ok(ResolvedProj::Pad {
         label: expr.label.clone(),
         value: resolve_concat_arg(table, &expr.args[0])?,
@@ -11573,10 +12035,29 @@ fn bar_width_number(table: &Table, row: usize, width: &SqrtInput) -> Option<i32>
             _ => None,
         },
         SqrtInput::Double(_) => None,
+        SqrtInput::TextLiteral { .. } | SqrtInput::TextColumn { .. } => None,
     }
 }
 
 fn resolve_switch(table: &Table, expr: &SwitchExpr) -> Result<ResolvedProj, Error> {
+    if let Some(case_expr) = &expr.case_expr {
+        if !expr.args.is_empty() {
+            validate_nested_switch(table, expr)?;
+            let (_, key_tag) = switch_key(table, &expr.args[0])?;
+            let mut case_expr = case_expr.as_ref().clone();
+            for (branch, arm) in case_expr.arms.iter_mut().enumerate() {
+                let arg_index = branch * 2 + 1;
+                normalize_switch_condition(
+                    table,
+                    &mut arm.condition,
+                    key_tag,
+                    &expr.args[arg_index],
+                )?;
+            }
+            return resolve_case(table, &expr.label, &case_expr);
+        }
+        return resolve_case(table, &expr.label, case_expr);
+    }
     if expr.args.len() < 2 {
         return Err(Error::new("switch requires a key and a value"));
     }
@@ -11626,6 +12107,473 @@ fn resolve_switch(table: &Table, expr: &SwitchExpr) -> Result<ResolvedProj, Erro
     })
 }
 
+fn validate_nested_switch(table: &Table, expr: &SwitchExpr) -> Result<(), Error> {
+    if expr.args.len() < 2 {
+        return Err(Error::new("switch requires a key and a value"));
+    }
+    let (key, key_tag) = switch_key(table, &expr.args[0])?;
+    if !switch_key_supported(key_tag) {
+        return Err(Error::new(format!(
+            "type {} is not supported in 'switch' type of 'case' statement",
+            qdb_types::type_name(key_tag)
+        )));
+    }
+    let mut limit = expr.args.len();
+    if limit % 2 == 0 {
+        limit -= 1;
+    }
+    let mut cases = Vec::new();
+    let mut index = 1;
+    while index < limit {
+        let case = switch_literal(&expr.args[index])?;
+        let position = expr.arg_positions.get(index).copied().unwrap_or(0);
+        let text_case_matches_temporal_key = switch_temporal_key(key_tag)
+            && matches!(&case, Scalar::Text(text) if switch_temporal_literal(key_tag, text).is_some());
+        let text_case_matches_float_key = switch_float_key(key_tag)
+            && matches!(&case, Scalar::Text(text) if text.parse::<f64>().is_ok());
+        let text_case_matches_numeric_key = switch_numeric_key(key_tag)
+            && matches!(&case, Scalar::Text(text) if text.parse::<i64>().is_ok());
+        if switch_numeric_key(key_tag) {
+            if let Scalar::Text(text) = &case {
+                if !text_case_matches_numeric_key {
+                    let (value, source_tag) = if text.chars().count() == 1 {
+                        (text.clone(), "CHAR")
+                    } else {
+                        (format!("`{text}`"), "STRING")
+                    };
+                    return Err(Error::at(
+                        format!(
+                            "inconvertible value: {value} [{source_tag} -> {}]",
+                            qdb_types::type_name(key_tag)
+                        ),
+                        0,
+                    ));
+                }
+            }
+        }
+        if switch_temporal_key(key_tag) {
+            if let Scalar::Text(text) = &case {
+                if !text_case_matches_temporal_key {
+                    let (value, source_tag) = if text.chars().count() == 1 {
+                        (text.clone(), "CHAR")
+                    } else {
+                        (format!("`{text}`"), "STRING")
+                    };
+                    let target = if key_tag == qdb_types::TAG_TIMESTAMP {
+                        "TIMESTAMP_NS"
+                    } else {
+                        "DATE"
+                    };
+                    return Err(Error::at(
+                        format!("inconvertible value: {value} [{source_tag} -> {target}]"),
+                        0,
+                    ));
+                }
+            }
+        }
+        if switch_float_key(key_tag) {
+            if let Scalar::Text(text) = &case {
+                if !text_case_matches_float_key {
+                    let (value, source_tag) = if text.chars().count() == 1 {
+                        (text.clone(), "CHAR")
+                    } else {
+                        (format!("`{text}`"), "STRING")
+                    };
+                    return Err(Error::at(
+                        format!(
+                            "inconvertible value: {value} [{source_tag} -> {}]",
+                            qdb_types::type_name(key_tag)
+                        ),
+                        0,
+                    ));
+                }
+            }
+        }
+        if !switch_case_ok(key_tag, &case)
+            && !text_case_matches_numeric_key
+            && !text_case_matches_temporal_key
+            && !text_case_matches_float_key
+        {
+            return Err(Error::at(
+                format!(
+                    "type mismatch [expected={}, actual={}]",
+                    qdb_types::type_name(key_tag),
+                    switch_scalar_name(&case)
+                ),
+                position,
+            ));
+        }
+        if cases.iter().any(|previous| switch_eq(previous, &case)) {
+            return Err(Error::at("duplicate branch", position));
+        }
+        cases.push(case);
+        index += 2;
+    }
+    let _ = key;
+    Ok(())
+}
+
+fn switch_temporal_key(tag: i32) -> bool {
+    matches!(tag, qdb_types::TAG_DATE | qdb_types::TAG_TIMESTAMP)
+}
+
+fn switch_float_key(tag: i32) -> bool {
+    matches!(tag, qdb_types::TAG_FLOAT | qdb_types::TAG_DOUBLE)
+}
+
+fn switch_temporal_literal(tag: i32, text: &str) -> Option<Scalar> {
+    match tag {
+        qdb_types::TAG_DATE => qdb_types::parse_date_millis(text)
+            .or_else(|| {
+                (!text.contains('T'))
+                    .then(|| format!("{text}T00:00:00.000Z"))
+                    .and_then(|midnight| qdb_types::parse_date_millis(&midnight))
+            })
+            .map(Scalar::Date),
+        qdb_types::TAG_TIMESTAMP => qdb_types::parse_timestamp_micros(text).map(Scalar::Timestamp),
+        _ => None,
+    }
+}
+
+fn normalize_switch_condition(
+    table: &Table,
+    condition: &mut Filter,
+    key_tag: i32,
+    case_arg: &ConcatArg,
+) -> Result<(), Error> {
+    if !switch_temporal_key(key_tag) && !switch_float_key(key_tag) {
+        return Ok(());
+    }
+    let case = switch_literal(case_arg)?;
+    let converted = match (key_tag, case) {
+        (tag, Scalar::Text(text)) if switch_float_key(tag) => {
+            let number = text.parse::<f64>().map_err(|_| {
+                let (value, source_tag) = if text.chars().count() == 1 {
+                    (text.clone(), "CHAR")
+                } else {
+                    (format!("`{text}`"), "STRING")
+                };
+                Error::at(
+                    format!(
+                        "inconvertible value: {value} [{source_tag} -> {}]",
+                        qdb_types::type_name(tag)
+                    ),
+                    0,
+                )
+            })?;
+            Scalar::Double(number)
+        }
+        (qdb_types::TAG_DATE, Scalar::Long(value)) => Scalar::Date(value),
+        (qdb_types::TAG_TIMESTAMP, Scalar::Long(value)) => Scalar::Timestamp(value),
+        (tag @ (qdb_types::TAG_DATE | qdb_types::TAG_TIMESTAMP), Scalar::Text(text)) => {
+            switch_temporal_literal(tag, &text).ok_or_else(|| {
+                let type_name = if text.chars().count() == 1 {
+                    "CHAR"
+                } else {
+                    "STRING"
+                };
+                let value = if type_name == "CHAR" {
+                    text.clone()
+                } else {
+                    format!("`{text}`")
+                };
+                Error::at(
+                    format!(
+                        "inconvertible value: {value} [{type_name} -> {}]",
+                        qdb_types::type_name(tag)
+                    ),
+                    0,
+                )
+            })?
+        }
+        (_, other) => other,
+    };
+    normalize_filter_switch_literal(table, condition, key_tag, &converted);
+    Ok(())
+}
+
+fn normalize_filter_switch_literal(
+    table: &Table,
+    condition: &mut Filter,
+    key_tag: i32,
+    literal: &Scalar,
+) {
+    match condition {
+        Filter::Compare {
+            column,
+            literal: value,
+            ..
+        } if table
+            .column_index(column)
+            .is_some_and(|index| table.meta.columns[index].tag == key_tag) =>
+        {
+            *value = literal.clone();
+        }
+        Filter::CompareExpressions { left, right, .. } => {
+            if filter_operand_column_tag(table, left) == Some(key_tag) {
+                if let FilterOperand::Literal(value) = right {
+                    *value = literal.clone();
+                }
+            }
+        }
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            normalize_filter_switch_literal(table, left, key_tag, literal);
+            normalize_filter_switch_literal(table, right, key_tag, literal);
+        }
+        Filter::Not(inner) => normalize_filter_switch_literal(table, inner, key_tag, literal),
+        _ => {}
+    }
+}
+
+fn filter_operand_column_tag(table: &Table, operand: &FilterOperand) -> Option<i32> {
+    let FilterOperand::Projection(proj) = operand else {
+        return None;
+    };
+    let Proj::Column(name) = proj.as_ref() else {
+        return None;
+    };
+    table
+        .column_index(name)
+        .map(|index| table.meta.columns[index].tag)
+}
+
+fn switch_numeric_key(tag: i32) -> bool {
+    matches!(
+        tag,
+        qdb_types::TAG_BYTE | qdb_types::TAG_SHORT | qdb_types::TAG_INT | qdb_types::TAG_LONG
+    )
+}
+
+fn resolve_case(
+    table: &Table,
+    label: &str,
+    expr: &crate::parse::CaseExpr,
+) -> Result<ResolvedProj, Error> {
+    let mut arms = Vec::with_capacity(expr.arms.len());
+    let mut result_tags = Vec::new();
+    for arm in &expr.arms {
+        for name in filter_dependencies(&arm.condition) {
+            if table.column_index(&name).is_none() {
+                return Err(Error::at(
+                    format!("Invalid column: {name}"),
+                    arm.condition_position,
+                ));
+            }
+        }
+        validate_filter_in_expression(table, &arm.condition).map_err(|error| {
+            error.position.map_or_else(
+                || Error::at(error.message.clone(), arm.condition_position),
+                |offset| Error::at(error.message.clone(), arm.condition_position + offset),
+            )
+        })?;
+        validate_filter_regex(table, &arm.condition).map_err(|error| {
+            error.position.map_or_else(
+                || Error::at(error.message.clone(), arm.condition_position),
+                |offset| Error::at(error.message.clone(), arm.condition_position + offset),
+            )
+        })?;
+        validate_case_condition_types(table, &arm.condition, arm.condition_position)?;
+        let (result, tag) = resolve_case_value(table, &arm.result, arm.result_position)?;
+        if let Some(tag) = tag {
+            result_tags.push((tag, arm.result_position));
+        }
+        arms.push(ResolvedCaseArm {
+            condition: arm.condition.clone(),
+            result,
+        });
+    }
+    let else_result = if let Some((value, position)) = &expr.else_result {
+        let (result, tag) = resolve_case_value(table, value, *position)?;
+        if let Some(tag) = tag {
+            result_tags.push((tag, *position));
+        }
+        Some(result)
+    } else {
+        None
+    };
+    let mut result_tag = None;
+    let mut result_tag_position = None;
+    for (tag, position) in result_tags {
+        let error_position = if result_tag.is_some()
+            && (matches!(tag, qdb_types::TAG_DATE | qdb_types::TAG_TIMESTAMP)
+                || matches!(
+                    result_tag,
+                    Some(qdb_types::TAG_DATE | qdb_types::TAG_TIMESTAMP)
+                )) {
+            result_tag_position.unwrap_or(position)
+        } else {
+            position
+        };
+        result_tag = Some(merge_case_result_tag(result_tag, tag, error_position)?);
+        result_tag_position.get_or_insert(position);
+    }
+    let result_tag = result_tag.unwrap_or(qdb_types::TAG_STRING);
+    Ok(ResolvedProj::Case {
+        label: label.to_string(),
+        arms,
+        else_result,
+        result_tag,
+    })
+}
+
+fn merge_case_result_tag(current: Option<i32>, next: i32, position: usize) -> Result<i32, Error> {
+    let Some(current) = current else {
+        return Ok(next);
+    };
+    if is_text_tag(current) && is_text_tag(next) {
+        return Ok(if current == qdb_types::TAG_CHAR && next == qdb_types::TAG_CHAR {
+            qdb_types::TAG_CHAR
+        } else if matches!(current, qdb_types::TAG_SYMBOL | qdb_types::TAG_VARCHAR)
+            || matches!(next, qdb_types::TAG_SYMBOL | qdb_types::TAG_VARCHAR)
+        {
+            qdb_types::TAG_VARCHAR
+        } else {
+            qdb_types::TAG_STRING
+        });
+    }
+    if coalesce_numeric(current) && coalesce_numeric(next) {
+        return coalesce_promote(current, next).map_err(|error| Error::at(error.message, position));
+    }
+    if current == next {
+        return Ok(current);
+    }
+    if matches!(current, qdb_types::TAG_DATE | qdb_types::TAG_TIMESTAMP)
+        || matches!(next, qdb_types::TAG_DATE | qdb_types::TAG_TIMESTAMP)
+    {
+        return Err(Error::at(
+            format!(
+                "inconvertible types: {} -> {} [from={}, to={}]",
+                qdb_types::type_name(current),
+                qdb_types::type_name(next),
+                qdb_types::type_name(current),
+                qdb_types::type_name(next)
+            ),
+            position,
+        ));
+    }
+    let (from, to) = if current == qdb_types::TAG_BOOLEAN || next == qdb_types::TAG_BOOLEAN {
+        (current, next)
+    } else {
+        (next, current)
+    };
+    Err(Error::at(
+        format!(
+            "inconvertible types: {} -> {} [from={}, to={}]",
+            qdb_types::type_name(from),
+            qdb_types::type_name(to),
+            qdb_types::type_name(from),
+            qdb_types::type_name(to)
+        ),
+        position,
+    ))
+}
+
+fn validate_case_condition_types(
+    table: &Table,
+    condition: &Filter,
+    position: usize,
+) -> Result<(), Error> {
+    match condition {
+        Filter::BooleanColumn { column } => {
+            let index = table
+                .column_index(column)
+                .ok_or_else(|| Error::at(format!("Invalid column: {column}"), position))?;
+            let tag = table.meta.columns[index].tag;
+            if tag != qdb_types::TAG_BOOLEAN {
+                return Err(Error::at(
+                    format!("BOOLEAN expected, found {}", qdb_types::type_name(tag)),
+                    position,
+                ));
+            }
+        }
+        Filter::NonBooleanLiteral { value, .. } => {
+            return Err(Error::at(
+                format!(
+                    "BOOLEAN expected, found {}",
+                    qdb_types::type_name(filter_boolean_literal_tag(value))
+                ),
+                position,
+            ));
+        }
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            validate_case_condition_types(table, left, position)?;
+            validate_case_condition_types(table, right, position)?;
+        }
+        Filter::Not(inner) => validate_case_condition_types(table, inner, position)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn resolve_case_value(
+    table: &Table,
+    value: &FilterOperand,
+    position: usize,
+) -> Result<(ResolvedCaseValue, Option<i32>), Error> {
+    let tag = if let FilterOperand::Literal(literal) = value {
+        scalar_type_tag(literal)
+    } else {
+        select_operand_tag(table, value).map_err(|error| {
+            let adjusted = error.position.map(|offset| position + offset).or_else(|| {
+                let bad_name = error
+                    .message
+                    .strip_prefix("Invalid column: ")
+                    .or_else(|| error.message.strip_prefix("unknown column `"))?
+                    .trim_end_matches('`');
+                case_value_source_label(value)
+                    .and_then(|source| source_dependency_offset(source, bad_name))
+                    .map(|offset| position + offset)
+            });
+            adjusted.map_or_else(
+                || Error::at(error.message.clone(), position),
+                |offset| Error::at(error.message.clone(), offset),
+            )
+        })?
+    };
+    let tag = if tag == qdb_types::TAG_SYMBOL {
+        qdb_types::TAG_VARCHAR
+    } else {
+        tag
+    };
+    Ok((
+        ResolvedCaseValue::Operand(value.clone()),
+        (!matches!(value, FilterOperand::Literal(Scalar::Null))).then_some(tag),
+    ))
+}
+
+fn case_value_source_label(value: &FilterOperand) -> Option<&str> {
+    match value {
+        FilterOperand::Projection(proj) => match proj.as_ref() {
+            Proj::Lower(expr) => Some(&expr.label),
+            Proj::Concat(expr) => Some(&expr.label),
+            _ => None,
+        },
+        FilterOperand::Arithmetic(expr) => {
+            case_value_source_label(&expr.left).or_else(|| case_value_source_label(&expr.right))
+        }
+        FilterOperand::Literal(_) => None,
+    }
+}
+
+fn scalar_type_tag(value: &Scalar) -> i32 {
+    match value {
+        Scalar::Boolean(_) => qdb_types::TAG_BOOLEAN,
+        Scalar::Byte(_) => qdb_types::TAG_BYTE,
+        Scalar::Short(_) => qdb_types::TAG_SHORT,
+        Scalar::Int(_) => qdb_types::TAG_INT,
+        Scalar::Long(value) if i32::try_from(*value).is_ok() => qdb_types::TAG_INT,
+        Scalar::Long(_) => qdb_types::TAG_LONG,
+        Scalar::Float(_) => qdb_types::TAG_FLOAT,
+        Scalar::Double(_) => qdb_types::TAG_DOUBLE,
+        Scalar::Date(_) => qdb_types::TAG_DATE,
+        Scalar::Timestamp(_) => qdb_types::TAG_TIMESTAMP,
+        Scalar::Text(text) if text.chars().count() <= 1 => qdb_types::TAG_CHAR,
+        Scalar::Text(_) => qdb_types::TAG_STRING,
+        Scalar::Char(_) => qdb_types::TAG_CHAR,
+        Scalar::Null => qdb_types::TAG_STRING,
+    }
+}
+
 fn switch_key(table: &Table, arg: &ConcatArg) -> Result<(SwitchKey, i32), Error> {
     match arg {
         ConcatArg::Column(name) => {
@@ -11669,6 +12617,7 @@ fn switch_key_supported(tag: i32) -> bool {
             | qdb_types::TAG_BYTE
             | qdb_types::TAG_DATE
             | qdb_types::TAG_TIMESTAMP
+            | qdb_types::TAG_BOOLEAN
             | qdb_types::TAG_FLOAT
             | qdb_types::TAG_DOUBLE
     )
@@ -11683,6 +12632,7 @@ fn switch_literal(arg: &ConcatArg) -> Result<Scalar, Error> {
 
 fn switch_case_ok(tag: i32, case: &Scalar) -> bool {
     match tag {
+        qdb_types::TAG_BOOLEAN => matches!(case, Scalar::Boolean(_) | Scalar::Null),
         qdb_types::TAG_STRING
         | qdb_types::TAG_SYMBOL
         | qdb_types::TAG_VARCHAR
@@ -11745,6 +12695,39 @@ fn switch_scalar_name(value: &Scalar) -> &'static str {
         Scalar::Long(_) => "LONG",
         Scalar::Double(_) => "DOUBLE",
         _ => "UNDEFINED",
+    }
+}
+
+fn eval_case_value(
+    table: &Table,
+    row: usize,
+    value: &ResolvedCaseValue,
+    result_tag: i32,
+) -> Scalar {
+    let value = match value {
+        ResolvedCaseValue::Operand(operand) => eval_select_operand(table, row, operand)
+            .map(|(value, _)| value)
+            .unwrap_or(Scalar::Null),
+    };
+    match (value, result_tag) {
+        (Scalar::Null, qdb_types::TAG_BOOLEAN) => Scalar::Boolean(false),
+        (Scalar::Null, qdb_types::TAG_CHAR) => Scalar::Text(String::new()),
+        (Scalar::Byte(value), qdb_types::TAG_SHORT) => Scalar::Short(i16::from(value)),
+        (Scalar::Byte(value), qdb_types::TAG_INT) => Scalar::Int(i32::from(value)),
+        (Scalar::Short(value), qdb_types::TAG_INT) => Scalar::Int(i32::from(value)),
+        (Scalar::Byte(value), qdb_types::TAG_LONG) => Scalar::Long(i64::from(value)),
+        (Scalar::Short(value), qdb_types::TAG_LONG) => Scalar::Long(i64::from(value)),
+        (Scalar::Int(value), qdb_types::TAG_LONG) => Scalar::Long(i64::from(value)),
+        (Scalar::Long(value), qdb_types::TAG_FLOAT) => Scalar::Float(value as f32),
+        (Scalar::Int(value), qdb_types::TAG_FLOAT) => Scalar::Float(value as f32),
+        (Scalar::Short(value), qdb_types::TAG_FLOAT) => Scalar::Float(f32::from(value)),
+        (Scalar::Byte(value), qdb_types::TAG_FLOAT) => Scalar::Float(f32::from(value)),
+        (Scalar::Long(value), qdb_types::TAG_DOUBLE) => Scalar::Double(value as f64),
+        (Scalar::Int(value), qdb_types::TAG_DOUBLE) => Scalar::Double(f64::from(value)),
+        (Scalar::Short(value), qdb_types::TAG_DOUBLE) => Scalar::Double(f64::from(value)),
+        (Scalar::Byte(value), qdb_types::TAG_DOUBLE) => Scalar::Double(f64::from(value)),
+        (Scalar::Float(value), qdb_types::TAG_DOUBLE) => Scalar::Double(f64::from(value)),
+        (value, _) => value,
     }
 }
 
@@ -14483,6 +15466,12 @@ fn resolve_upper(table: &Table, expr: &UpperExpr) -> Result<ResolvedProj, Error>
 }
 
 fn resolve_lower(table: &Table, expr: &LowerExpr) -> Result<ResolvedProj, Error> {
+    if let Some(concat) = &expr.nested_concat {
+        return Ok(ResolvedProj::LowerNested {
+            label: expr.label.clone(),
+            inner: Box::new(resolve_proj(table, &Proj::Concat((**concat).clone()))?),
+        });
+    }
     if let Some(replace) = &expr.nested_replace {
         return Ok(ResolvedProj::LowerNested {
             label: expr.label.clone(),
@@ -14669,16 +15658,36 @@ fn eval_checked(table: &Table, row: usize, item: &ResolvedProj) -> Result<Scalar
         ResolvedProj::Arithmetic { operand, .. } => {
             eval_select_operand(table, row, operand).map(|(value, _)| value)
         }
-        ResolvedProj::Sin { input, .. } => sin_scalar(table, row, input),
-        ResolvedProj::Cos { input, .. } => cos_scalar(table, row, input),
-        ResolvedProj::Tan { input, .. } => tan_scalar(table, row, input),
-        ResolvedProj::Asin { input, .. } => asin_scalar(table, row, input),
-        ResolvedProj::Acos { input, .. } => acos_scalar(table, row, input),
-        ResolvedProj::Atan { input, .. } => atan_scalar(table, row, input),
-        ResolvedProj::Atan2 { y, x, .. } => atan2_scalar(table, row, y, x),
-        ResolvedProj::Degrees { input, .. } => degrees_scalar(table, row, input),
-        ResolvedProj::Radians { input, .. } => radians_scalar(table, row, input),
-        ResolvedProj::Cot { input, .. } => cot_scalar(table, row, input),
+        ResolvedProj::Sin { input, .. } => {
+            sin_scalar(table, row, input).map_err(where_comparison_error)
+        }
+        ResolvedProj::Cos { input, .. } => {
+            cos_scalar(table, row, input).map_err(where_comparison_error)
+        }
+        ResolvedProj::Tan { input, .. } => {
+            tan_scalar(table, row, input).map_err(where_comparison_error)
+        }
+        ResolvedProj::Asin { input, .. } => {
+            asin_scalar(table, row, input).map_err(where_comparison_error)
+        }
+        ResolvedProj::Acos { input, .. } => {
+            acos_scalar(table, row, input).map_err(where_comparison_error)
+        }
+        ResolvedProj::Atan { input, .. } => {
+            atan_scalar(table, row, input).map_err(where_comparison_error)
+        }
+        ResolvedProj::Atan2 { y, x, .. } => {
+            atan2_scalar(table, row, y, x).map_err(where_comparison_error)
+        }
+        ResolvedProj::Degrees { input, .. } => {
+            degrees_scalar(table, row, input).map_err(where_comparison_error)
+        }
+        ResolvedProj::Radians { input, .. } => {
+            radians_scalar(table, row, input).map_err(where_comparison_error)
+        }
+        ResolvedProj::Cot { input, .. } => {
+            cot_scalar(table, row, input).map_err(where_comparison_error)
+        }
         ResolvedProj::Neg { index, .. } => neg_value(table, row, *index),
         ResolvedProj::BitNot { index, .. } => bit_not_value(table, row, *index),
         ResolvedProj::Eq {
@@ -14727,6 +15736,60 @@ fn eval_checked(table: &Table, row: usize, item: &ResolvedProj) -> Result<Scalar
             }
         }
         ResolvedProj::RegexpReplace { mode, .. } => eval_regexp_replace(table, row, mode),
+        ResolvedProj::Abs { input, .. } => {
+            abs_value(table, row, input).map_err(where_comparison_error)
+        }
+        ResolvedProj::Sqrt { input, .. } => {
+            sqrt_scalar(table, row, input).map_err(where_comparison_error)
+        }
+        ResolvedProj::Sign {
+            input, result_tag, ..
+        } => sign_scalar(table, row, input, *result_tag).map_err(where_comparison_error),
+        ResolvedProj::Round { input, scale, .. } => {
+            round_scalar(table, row, input, scale).map_err(where_comparison_error)
+        }
+        ResolvedProj::Power { base, exponent, .. } => {
+            validate_power_text(table, row, base).map_err(where_comparison_error)?;
+            validate_power_text(table, row, exponent).map_err(where_comparison_error)?;
+            Ok(eval_resolved(table, row, item))
+        }
+        ResolvedProj::Ln { input, .. }
+        | ResolvedProj::Log { input, .. }
+        | ResolvedProj::Exp { input, .. } => {
+            validate_power_text(table, row, input).map_err(where_comparison_error)?;
+            Ok(eval_resolved(table, row, item))
+        }
+        ResolvedProj::Mid { bid, ask, .. }
+        | ResolvedProj::Spread { bid, ask, .. }
+        | ResolvedProj::SpreadBps { bid, ask, .. } => {
+            validate_power_text(table, row, bid).map_err(where_comparison_error)?;
+            validate_power_text(table, row, ask).map_err(where_comparison_error)?;
+            Ok(eval_resolved(table, row, item))
+        }
+        ResolvedProj::Wmid {
+            bid_size,
+            bid_price,
+            ask_price,
+            ask_size,
+            ..
+        } => {
+            for input in [bid_size, bid_price, ask_price, ask_size] {
+                validate_power_text(table, row, input).map_err(where_comparison_error)?;
+            }
+            Ok(eval_resolved(table, row, item))
+        }
+        ResolvedProj::RoundDown { input, .. }
+        | ResolvedProj::RoundUp { input, .. }
+        | ResolvedProj::RoundHalfEven { input, .. } => {
+            validate_round_text(table, row, input).map_err(where_comparison_error)?;
+            Ok(eval_resolved(table, row, item))
+        }
+        ResolvedProj::Floor { input, wide, .. } => {
+            floor_scalar(table, row, input, *wide, false).map_err(where_comparison_error)
+        }
+        ResolvedProj::Ceil { input, wide, .. } => {
+            floor_scalar(table, row, input, *wide, true).map_err(where_comparison_error)
+        }
         _ => Ok(eval_resolved(table, row, item)),
     }
 }
@@ -15055,17 +16118,7 @@ fn eval_resolved(table: &Table, row: usize, item: &ResolvedProj) -> Scalar {
             },
             NotInput::Predicate(_) => Scalar::Null,
         },
-        ResolvedProj::Sqrt { input, .. } => match sqrt_number(table, row, input) {
-            Some(value) => {
-                let result = value.sqrt();
-                if result.is_nan() {
-                    Scalar::Null
-                } else {
-                    Scalar::Double(result)
-                }
-            }
-            None => Scalar::Null,
-        },
+        ResolvedProj::Sqrt { input, .. } => sqrt_scalar(table, row, input).unwrap_or(Scalar::Null),
         ResolvedProj::Round { input, scale, .. } => match round_row(table, row, input, scale) {
             Some(value) => Scalar::Double(value),
             None => Scalar::Null,
@@ -15241,7 +16294,7 @@ fn eval_resolved(table: &Table, row: usize, item: &ResolvedProj) -> Scalar {
             });
             Scalar::Boolean(end)
         }
-        ResolvedProj::Abs { input, .. } => abs_value(table, row, input),
+        ResolvedProj::Abs { input, .. } => abs_value(table, row, input).unwrap_or(Scalar::Null),
         ResolvedProj::SizePretty { size, .. } => match count_of(table, row, size) {
             Some(size) if size != i64::MIN => Scalar::Text(size_pretty(size)),
             _ => Scalar::Null,
@@ -15256,28 +16309,31 @@ fn eval_resolved(table: &Table, row: usize, item: &ResolvedProj) -> Scalar {
             fill,
             from_right,
             ..
-        } => {
-            let Some(text) = text_of(table, row, value) else {
-                return Scalar::Null;
-            };
-            let Some(width) = count_of(table, row, width) else {
-                return Scalar::Null;
-            };
-            let Ok(width) = i32::try_from(width) else {
-                return Scalar::Null;
-            };
-            if width < 0 {
-                return Scalar::Null;
-            }
-            let fill = match fill {
-                None => " ".to_string(),
-                Some(fill) => match text_of(table, row, fill) {
-                    Some(fill) if !fill.is_empty() => fill,
-                    _ => return Scalar::Null,
-                },
-            };
-            Scalar::Text(pad_utf16(&text, width, &fill, *from_right))
-        }
+        } => eval_pad(
+            table,
+            row,
+            text_of(table, row, value),
+            width,
+            fill,
+            *from_right,
+        ),
+        ResolvedProj::PadNested {
+            value,
+            width,
+            fill,
+            from_right,
+            ..
+        } => eval_pad(
+            table,
+            row,
+            match eval_resolved(table, row, value) {
+                Scalar::Text(text) => Some(text),
+                _ => None,
+            },
+            width,
+            fill,
+            *from_right,
+        ),
         ResolvedProj::SplitPart {
             value,
             delimiter,
@@ -15346,6 +16402,28 @@ fn eval_resolved(table: &Table, row: usize, item: &ResolvedProj) -> Scalar {
             else_value,
             ..
         } => switch_pick(table, row, key, arms, else_value),
+        ResolvedProj::Case {
+            arms,
+            else_result,
+            result_tag,
+            ..
+        } => {
+            for arm in arms {
+                if row_matches(table, row, &arm.condition).unwrap_or(false) {
+                    return eval_case_value(table, row, &arm.result, *result_tag);
+                }
+            }
+            else_result.as_ref().map_or_else(
+                || {
+                    if *result_tag == qdb_types::TAG_CHAR {
+                        Scalar::Text(String::new())
+                    } else {
+                        Scalar::Null
+                    }
+                },
+                |value| eval_case_value(table, row, value, *result_tag),
+            )
+        }
         ResolvedProj::Bar { .. } => Scalar::Null,
         ResolvedProj::TimestampSequence { values, .. } => {
             values.borrow().get(row).cloned().unwrap_or(Scalar::Null)
@@ -15395,11 +16473,40 @@ fn eval_resolved(table: &Table, row: usize, item: &ResolvedProj) -> Scalar {
     }
 }
 
+fn validate_power_text(table: &Table, row: usize, input: &SqrtInput) -> Result<(), Error> {
+    let value = match input {
+        SqrtInput::TextLiteral { text, tag } => Some((text.clone(), *tag)),
+        SqrtInput::TextColumn { index, tag } => match &table.columns[*index][row] {
+            Scalar::Null => None,
+            value => Some((
+                text_scalar(value)
+                    .ok_or_else(|| Error::new("internal: power text column value"))?,
+                *tag,
+            )),
+        },
+        _ => None,
+    };
+    if let Some((text, tag)) = value {
+        numeric_text_value(&text, tag, "DOUBLE")?;
+    }
+    Ok(())
+}
+
+fn power_number(table: &Table, row: usize, input: &SqrtInput) -> Option<f64> {
+    match input {
+        SqrtInput::TextColumn { index, .. } => match &table.columns[*index][row] {
+            Scalar::Null => None,
+            value => text_scalar(value).and_then(|text| parse_questdb_f64(&text)),
+        },
+        _ => sqrt_number(table, row, input),
+    }
+}
+
 fn power_value(table: &Table, row: usize, base: &SqrtInput, exponent: &SqrtInput) -> Scalar {
-    let Some(exponent) = sqrt_number(table, row, exponent) else {
+    let Some(exponent) = power_number(table, row, exponent) else {
         return Scalar::Null;
     };
-    let base = match sqrt_number(table, row, base) {
+    let base = match power_number(table, row, base) {
         Some(value) => value,
         None => {
             if exponent == 0.0 {
@@ -15600,7 +16707,34 @@ fn sqrt_number(table: &Table, row: usize, input: &SqrtInput) -> Option<f64> {
             Scalar::Double(number) => Some(*number),
             _ => None,
         },
+        SqrtInput::TextLiteral { text, .. } => parse_questdb_f64(text),
+        SqrtInput::TextColumn { index, .. } => match &table.columns[*index][row] {
+            Scalar::Null => None,
+            value => text_scalar(value).and_then(|text| parse_questdb_f64(&text)),
+        },
     }
+}
+
+fn sqrt_scalar(table: &Table, row: usize, input: &SqrtInput) -> Result<Scalar, Error> {
+    let text = match input {
+        SqrtInput::TextLiteral { text, tag } => Some((text.clone(), *tag)),
+        SqrtInput::TextColumn { index, tag } => match &table.columns[*index][row] {
+            Scalar::Null => None,
+            value => Some((
+                text_scalar(value).ok_or_else(|| Error::new("internal: sqrt text column value"))?,
+                *tag,
+            )),
+        },
+        _ => None,
+    };
+    let number = match text {
+        Some((text, tag)) => Some(numeric_text_value(&text, tag, "DOUBLE")?),
+        None => sqrt_number(table, row, input),
+    };
+    Ok(match number {
+        Some(number) if number >= 0.0 => Scalar::Double(number.sqrt()),
+        _ => Scalar::Null,
+    })
 }
 
 fn sign_value(table: &Table, row: usize, input: &SignInput) -> Scalar {
@@ -15619,6 +16753,103 @@ fn sign_value(table: &Table, row: usize, input: &SignInput) -> Scalar {
             Scalar::Double(number) => Scalar::Double(sign_f64(*number)),
             _ => Scalar::Null,
         },
+        SignInput::TextLiteral { text, tag } => sign_text_value(text, *tag).unwrap_or(Scalar::Null),
+        SignInput::TextColumn { index, tag } => match &table.columns[*index][row] {
+            Scalar::Null => Scalar::Null,
+            value => text_scalar(value)
+                .and_then(|text| sign_text_value(&text, *tag))
+                .unwrap_or(Scalar::Null),
+        },
+    }
+}
+
+fn sign_scalar(
+    table: &Table,
+    row: usize,
+    input: &SignInput,
+    result_tag: i32,
+) -> Result<Scalar, Error> {
+    let Some((text, tag)) = (match input {
+        SignInput::TextLiteral { text, tag } => Some((text.clone(), *tag)),
+        SignInput::TextColumn { index, tag } => match &table.columns[*index][row] {
+            Scalar::Null => None,
+            value => Some((
+                text_scalar(value).ok_or_else(|| Error::new("internal: sign text column value"))?,
+                *tag,
+            )),
+        },
+        _ => return Ok(sign_value(table, row, input)),
+    }) else {
+        return Ok(Scalar::Null);
+    };
+    let number = numeric_text_value(
+        &text,
+        tag,
+        if tag == qdb_types::TAG_CHAR {
+            "SHORT"
+        } else {
+            "DOUBLE"
+        },
+    )?;
+    if tag == qdb_types::TAG_CHAR {
+        if !number.is_finite() || number.fract() != 0.0 {
+            return Err(numeric_text_error(&text, tag, "SHORT"));
+        }
+        let value =
+            i16::try_from(number as i64).map_err(|_| numeric_text_error(&text, tag, "SHORT"))?;
+        Ok(Scalar::Short(value.signum()))
+    } else if number.is_nan() {
+        Ok(Scalar::Null)
+    } else {
+        debug_assert_eq!(result_tag, qdb_types::TAG_DOUBLE);
+        Ok(Scalar::Double(sign_f64(number)))
+    }
+}
+
+fn sign_text_value(text: &str, tag: i32) -> Option<Scalar> {
+    let number = numeric_text_value(
+        text,
+        tag,
+        if tag == qdb_types::TAG_CHAR {
+            "SHORT"
+        } else {
+            "DOUBLE"
+        },
+    )
+    .ok()?;
+    if tag == qdb_types::TAG_CHAR {
+        let value = i16::try_from(number as i64).ok()?;
+        Some(Scalar::Short(value.signum()))
+    } else if number.is_nan() {
+        None
+    } else {
+        Some(Scalar::Double(sign_f64(number)))
+    }
+}
+
+fn text_scalar(value: &Scalar) -> Option<String> {
+    match value {
+        Scalar::Text(text) => Some(text.clone()),
+        Scalar::Char(unit) => char::from_u32(u32::from(*unit)).map(|ch| ch.to_string()),
+        _ => None,
+    }
+}
+
+fn numeric_text_value(text: &str, tag: i32, target: &str) -> Result<f64, Error> {
+    parse_questdb_f64(text).ok_or_else(|| numeric_text_error(text, tag, target))
+}
+
+fn numeric_text_error(text: &str, tag: i32, target: &str) -> Error {
+    if tag == qdb_types::TAG_CHAR {
+        Error::new(format!(
+            "inconvertible value: {} [CHAR -> {target}]",
+            text.chars().next().unwrap_or('\0')
+        ))
+    } else {
+        Error::new(format!(
+            "inconvertible value: `{text}` [{} -> {target}]",
+            qdb_types::type_name(tag)
+        ))
     }
 }
 
@@ -15668,6 +16899,55 @@ fn floor_value(table: &Table, row: usize, input: &FloorInput, wide: bool) -> Sca
     }
 }
 
+fn floor_scalar(
+    table: &Table,
+    row: usize,
+    input: &FloorInput,
+    wide: bool,
+    ceil: bool,
+) -> Result<Scalar, Error> {
+    let text = match input {
+        FloorInput::TextLiteral { text, tag } => Some((text.clone(), *tag)),
+        FloorInput::TextColumn { index, tag } => match &table.columns[*index][row] {
+            Scalar::Null => None,
+            value => Some((
+                text_scalar(value)
+                    .ok_or_else(|| Error::new("internal: floor text column value"))?,
+                *tag,
+            )),
+        },
+        _ => {
+            return Ok(if ceil {
+                ceil_value(table, row, input, wide)
+            } else {
+                floor_value(table, row, input, wide)
+            })
+        }
+    };
+    let Some((text, tag)) = text else {
+        return Ok(Scalar::Null);
+    };
+    let target = if wide { "DOUBLE" } else { "FLOAT" };
+    let value = numeric_text_value(&text, tag, target)?;
+    if !value.is_finite() {
+        return Ok(Scalar::Null);
+    }
+    if wide {
+        Ok(Scalar::Double(if ceil {
+            value.ceil()
+        } else {
+            value.floor()
+        }))
+    } else {
+        let value = value as f32;
+        Ok(Scalar::Float(if ceil {
+            value.ceil()
+        } else {
+            value.floor()
+        }))
+    }
+}
+
 fn floor_f64(table: &Table, row: usize, input: &FloorInput) -> Option<f64> {
     match input {
         FloorInput::Null => None,
@@ -15678,6 +16958,11 @@ fn floor_f64(table: &Table, row: usize, input: &FloorInput) -> Option<f64> {
             Scalar::Long(number) => Some(*number as f64),
             Scalar::Double(number) => Some(*number),
             _ => None,
+        },
+        FloorInput::TextLiteral { text, .. } => parse_questdb_f64(text),
+        FloorInput::TextColumn { index, .. } => match &table.columns[*index][row] {
+            Scalar::Null => None,
+            value => text_scalar(value).and_then(|text| parse_questdb_f64(&text)),
         },
     }
 }
@@ -15694,6 +16979,13 @@ fn floor_f32(table: &Table, row: usize, input: &FloorInput) -> Option<f32> {
             Scalar::Int(number) => Some(*number as f32),
             Scalar::Float(number) => Some(*number),
             _ => None,
+        },
+        FloorInput::TextLiteral { text, .. } => parse_questdb_f64(text).map(|value| value as f32),
+        FloorInput::TextColumn { index, .. } => match &table.columns[*index][row] {
+            Scalar::Null => None,
+            value => text_scalar(value)
+                .and_then(|text| parse_questdb_f64(&text))
+                .map(|value| value as f32),
         },
     }
 }
@@ -15730,7 +17022,66 @@ fn round_number(table: &Table, row: usize, input: &RoundInput) -> Option<f64> {
             Scalar::Double(number) => Some(*number),
             _ => None,
         },
+        RoundInput::TextLiteral { text, .. } => parse_questdb_f64(text),
+        RoundInput::TextColumn { index, .. } => match &table.columns[*index][row] {
+            Scalar::Null => None,
+            value => text_scalar(value).and_then(|text| parse_questdb_f64(&text)),
+        },
     }
+}
+
+fn round_scalar(
+    table: &Table,
+    row: usize,
+    input: &RoundInput,
+    scale: &RoundScale,
+) -> Result<Scalar, Error> {
+    let scale = match scale {
+        RoundScale::Null => return Ok(Scalar::Null),
+        RoundScale::Zero => 0,
+        RoundScale::Fixed(scale) => *scale,
+        RoundScale::Column(index) => match &table.columns[*index][row] {
+            Scalar::Null => return Ok(Scalar::Null),
+            Scalar::Byte(number) => i32::from(*number),
+            Scalar::Short(number) => i32::from(*number),
+            Scalar::Int(number) => *number,
+            _ => return Ok(Scalar::Null),
+        },
+    };
+    let number = match input {
+        RoundInput::TextLiteral { text, tag } => Some(numeric_text_value(text, *tag, "DOUBLE")?),
+        RoundInput::TextColumn { index, tag } => match &table.columns[*index][row] {
+            Scalar::Null => None,
+            value => {
+                let text = text_scalar(value)
+                    .ok_or_else(|| Error::new("internal: round text column value"))?;
+                Some(numeric_text_value(&text, *tag, "DOUBLE")?)
+            }
+        },
+        _ => round_number(table, row, input),
+    };
+    Ok(match number.and_then(|value| round_half_up(value, scale)) {
+        Some(value) => Scalar::Double(value),
+        None => Scalar::Null,
+    })
+}
+
+fn validate_round_text(table: &Table, row: usize, input: &RoundInput) -> Result<(), Error> {
+    match input {
+        RoundInput::TextLiteral { text, tag } => {
+            numeric_text_value(text, *tag, "DOUBLE")?;
+        }
+        RoundInput::TextColumn { index, tag } => match &table.columns[*index][row] {
+            Scalar::Null => {}
+            value => {
+                let text = text_scalar(value)
+                    .ok_or_else(|| Error::new("internal: round text column value"))?;
+                numeric_text_value(&text, *tag, "DOUBLE")?;
+            }
+        },
+        _ => {}
+    }
+    Ok(())
 }
 
 fn round_half_even_row(
@@ -15932,8 +17283,8 @@ fn pow10_neg(scale: i32) -> f64 {
     10f64.powi(-scale)
 }
 
-fn abs_value(table: &Table, row: usize, input: &AbsInput) -> Scalar {
-    match input {
+fn abs_value(table: &Table, row: usize, input: &AbsInput) -> Result<Scalar, Error> {
+    Ok(match input {
         AbsInput::Null => Scalar::Null,
         AbsInput::Long(number) => match i32::try_from(*number) {
             Ok(number) => Scalar::Int(number.wrapping_abs()),
@@ -15950,7 +17301,34 @@ fn abs_value(table: &Table, row: usize, input: &AbsInput) -> Scalar {
             Scalar::Double(number) => Scalar::Double(number.abs()),
             _ => Scalar::Null,
         },
+        AbsInput::TextLiteral { text, tag } => abs_text_value(text, *tag)?,
+        AbsInput::TextColumn { index, tag } => match &table.columns[*index][row] {
+            Scalar::Null => Scalar::Null,
+            Scalar::Text(text) => abs_text_value(text, *tag)?,
+            _ => return Err(Error::new("internal: abs text column value")),
+        },
+    })
+}
+
+fn abs_text_value(text: &str, tag: i32) -> Result<Scalar, Error> {
+    let number = parse_questdb_f64(text);
+    if tag == qdb_types::TAG_CHAR {
+        if let Some(number) = number.filter(|number| number.is_finite() && number.fract() == 0.0) {
+            if let Ok(number) = i16::try_from(number as i64) {
+                return Ok(Scalar::Short(number.wrapping_abs()));
+            }
+        }
+        let shown = text.chars().next().unwrap_or('\0');
+        return Err(Error::new(format!(
+            "inconvertible value: {shown} [CHAR -> SHORT]"
+        )));
     }
+    number
+        .map(|number| Scalar::Double(number.abs()))
+        .ok_or_else(|| {
+            let kind = qdb_types::type_name(tag);
+            Error::new(format!("inconvertible value: `{text}` [{kind} -> DOUBLE]"))
+        })
 }
 
 fn size_pretty(size: i64) -> String {
@@ -16056,6 +17434,36 @@ fn pad_utf16(text: &str, width: i32, fill: &str, from_right: bool) -> String {
         out.extend_from_slice(&units);
     }
     String::from_utf16(&out).unwrap_or_else(|_| String::from_utf16_lossy(&out))
+}
+
+fn eval_pad(
+    table: &Table,
+    row: usize,
+    text: Option<String>,
+    width: &CountArg,
+    fill: &Option<ResolvedArg>,
+    from_right: bool,
+) -> Scalar {
+    let Some(text) = text else {
+        return Scalar::Null;
+    };
+    let Some(width) = count_of(table, row, width) else {
+        return Scalar::Null;
+    };
+    let Ok(width) = i32::try_from(width) else {
+        return Scalar::Null;
+    };
+    if width < 0 {
+        return Scalar::Null;
+    }
+    let fill = match fill {
+        None => " ".to_string(),
+        Some(fill) => match text_of(table, row, fill) {
+            Some(fill) if !fill.is_empty() => fill,
+            _ => return Scalar::Null,
+        },
+    };
+    Scalar::Text(pad_utf16(&text, width, &fill, from_right))
 }
 
 fn split_part_utf16(value: &str, delimiter: &str, index: i32) -> String {
@@ -16442,22 +17850,72 @@ fn execute_aggregate(
             )));
         }
     }
-    let input = aggregate_input(table, aggregate)?;
-    let mut accumulator = start_accumulator(aggregate, &input);
-    for row in 0..table.row_count() {
-        if let Some(filter) = &query.filter {
-            if !row_matches(table, row, filter)? {
-                continue;
-            }
+    let input = aggregate_input(table, aggregate).map_err(|mut error| {
+        if (aggregate.column_expression.is_some()
+            || matches!(
+                aggregate.func,
+                AggFunc::FirstNotNull
+                    | AggFunc::LastNotNull
+                    | AggFunc::BitAnd
+                    | AggFunc::BitOr
+                    | AggFunc::BitXor
+                    | AggFunc::Mode
+                    | AggFunc::IsOrdered
+                    | AggFunc::StringAgg
+                    | AggFunc::StringDistinctAgg
+                    | AggFunc::ArgMax
+                    | AggFunc::ArgMin
+                    | AggFunc::Sparkline
+                    | AggFunc::Haversine
+                    | AggFunc::CountDistinct
+                    | AggFunc::Sum
+                    | AggFunc::Count
+                    | AggFunc::Min
+                    | AggFunc::Max
+                    | AggFunc::Avg
+                    | AggFunc::First
+                    | AggFunc::Last
+                    | AggFunc::ApproxCountDistinct
+                    | AggFunc::ApproxMedian
+                    | AggFunc::ApproxPercentile
+                    | AggFunc::PercentileDisc
+                    | AggFunc::QuantileDisc
+                    | AggFunc::PercentileCont
+                    | AggFunc::QuantileCont
+            ))
+            && error.position.is_none()
+        {
+            error.position = Some(aggregate.position);
         }
-        feed(&mut accumulator, &table.columns, row, &input)?;
-    }
+        error
+    })?;
+    let mut accumulator = start_accumulator(aggregate, &input);
     let mut row_ids = vec![0];
     if let Some(limit) = query.limit {
         if limit.lo < 0 && limit.hi > 0 && limit_follows_timestamp_order(table, query)? {
             return Err(Error::new("LIMIT <negative>, <positive> is not allowed"));
         }
         apply_limit(&mut row_ids, limit.lo, limit.hi);
+    }
+    if row_ids.is_empty() {
+        return Ok(QueryResult {
+            columns: vec![aggregate.label.clone()],
+            rows: Vec::new(),
+        });
+    }
+    for row in 0..table.row_count() {
+        if let Some(filter) = &query.filter {
+            if !row_matches(table, row, filter)? {
+                continue;
+            }
+        }
+        feed(&mut accumulator, table, row, &input).map_err(|error| {
+            grouped_aggregate_error(
+                error,
+                aggregate,
+                aggregate_error_at_zero(aggregate).then_some(0),
+            )
+        })?;
     }
     let rows = if row_ids.is_empty() {
         Vec::new()
@@ -16484,6 +17942,13 @@ fn execute_group(
     let mut group_tags = Vec::with_capacity(group_exprs.len());
     for expression in group_exprs {
         let operand = parse_filter_operand(&expression.source, expression.position)?;
+        let selected_projection_position = grouped.and_then(|selection| {
+            selection
+                .keys
+                .iter()
+                .find(|key| key.source.eq_ignore_ascii_case(&expression.source))
+                .map(|key| key.position)
+        });
         let tag = select_operand_tag(table, &operand).map_err(|error| {
             if let Some(name) = error
                 .message
@@ -16494,6 +17959,11 @@ fn execute_group(
                 Error::at(
                     format!("Invalid column: {name}"),
                     expression.position + offset,
+                )
+            } else if error.position.is_none() {
+                Error::at(
+                    error.message,
+                    selected_projection_position.unwrap_or(expression.position),
                 )
             } else {
                 error
@@ -16597,6 +18067,26 @@ fn execute_group(
         value_tags.push(aggregate_order_tag(&input));
         inputs.push(input);
     }
+    if query
+        .limit
+        .is_some_and(|limit| limit.lo == 0 && limit.hi == 0)
+    {
+        let columns = match grouped {
+            Some(grouped) => grouped
+                .select_order
+                .iter()
+                .map(|item| match item {
+                    GroupedSelectItem::Key(index) => grouped.keys[*index].label.clone(),
+                    GroupedSelectItem::Aggregate(index) => grouped.aggregates[*index].label.clone(),
+                })
+                .collect(),
+            None => vec![aggregates[0].label.clone()],
+        };
+        return Ok(QueryResult {
+            columns,
+            rows: Vec::new(),
+        });
+    }
     let mut groups: Vec<(Vec<Scalar>, Vec<Accumulator>)> = Vec::new();
     for row in 0..table.row_count() {
         if let Some(filter) = &query.filter {
@@ -16611,7 +18101,7 @@ fn execute_group(
         if let Some(group) = groups.iter_mut().find(|(found, _)| found == &key) {
             for (index, (accumulator, input)) in group.1.iter_mut().zip(&inputs).enumerate() {
                 let aggregate = &execution_aggregates[index];
-                feed(accumulator, &table.columns, row, input).map_err(|error| {
+                feed(accumulator, table, row, input).map_err(|error| {
                     let position = (aggregate_error_at_zero(aggregate)
                         || aggregate.func == AggFunc::ApproxPercentile)
                         .then_some(0);
@@ -16626,7 +18116,7 @@ fn execute_group(
                 .collect::<Vec<_>>();
             for (index, (accumulator, input)) in accumulators.iter_mut().zip(&inputs).enumerate() {
                 let aggregate = &execution_aggregates[index];
-                feed(accumulator, &table.columns, row, input).map_err(|error| {
+                feed(accumulator, table, row, input).map_err(|error| {
                     let position = (aggregate_error_at_zero(aggregate)
                         || aggregate.func == AggFunc::ApproxPercentile)
                         .then_some(0);
@@ -17806,6 +19296,22 @@ fn aggregate_error_at_zero(aggregate: &AggregateExpr) -> bool {
             | AggFunc::WeightedStdDev
             | AggFunc::WeightedStdDevRel
             | AggFunc::WeightedStdDevFreq
+            | AggFunc::Avg
+            | AggFunc::StdDev
+            | AggFunc::Variance
+            | AggFunc::VarSamp
+            | AggFunc::VarPop
+            | AggFunc::StdDevPop
+            | AggFunc::StdDevSamp
+            | AggFunc::KSum
+            | AggFunc::NSum
+            | AggFunc::GeoMean
+            | AggFunc::Skewness
+            | AggFunc::SkewnessPop
+            | AggFunc::SkewnessSamp
+            | AggFunc::KurtosisPop
+            | AggFunc::KurtosisSamp
+            | AggFunc::Kurtosis
             | AggFunc::ArgMax
             | AggFunc::ArgMin
             | AggFunc::BitAnd
@@ -17831,6 +19337,11 @@ fn same_filter_operand(left: &FilterOperand, right: &FilterOperand) -> bool {
 
 fn same_lower_expr(left: &LowerExpr, right: &LowerExpr) -> bool {
     left.args == right.args
+        && match (&left.nested_concat, &right.nested_concat) {
+            (Some(left), Some(right)) => left.args == right.args,
+            (None, None) => true,
+            _ => false,
+        }
         && match (&left.nested_replace, &right.nested_replace) {
             (Some(left), Some(right)) => {
                 left.args == right.args
@@ -17973,7 +19484,13 @@ fn same_projection(left: &Proj, right: &Proj) -> bool {
         }
         (Proj::Substr(left), Proj::Substr(right)) => left.args == right.args,
         (Proj::Pad(left), Proj::Pad(right)) => {
-            left.args == right.args && left.from_right == right.from_right
+            left.args == right.args
+                && left.from_right == right.from_right
+                && match (&left.nested_value, &right.nested_value) {
+                    (Some(left), Some(right)) => same_lower_expr(left, right),
+                    (None, None) => true,
+                    _ => false,
+                }
         }
         (Proj::RegexpReplace(left), Proj::RegexpReplace(right)) => left.args == right.args,
         (Proj::StartsWith(left), Proj::StartsWith(right)) => left.args == right.args,
@@ -17986,7 +19503,27 @@ fn same_projection(left: &Proj, right: &Proj) -> bool {
         (Proj::Like(left), Proj::Like(right)) => {
             left.args == right.args && left.negated == right.negated && left.regex == right.regex
         }
-        (Proj::Switch(left), Proj::Switch(right)) => left.args == right.args,
+        (Proj::Switch(left), Proj::Switch(right)) => {
+            left.args == right.args
+                && match (&left.case_expr, &right.case_expr) {
+                    (Some(left), Some(right)) => {
+                        left.arms.len() == right.arms.len()
+                            && left.arms.iter().zip(&right.arms).all(|(left, right)| {
+                                left.condition == right.condition
+                                    && same_filter_operand(&left.result, &right.result)
+                            })
+                            && match (&left.else_result, &right.else_result) {
+                                (Some((left, _)), Some((right, _))) => {
+                                    same_filter_operand(left, right)
+                                }
+                                (None, None) => true,
+                                _ => false,
+                            }
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
         (Proj::Bar(left), Proj::Bar(right)) => left.args == right.args,
         (Proj::StrPos(left), Proj::StrPos(right)) => left.args == right.args,
         (Proj::Mid(left), Proj::Mid(right)) => left.args == right.args,
@@ -18213,7 +19750,16 @@ fn filter_operand_dependencies(operand: &FilterOperand) -> Vec<String> {
             }
             Proj::Side(expr) => concat_arg_dependencies(&expr.args),
             Proj::Substr(expr) => concat_arg_dependencies(&expr.args),
-            Proj::Pad(expr) => concat_arg_dependencies(&expr.args),
+            Proj::Pad(expr) => {
+                let mut dependencies = expr.nested_value.as_ref().map_or_else(
+                    || concat_arg_dependencies(&expr.args),
+                    |value| lower_dependencies(value),
+                );
+                dependencies.extend(concat_arg_dependencies(
+                    expr.args.get(1..).unwrap_or_default(),
+                ));
+                dependencies
+            }
             Proj::RegexpReplace(expr) => concat_arg_dependencies(&expr.args),
             Proj::StartsWith(expr) => concat_arg_dependencies(&expr.args),
             Proj::SplitPart(expr) => concat_arg_dependencies(&expr.args),
@@ -18221,7 +19767,21 @@ fn filter_operand_dependencies(operand: &FilterOperand) -> Vec<String> {
             Proj::Glob(expr) => concat_arg_dependencies(&expr.args),
             Proj::Ilike(expr) => concat_arg_dependencies(&expr.args),
             Proj::Like(expr) => concat_arg_dependencies(&expr.args),
-            Proj::Switch(expr) => concat_arg_dependencies(&expr.args),
+            Proj::Switch(expr) => {
+                if let Some(case_expr) = &expr.case_expr {
+                    let mut dependencies = Vec::new();
+                    for arm in &case_expr.arms {
+                        dependencies.extend(filter_dependencies(&arm.condition));
+                        dependencies.extend(filter_operand_dependencies(&arm.result));
+                    }
+                    if let Some((result, _)) = &case_expr.else_result {
+                        dependencies.extend(filter_operand_dependencies(result));
+                    }
+                    dependencies
+                } else {
+                    concat_arg_dependencies(&expr.args)
+                }
+            }
             Proj::Bar(expr) => concat_arg_dependencies(&expr.args),
             Proj::StrPos(expr) => concat_arg_dependencies(&expr.args),
             Proj::Mid(expr) => concat_arg_dependencies(&expr.args),
@@ -18497,6 +20057,9 @@ fn typeof_dependencies(expr: &TypeofExpr) -> Vec<String> {
 }
 
 fn lower_dependencies(expr: &LowerExpr) -> Vec<String> {
+    if let Some(concat) = &expr.nested_concat {
+        return concat_arg_dependencies(&concat.args);
+    }
     if let Some(replace) = &expr.nested_replace {
         let mut dependencies = replace
             .value_trim
@@ -18554,14 +20117,19 @@ fn concat_arg_dependencies(args: &[ConcatArg]) -> Vec<String> {
 
 struct AggColumn {
     index: Option<usize>,
+    literal: Option<Scalar>,
+    expression: Option<Box<FilterOperand>>,
     tag: i32,
     func: AggFunc,
     /// Symbol texts in key order. `sum` of a symbol adds that key.
     symbol_keys: Vec<Scalar>,
     delimiter: char,
     pair_index: Option<usize>,
+    pair_literal: Option<Scalar>,
+    pair_expression: Option<Box<FilterOperand>>,
     pair_tag: i32,
     clock_index: Option<usize>,
+    clock_expression: Option<Box<FilterOperand>>,
     /// Significant digits for `approx_median` and `approx_percentile`. One when omitted.
     precision: i32,
     /// Percentile in the closed interval `0.0..=1.0`. `approx_median` uses `0.5`.
@@ -19097,27 +20665,286 @@ impl Accumulator {
     }
 }
 
-fn aggregate_input(table: &Table, aggregate: &AggregateExpr) -> Result<AggColumn, Error> {
-    let Some(name) = &aggregate.column else {
-        return Ok(AggColumn {
-            index: None,
-            tag: qdb_types::TAG_LONG,
-            func: aggregate.func,
-            symbol_keys: Vec::new(),
-            delimiter: '\0',
-            pair_index: None,
-            pair_tag: qdb_types::TAG_DOUBLE,
-            clock_index: None,
-            precision: 1,
-            percentile: 0.5,
-        });
+fn aggregate_literal_tag(value: &Scalar) -> i32 {
+    match value {
+        Scalar::Null => qdb_types::TAG_DOUBLE,
+        Scalar::Boolean(_) => qdb_types::TAG_BOOLEAN,
+        Scalar::Byte(_) => qdb_types::TAG_BYTE,
+        Scalar::Short(_) => qdb_types::TAG_SHORT,
+        Scalar::Int(_) => qdb_types::TAG_INT,
+        Scalar::Long(_) => qdb_types::TAG_LONG,
+        Scalar::Float(_) => qdb_types::TAG_FLOAT,
+        Scalar::Double(_) => qdb_types::TAG_DOUBLE,
+        Scalar::Text(text) if text.chars().count() == 1 => qdb_types::TAG_CHAR,
+        Scalar::Text(_) => qdb_types::TAG_STRING,
+        Scalar::Date(_) => qdb_types::TAG_DATE,
+        Scalar::Timestamp(_) => qdb_types::TAG_TIMESTAMP,
+        Scalar::Char(_) => qdb_types::TAG_CHAR,
+    }
+}
+
+fn aggregate_literal_input(
+    table: &Table,
+    aggregate: &AggregateExpr,
+    literal: &Scalar,
+) -> Result<AggColumn, Error> {
+    let tag = aggregate_literal_tag(literal);
+    let pair_is_required = matches!(
+        aggregate.func,
+        AggFunc::CovarPop
+            | AggFunc::CovarSamp
+            | AggFunc::Corr
+            | AggFunc::RegrSlope
+            | AggFunc::RegrIntercept
+            | AggFunc::RegrR2
+            | AggFunc::Vwap
+            | AggFunc::WeightedAvg
+            | AggFunc::WeightedStdDev
+            | AggFunc::WeightedStdDevRel
+            | AggFunc::WeightedStdDevFreq
+    );
+    let special_type_rules = matches!(
+        aggregate.func,
+        AggFunc::FirstNotNull
+            | AggFunc::LastNotNull
+            | AggFunc::BitAnd
+            | AggFunc::BitOr
+            | AggFunc::BitXor
+            | AggFunc::Mode
+            | AggFunc::IsOrdered
+            | AggFunc::StringAgg
+            | AggFunc::StringDistinctAgg
+            | AggFunc::Sparkline
+    );
+    if pair_is_required {
+        reject_covar_type(tag)?;
+    } else if !special_type_rules && matches!(tag, qdb_types::TAG_BOOLEAN | qdb_types::TAG_SYMBOL) {
+        return Err(Error::new(format!(
+            "argument type mismatch for function `{}` at #1 expected: DOUBLE, actual: {}",
+            aggregate
+                .label
+                .split('(')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+            qdb_types::type_name(tag)
+        )));
+    }
+    if matches!(aggregate.func, AggFunc::FirstNotNull | AggFunc::LastNotNull)
+        && tag == qdb_types::TAG_BOOLEAN
+    {
+        let fname = null_agg_name(aggregate.func);
+        return Err(Error::new(format!(
+            "there is no matching function `{fname}` with the argument types: (BOOLEAN)"
+        )));
+    }
+    if matches!(
+        aggregate.func,
+        AggFunc::BitAnd | AggFunc::BitOr | AggFunc::BitXor
+    ) && matches!(
+        tag,
+        qdb_types::TAG_BOOLEAN | qdb_types::TAG_FLOAT | qdb_types::TAG_DOUBLE
+    ) {
+        let fname = bit_agg_name(aggregate.func);
+        return Err(Error::new(format!(
+            "there is no matching function `{fname}` with the argument types: ({})",
+            qdb_types::type_name(tag)
+        )));
+    }
+    if aggregate.func == AggFunc::IsOrdered
+        && matches!(
+            tag,
+            qdb_types::TAG_BOOLEAN
+                | qdb_types::TAG_FLOAT
+                | qdb_types::TAG_DOUBLE
+                | qdb_types::TAG_SYMBOL
+        )
+    {
+        return Err(Error::new(format!(
+            "there is no matching function `isOrdered` with the argument types: ({})",
+            qdb_types::type_name(tag)
+        )));
+    }
+    let (pair_index, pair_literal, pair_expression, pair_tag) = if aggregate.func == AggFunc::Twap {
+        let (index, pair_tag) = twap_pair(table, tag, aggregate)?;
+        (index, None, None, pair_tag)
+    } else if let Some(value) = &aggregate.pair_literal {
+        (
+            None,
+            Some(value.clone()),
+            None,
+            aggregate_literal_tag(value),
+        )
+    } else if let Some(expression) = &aggregate.pair_expression {
+        (
+            None,
+            None,
+            Some(expression.clone()),
+            select_operand_tag(table, expression)?,
+        )
+    } else if let Some(name) = &aggregate.pair {
+        let index = table
+            .column_index(name)
+            .ok_or_else(|| Error::new(format!("Invalid column: {name}")))?;
+        (Some(index), None, None, table.meta.columns[index].tag)
+    } else {
+        (None, None, None, qdb_types::TAG_DOUBLE)
     };
-    let index = table
-        .column_index(name)
-        .ok_or_else(|| Error::new(format!("Invalid column: {name}")))?;
-    let tag = table.meta.columns[index].tag;
+    if pair_is_required {
+        reject_covar_type(tag)?;
+        reject_covar_type(pair_tag)?;
+    }
+    Ok(AggColumn {
+        index: None,
+        literal: Some(literal.clone()),
+        expression: None,
+        tag,
+        func: aggregate.func,
+        symbol_keys: Vec::new(),
+        delimiter: '\0',
+        pair_index,
+        pair_literal,
+        pair_expression,
+        pair_tag,
+        clock_index: None,
+        clock_expression: None,
+        precision: 1,
+        percentile: 0.5,
+    })
+}
+
+fn aggregate_expression_input(
+    table: &Table,
+    aggregate: &AggregateExpr,
+    expression: &FilterOperand,
+) -> Result<AggColumn, Error> {
+    let expression_error = |error: Error, source: Option<&str>, position: Option<usize>| {
+        if let Some(name) = error
+            .message
+            .strip_prefix("unknown column `")
+            .and_then(|message| message.strip_suffix('`'))
+        {
+            let offset = source.and_then(|text| text.find(name)).unwrap_or_default();
+            Error::at(
+                format!("Invalid column: {name}"),
+                position.unwrap_or(aggregate.position) + offset,
+            )
+        } else {
+            error
+        }
+    };
+    let tag = select_operand_tag(table, expression).map_err(|error| {
+        expression_error(
+            error,
+            aggregate.column_expression_source.as_deref(),
+            aggregate.column_expression_position,
+        )
+    })?;
+    if !aggregate.extra_more.is_empty()
+        && !matches!(
+            aggregate.func,
+            AggFunc::StringAgg | AggFunc::StringDistinctAgg
+        )
+        && !matches!(aggregate.func, AggFunc::ArgMax | AggFunc::ArgMin)
+    {
+        let mut parts = vec![qdb_types::type_name(tag).to_string()];
+        if aggregate.func == AggFunc::ApproxCountDistinct {
+            if let Some(precision) = &aggregate.precision {
+                parts.push(precision_type_name(precision).to_string());
+            }
+            if aggregate.precision_more {
+                parts.push("INT".to_string());
+            }
+        }
+        if let Some(extra) = &aggregate.extra {
+            parts.push(aggregate_extra_type(table, extra)?);
+        }
+        for extra in &aggregate.extra_more {
+            parts.push(aggregate_extra_type(table, extra)?);
+        }
+        return Err(aggregate_extra_arity_error(aggregate, &parts));
+    }
+    if aggregate.func == AggFunc::ApproxCountDistinct {
+        reject_approx_count_distinct(tag, aggregate)?;
+    }
     if aggregate.func == AggFunc::Haversine {
-        return haversine_input(table, index, tag, aggregate);
+        return haversine_input(table, None, tag, aggregate, Some(expression));
+    }
+    let pair_is_required = matches!(
+        aggregate.func,
+        AggFunc::CovarPop
+            | AggFunc::CovarSamp
+            | AggFunc::Corr
+            | AggFunc::RegrSlope
+            | AggFunc::RegrIntercept
+            | AggFunc::RegrR2
+            | AggFunc::Vwap
+            | AggFunc::WeightedAvg
+            | AggFunc::WeightedStdDev
+            | AggFunc::WeightedStdDevRel
+            | AggFunc::WeightedStdDevFreq
+    );
+    let special_type_rules = matches!(
+        aggregate.func,
+        AggFunc::FirstNotNull
+            | AggFunc::LastNotNull
+            | AggFunc::BitAnd
+            | AggFunc::BitOr
+            | AggFunc::BitXor
+            | AggFunc::Mode
+            | AggFunc::IsOrdered
+            | AggFunc::StringAgg
+            | AggFunc::StringDistinctAgg
+            | AggFunc::Sparkline
+    );
+    if pair_is_required {
+        reject_covar_type(tag)?;
+    } else if !special_type_rules && matches!(tag, qdb_types::TAG_BOOLEAN | qdb_types::TAG_SYMBOL) {
+        return Err(Error::new(format!(
+            "argument type mismatch for function `{}` at #1 expected: DOUBLE, actual: {}",
+            aggregate
+                .label
+                .split('(')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+            qdb_types::type_name(tag)
+        )));
+    }
+    if matches!(aggregate.func, AggFunc::FirstNotNull | AggFunc::LastNotNull)
+        && tag == qdb_types::TAG_BOOLEAN
+    {
+        let fname = null_agg_name(aggregate.func);
+        return Err(Error::new(format!(
+            "there is no matching function `{fname}` with the argument types: (BOOLEAN)"
+        )));
+    }
+    if matches!(
+        aggregate.func,
+        AggFunc::BitAnd | AggFunc::BitOr | AggFunc::BitXor
+    ) && matches!(
+        tag,
+        qdb_types::TAG_BOOLEAN | qdb_types::TAG_FLOAT | qdb_types::TAG_DOUBLE
+    ) {
+        let fname = bit_agg_name(aggregate.func);
+        return Err(Error::new(format!(
+            "there is no matching function `{fname}` with the argument types: ({})",
+            qdb_types::type_name(tag)
+        )));
+    }
+    if aggregate.func == AggFunc::IsOrdered
+        && matches!(
+            tag,
+            qdb_types::TAG_BOOLEAN
+                | qdb_types::TAG_FLOAT
+                | qdb_types::TAG_DOUBLE
+                | qdb_types::TAG_SYMBOL
+        )
+    {
+        return Err(Error::new(format!(
+            "there is no matching function `isOrdered` with the argument types: ({})",
+            qdb_types::type_name(tag)
+        )));
     }
     if aggregate.func == AggFunc::Sparkline {
         if let Some(extra) = &aggregate.fourth_type {
@@ -19128,6 +20955,220 @@ fn aggregate_input(table: &Table, aggregate: &AggregateExpr) -> Result<AggColumn
                         .column_index(column)
                         .ok_or_else(|| Error::new(format!("Invalid column: {column}")))?;
                     types.push(qdb_types::type_name(table.meta.columns[other].tag).to_string());
+                } else if let Some(source) = token.strip_prefix("expr:") {
+                    let expression = parse_filter_operand(source, aggregate.position)?;
+                    let tag = select_operand_tag(table, &expression)?;
+                    types.push(qdb_types::type_name(tag).to_string());
+                } else {
+                    types.push(token.to_string());
+                }
+            }
+            return Err(Error::at(
+                format!(
+                    "there is no matching function `sparkline` with the argument types: ({})",
+                    types.join(", ")
+                ),
+                aggregate.position,
+            ));
+        }
+        if matches!(tag, qdb_types::TAG_BOOLEAN | qdb_types::TAG_SYMBOL) {
+            return Err(Error::at(
+                format!(
+                    "there is no matching function `sparkline` with the argument types: ({})",
+                    qdb_types::type_name(tag)
+                ),
+                aggregate.position,
+            ));
+        }
+    }
+    if matches!(
+        aggregate.func,
+        AggFunc::Count
+            | AggFunc::Min
+            | AggFunc::Max
+            | AggFunc::Sum
+            | AggFunc::Avg
+            | AggFunc::First
+            | AggFunc::Last
+            | AggFunc::CountDistinct
+    ) {
+        if let Some(extra) = &aggregate.extra {
+            let mut parts = vec![qdb_types::type_name(tag).to_string()];
+            parts.push(aggregate_extra_type(table, extra)?);
+            for extra in &aggregate.extra_more {
+                parts.push(aggregate_extra_type(table, extra)?);
+            }
+            let fname = aggregate
+                .label
+                .split('(')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            return Err(Error::at(
+                format!(
+                    "there is no matching function `{fname}` with the argument types: ({})",
+                    parts.join(", ")
+                ),
+                aggregate.position,
+            ));
+        }
+    }
+    let (pair_index, pair_literal, pair_expression, pair_tag) = if aggregate.func == AggFunc::Twap {
+        let (index, tag) = twap_pair(table, tag, aggregate)?;
+        (index, None, None, tag)
+    } else if let Some(value) = &aggregate.pair_literal {
+        (
+            None,
+            Some(value.clone()),
+            None,
+            aggregate_literal_tag(value),
+        )
+    } else if let Some(expression) = &aggregate.pair_expression {
+        let tag = select_operand_tag(table, expression).map_err(|error| {
+            expression_error(
+                error,
+                aggregate.pair_expression_source.as_deref(),
+                aggregate.pair_expression_position,
+            )
+        })?;
+        (None, None, Some(expression.clone()), tag)
+    } else if let Some(name) = &aggregate.pair {
+        let index = table
+            .column_index(name)
+            .ok_or_else(|| Error::new(format!("Invalid column: {name}")))?;
+        (Some(index), None, None, table.meta.columns[index].tag)
+    } else {
+        (None, None, None, qdb_types::TAG_DOUBLE)
+    };
+    if pair_is_required {
+        reject_covar_type(pair_tag)?;
+    }
+    if matches!(aggregate.func, AggFunc::ArgMax | AggFunc::ArgMin) {
+        let _ = arg_max_pair(table, tag, aggregate)?;
+    }
+    let (precision, percentile) = match aggregate.func {
+        AggFunc::ApproxMedian => (median_precision(table, tag, aggregate)?, 0.5),
+        AggFunc::ApproxPercentile => percentile_spec(table, tag, aggregate)?,
+        AggFunc::PercentileDisc => (
+            1,
+            percentile_disc_spec(table, tag, aggregate, "percentile_disc")?,
+        ),
+        AggFunc::QuantileDisc => (
+            1,
+            percentile_disc_spec(table, tag, aggregate, "quantile_disc")?,
+        ),
+        AggFunc::PercentileCont => (
+            1,
+            percentile_disc_spec(table, tag, aggregate, "percentile_cont")?,
+        ),
+        AggFunc::QuantileCont => (
+            1,
+            percentile_disc_spec(table, tag, aggregate, "quantile_cont")?,
+        ),
+        _ => (1, 0.5),
+    };
+    let delimiter = if matches!(
+        aggregate.func,
+        AggFunc::StringAgg | AggFunc::StringDistinctAgg
+    ) {
+        let fname = if aggregate.func == AggFunc::StringDistinctAgg {
+            "string_distinct_agg"
+        } else {
+            "string_agg"
+        };
+        string_agg_delimiter(table, tag, aggregate, fname)?
+    } else {
+        '\0'
+    };
+    Ok(AggColumn {
+        index: None,
+        literal: None,
+        expression: Some(Box::new(expression.clone())),
+        tag,
+        func: aggregate.func,
+        symbol_keys: Vec::new(),
+        delimiter,
+        pair_index,
+        pair_literal,
+        pair_expression,
+        pair_tag,
+        clock_index: None,
+        clock_expression: None,
+        precision,
+        percentile,
+    })
+}
+
+fn aggregate_input(table: &Table, aggregate: &AggregateExpr) -> Result<AggColumn, Error> {
+    if let Some(expression) = &aggregate.column_expression {
+        return aggregate_expression_input(table, aggregate, expression);
+    }
+    let Some(name) = &aggregate.column else {
+        if let Some(literal) = &aggregate.column_literal {
+            return aggregate_literal_input(table, aggregate, literal);
+        }
+        return Ok(AggColumn {
+            index: None,
+            literal: None,
+            expression: None,
+            tag: qdb_types::TAG_LONG,
+            func: aggregate.func,
+            symbol_keys: Vec::new(),
+            delimiter: '\0',
+            pair_index: None,
+            pair_literal: None,
+            pair_expression: None,
+            pair_tag: qdb_types::TAG_DOUBLE,
+            clock_index: None,
+            clock_expression: None,
+            precision: 1,
+            percentile: 0.5,
+        });
+    };
+    let index = table
+        .column_index(name)
+        .ok_or_else(|| Error::new(format!("Invalid column: {name}")))?;
+    let tag = table.meta.columns[index].tag;
+    if !aggregate.extra_more.is_empty()
+        && !matches!(
+            aggregate.func,
+            AggFunc::StringAgg | AggFunc::StringDistinctAgg
+        )
+        && !matches!(aggregate.func, AggFunc::ArgMax | AggFunc::ArgMin)
+    {
+        let mut parts = vec![qdb_types::type_name(tag).to_string()];
+        if aggregate.func == AggFunc::ApproxCountDistinct {
+            if let Some(precision) = &aggregate.precision {
+                parts.push(precision_type_name(precision).to_string());
+            }
+            if aggregate.precision_more {
+                parts.push("INT".to_string());
+            }
+        }
+        if let Some(extra) = &aggregate.extra {
+            parts.push(aggregate_extra_type(table, extra)?);
+        }
+        for extra in &aggregate.extra_more {
+            parts.push(aggregate_extra_type(table, extra)?);
+        }
+        return Err(aggregate_extra_arity_error(aggregate, &parts));
+    }
+    if aggregate.func == AggFunc::Haversine {
+        return haversine_input(table, Some(index), tag, aggregate, None);
+    }
+    if aggregate.func == AggFunc::Sparkline {
+        if let Some(extra) = &aggregate.fourth_type {
+            let mut types = vec![qdb_types::type_name(tag).to_string()];
+            for token in extra.split(", ") {
+                if let Some(column) = token.strip_prefix("col:") {
+                    let other = table
+                        .column_index(column)
+                        .ok_or_else(|| Error::new(format!("Invalid column: {column}")))?;
+                    types.push(qdb_types::type_name(table.meta.columns[other].tag).to_string());
+                } else if let Some(source) = token.strip_prefix("expr:") {
+                    let expression = parse_filter_operand(source, aggregate.position)?;
+                    let tag = select_operand_tag(table, &expression)?;
+                    types.push(qdb_types::type_name(tag).to_string());
                 } else {
                     types.push(token.to_string());
                 }
@@ -19144,11 +21185,44 @@ fn aggregate_input(table: &Table, aggregate: &AggregateExpr) -> Result<AggColumn
             )));
         }
     }
+    if matches!(
+        aggregate.func,
+        AggFunc::Count
+            | AggFunc::Min
+            | AggFunc::Max
+            | AggFunc::Sum
+            | AggFunc::Avg
+            | AggFunc::First
+            | AggFunc::Last
+            | AggFunc::CountDistinct
+    ) {
+        if let Some(extra) = &aggregate.extra {
+            let mut parts = vec![qdb_types::type_name(tag).to_string()];
+            parts.push(aggregate_extra_type(table, extra)?);
+            for extra in &aggregate.extra_more {
+                parts.push(aggregate_extra_type(table, extra)?);
+            }
+            let fname = aggregate
+                .label
+                .split('(')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            return Err(Error::at(
+                format!(
+                    "there is no matching function `{fname}` with the argument types: ({})",
+                    parts.join(", ")
+                ),
+                aggregate.position,
+            ));
+        }
+    }
     if matches!(aggregate.func, AggFunc::FirstNotNull | AggFunc::LastNotNull) {
         let fname = null_agg_name(aggregate.func);
         if let Some(extra) = &aggregate.extra {
             let second = match extra {
                 AggregateExtra::Type(kind) => kind.clone(),
+                AggregateExtra::Expression(_, _, _) => "TIMESTAMP".to_string(),
                 AggregateExtra::Column(name) => {
                     let other = table
                         .column_index(name)
@@ -19179,6 +21253,7 @@ fn aggregate_input(table: &Table, aggregate: &AggregateExpr) -> Result<AggColumn
         if let Some(extra) = &aggregate.extra {
             let second = match extra {
                 AggregateExtra::Type(kind) => kind.clone(),
+                AggregateExtra::Expression(_, _, _) => "TIMESTAMP".to_string(),
                 AggregateExtra::Column(name) => {
                     let other = table
                         .column_index(name)
@@ -19207,6 +21282,7 @@ fn aggregate_input(table: &Table, aggregate: &AggregateExpr) -> Result<AggColumn
         if let Some(extra) = &aggregate.extra {
             let second = match extra {
                 AggregateExtra::Type(kind) => kind.clone(),
+                AggregateExtra::Expression(_, _, _) => "TIMESTAMP".to_string(),
                 AggregateExtra::Column(name) => {
                     let other = table
                         .column_index(name)
@@ -19389,13 +21465,18 @@ fn aggregate_input(table: &Table, aggregate: &AggregateExpr) -> Result<AggColumn
     };
     Ok(AggColumn {
         index: Some(index),
+        literal: None,
+        expression: None,
         tag,
         func: aggregate.func,
         symbol_keys,
         delimiter,
         pair_index,
+        pair_literal: aggregate.pair_literal.clone(),
+        pair_expression: aggregate.pair_expression.clone(),
         pair_tag,
         clock_index: None,
+        clock_expression: None,
         precision,
         percentile,
     })
@@ -19403,9 +21484,10 @@ fn aggregate_input(table: &Table, aggregate: &AggregateExpr) -> Result<AggColumn
 
 fn haversine_input(
     table: &Table,
-    index: usize,
+    index: Option<usize>,
     tag: i32,
     aggregate: &AggregateExpr,
+    expression: Option<&FilterOperand>,
 ) -> Result<AggColumn, Error> {
     if !haversine_number(tag) {
         return Err(Error::new(format!(
@@ -19413,31 +21495,40 @@ fn haversine_input(
             qdb_types::type_name(tag)
         )));
     }
-    let lon_name = aggregate
-        .pair
-        .as_deref()
-        .ok_or_else(|| Error::new("internal: haversine longitude"))?;
-    let lon = table
-        .column_index(lon_name)
-        .ok_or_else(|| Error::new(format!("Invalid column: {lon_name}")))?;
-    let lon_tag = table.meta.columns[lon].tag;
+    let (lon, lon_expression, lon_tag) = if let Some(name) = &aggregate.pair {
+        let index = table
+            .column_index(name)
+            .ok_or_else(|| Error::new(format!("Invalid column: {name}")))?;
+        (Some(index), None, table.meta.columns[index].tag)
+    } else if let Some(expression) = &aggregate.pair_expression {
+        (
+            None,
+            Some(expression.clone()),
+            select_operand_tag(table, expression)?,
+        )
+    } else {
+        return Err(Error::new("internal: haversine longitude"));
+    };
     if !haversine_number(lon_tag) {
         return Err(Error::new(format!(
             "argument type mismatch for function `haversine_dist_deg` at #2 expected: DOUBLE, actual: {}",
             qdb_types::type_name(lon_tag)
         )));
     }
-    let AggregateExtra::Column(clock_name) = aggregate
-        .extra
-        .as_ref()
-        .ok_or_else(|| Error::new("internal: haversine timestamp"))?
-    else {
-        return Err(Error::new("internal: haversine timestamp"));
+    let (clock, clock_expression, clock_tag) = match aggregate.extra.as_ref() {
+        Some(AggregateExtra::Column(name)) => {
+            let index = table
+                .column_index(name)
+                .ok_or_else(|| Error::new(format!("Invalid column: {name}")))?;
+            (Some(index), None, table.meta.columns[index].tag)
+        }
+        Some(AggregateExtra::Expression(expression, _, _)) => (
+            None,
+            Some(expression.clone()),
+            select_operand_tag(table, expression)?,
+        ),
+        _ => return Err(Error::new("internal: haversine timestamp")),
     };
-    let clock = table
-        .column_index(clock_name)
-        .ok_or_else(|| Error::new(format!("Invalid column: {clock_name}")))?;
-    let clock_tag = table.meta.columns[clock].tag;
     if !haversine_clock(clock_tag) {
         return Err(Error::new(format!(
             "argument type mismatch for function `haversine_dist_deg` at #3 expected: TIMESTAMP, actual: {}",
@@ -19445,17 +21536,53 @@ fn haversine_input(
         )));
     }
     Ok(AggColumn {
-        index: Some(index),
+        index,
+        literal: None,
+        expression: expression.cloned().map(Box::new),
         tag,
         func: aggregate.func,
         symbol_keys: Vec::new(),
         delimiter: '\0',
-        pair_index: Some(lon),
+        pair_index: lon,
+        pair_literal: None,
+        pair_expression: lon_expression,
         pair_tag: lon_tag,
-        clock_index: Some(clock),
+        clock_index: clock,
+        clock_expression,
         precision: 1,
         percentile: 0.5,
     })
+}
+
+fn aggregate_extra_type(table: &Table, extra: &AggregateExtra) -> Result<String, Error> {
+    match extra {
+        AggregateExtra::Type(kind) => Ok(kind.clone()),
+        AggregateExtra::Column(name) => {
+            let index = table
+                .column_index(name)
+                .ok_or_else(|| Error::new(format!("Invalid column: {name}")))?;
+            Ok(qdb_types::type_name(table.meta.columns[index].tag).to_string())
+        }
+        AggregateExtra::Expression(expression, _, _) => {
+            Ok(qdb_types::type_name(select_operand_tag(table, expression)?).to_string())
+        }
+    }
+}
+
+fn aggregate_extra_arity_error(aggregate: &AggregateExpr, parts: &[String]) -> Error {
+    let fname = aggregate
+        .label
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    Error::at(
+        format!(
+            "there is no matching function `{fname}` with the argument types: ({})",
+            parts.join(", ")
+        ),
+        aggregate.position,
+    )
 }
 
 fn haversine_number(tag: i32) -> bool {
@@ -19544,15 +21671,21 @@ fn aggregate_order_tag(input: &AggColumn) -> i32 {
     }
 }
 
-fn contribution(
-    columns: &[Vec<Scalar>],
-    row: usize,
-    input: &AggColumn,
-) -> Result<Option<Scalar>, Error> {
-    let Some(index) = input.index else {
+fn contribution(table: &Table, row: usize, input: &AggColumn) -> Result<Option<Scalar>, Error> {
+    let columns = &table.columns;
+    let value = if let Some(index) = input.index {
+        &columns[index][row]
+    } else if let Some(value) = &input.literal {
+        value
+    } else if let Some(expression) = &input.expression {
+        return contribution_value(&eval_select_operand(table, row, expression)?.0, input);
+    } else {
         return Ok(Some(Scalar::Long(1)));
     };
-    let value = &columns[index][row];
+    contribution_value(value, input)
+}
+
+fn contribution_value(value: &Scalar, input: &AggColumn) -> Result<Option<Scalar>, Error> {
     let skipped =
         value.is_null() || (input.tag == qdb_types::TAG_CHAR && matches!(value, Scalar::Char(0)));
     match input.func {
@@ -19632,6 +21765,22 @@ fn contribution(
     }
 }
 
+fn aggregate_arg_value(
+    table: &Table,
+    row: usize,
+    index: Option<usize>,
+    literal: Option<&Scalar>,
+    expression: Option<&FilterOperand>,
+    error: &'static str,
+) -> Result<Scalar, Error> {
+    match (index, literal, expression) {
+        (Some(index), _, _) => Ok(table.columns[index][row].clone()),
+        (None, Some(value), _) => Ok(value.clone()),
+        (None, None, Some(expression)) => Ok(eval_select_operand(table, row, expression)?.0),
+        (None, None, None) => Err(Error::new(error)),
+    }
+}
+
 fn sum_addend(value: &Scalar, input: &AggColumn) -> Result<Option<Scalar>, Error> {
     if value.is_null() || (input.tag == qdb_types::TAG_CHAR && matches!(value, Scalar::Char(0))) {
         return Ok(None);
@@ -19695,7 +21844,7 @@ fn scalar_text(value: &Scalar) -> String {
 
 fn update_haversine(
     accumulator: &mut Accumulator,
-    columns: &[Vec<Scalar>],
+    table: &Table,
     row: usize,
     input: &AggColumn,
 ) -> Result<(), Error> {
@@ -19709,14 +21858,33 @@ fn update_haversine(
     else {
         return Err(Error::new("internal: haversine accumulator"));
     };
-    let (Some(lat_index), Some(lon_index), Some(clock_index)) =
-        (input.index, input.pair_index, input.clock_index)
-    else {
-        return Err(Error::new("internal: haversine columns"));
-    };
-    let lat = haversine_degrees(&columns[lat_index][row]);
-    let lon = haversine_degrees(&columns[lon_index][row]);
-    let ts = haversine_timestamp(&columns[clock_index][row]);
+    let lat_value = aggregate_arg_value(
+        table,
+        row,
+        input.index,
+        input.literal.as_ref(),
+        input.expression.as_deref(),
+        "internal: haversine latitude",
+    )?;
+    let lon_value = aggregate_arg_value(
+        table,
+        row,
+        input.pair_index,
+        input.pair_literal.as_ref(),
+        input.pair_expression.as_deref(),
+        "internal: haversine longitude",
+    )?;
+    let clock_value = aggregate_arg_value(
+        table,
+        row,
+        input.clock_index,
+        None,
+        input.clock_expression.as_deref(),
+        "internal: haversine timestamp",
+    )?;
+    let lat = haversine_degrees(&lat_value);
+    let lon = haversine_degrees(&lon_value);
+    let ts = haversine_timestamp(&clock_value);
     if !*has_last {
         *last_lat = lat;
         *last_lon = lon;
@@ -19776,36 +21944,57 @@ fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 
 fn feed(
     accumulator: &mut Accumulator,
-    columns: &[Vec<Scalar>],
+    table: &Table,
     row: usize,
     input: &AggColumn,
 ) -> Result<(), Error> {
+    let columns = &table.columns;
     if input.func == AggFunc::Haversine {
-        return update_haversine(accumulator, columns, row, input);
+        return update_haversine(accumulator, table, row, input);
     }
     if input.func == AggFunc::Vwap {
-        let price_index = input
-            .index
-            .ok_or_else(|| Error::new("internal: vwap column"))?;
-        let weight_index = input
-            .pair_index
-            .ok_or_else(|| Error::new("internal: vwap weight"))?;
-        let price = covar_value(&columns[price_index][row], input.tag)?;
-        let weight = covar_value(&columns[weight_index][row], input.pair_tag)?;
+        let price_value = aggregate_arg_value(
+            table,
+            row,
+            input.index,
+            input.literal.as_ref(),
+            input.expression.as_deref(),
+            "internal: vwap column",
+        )?;
+        let weight_value = aggregate_arg_value(
+            table,
+            row,
+            input.pair_index,
+            input.pair_literal.as_ref(),
+            input.pair_expression.as_deref(),
+            "internal: vwap weight",
+        )?;
+        let price = covar_value(&price_value, input.tag)?;
+        let weight = covar_value(&weight_value, input.pair_tag)?;
         if let (Some(price), Some(weight)) = (price, weight) {
             update_vwap(accumulator, price, weight);
         }
         return Ok(());
     }
     if input.func == AggFunc::WeightedAvg {
-        let price_index = input
-            .index
-            .ok_or_else(|| Error::new("internal: weighted_avg column"))?;
-        let weight_index = input
-            .pair_index
-            .ok_or_else(|| Error::new("internal: weighted_avg weight"))?;
-        let price = weighted_avg_value(&columns[price_index][row], input.tag)?;
-        let weight = weighted_avg_value(&columns[weight_index][row], input.pair_tag)?;
+        let price_value = aggregate_arg_value(
+            table,
+            row,
+            input.index,
+            input.literal.as_ref(),
+            input.expression.as_deref(),
+            "internal: weighted_avg column",
+        )?;
+        let weight_value = aggregate_arg_value(
+            table,
+            row,
+            input.pair_index,
+            input.pair_literal.as_ref(),
+            input.pair_expression.as_deref(),
+            "internal: weighted_avg weight",
+        )?;
+        let price = weighted_avg_value(&price_value, input.tag)?;
+        let weight = weighted_avg_value(&weight_value, input.pair_tag)?;
         update_weighted_avg(accumulator, price, weight);
         return Ok(());
     }
@@ -19813,25 +22002,40 @@ fn feed(
         input.func,
         AggFunc::WeightedStdDev | AggFunc::WeightedStdDevRel | AggFunc::WeightedStdDevFreq
     ) {
-        let price_index = input
-            .index
-            .ok_or_else(|| Error::new("internal: weighted_stddev column"))?;
-        let weight_index = input
-            .pair_index
-            .ok_or_else(|| Error::new("internal: weighted_stddev weight"))?;
-        let price = weighted_avg_value(&columns[price_index][row], input.tag)?;
-        let weight = weighted_avg_value(&columns[weight_index][row], input.pair_tag)?;
+        let price_value = aggregate_arg_value(
+            table,
+            row,
+            input.index,
+            input.literal.as_ref(),
+            input.expression.as_deref(),
+            "internal: weighted_stddev column",
+        )?;
+        let weight_value = aggregate_arg_value(
+            table,
+            row,
+            input.pair_index,
+            input.pair_literal.as_ref(),
+            input.pair_expression.as_deref(),
+            "internal: weighted_stddev weight",
+        )?;
+        let price = weighted_avg_value(&price_value, input.tag)?;
+        let weight = weighted_avg_value(&weight_value, input.pair_tag)?;
         update_weighted_stddev(accumulator, price, weight);
         return Ok(());
     }
     if input.func == AggFunc::Twap {
-        let price_index = input
-            .index
-            .ok_or_else(|| Error::new("internal: twap column"))?;
+        let price_value = aggregate_arg_value(
+            table,
+            row,
+            input.index,
+            input.literal.as_ref(),
+            input.expression.as_deref(),
+            "internal: twap column",
+        )?;
         let ts_index = input
             .pair_index
             .ok_or_else(|| Error::new("internal: twap timestamp"))?;
-        let price = covar_value(&columns[price_index][row], input.tag)?;
+        let price = covar_value(&price_value, input.tag)?;
         let timestamp = match &columns[ts_index][row] {
             Scalar::Timestamp(micros) => Some(*micros),
             _ => None,
@@ -19852,14 +22056,24 @@ fn feed(
             | AggFunc::RegrIntercept
             | AggFunc::RegrR2
     ) {
-        let y_index = input
-            .index
-            .ok_or_else(|| Error::new("internal: covar column"))?;
-        let x_index = input
-            .pair_index
-            .ok_or_else(|| Error::new("internal: covar pair"))?;
-        let y = covar_value(&columns[y_index][row], input.tag)?;
-        let x = covar_value(&columns[x_index][row], input.pair_tag)?;
+        let y_value = aggregate_arg_value(
+            table,
+            row,
+            input.index,
+            input.literal.as_ref(),
+            input.expression.as_deref(),
+            "internal: covar column",
+        )?;
+        let x_value = aggregate_arg_value(
+            table,
+            row,
+            input.pair_index,
+            input.pair_literal.as_ref(),
+            input.pair_expression.as_deref(),
+            "internal: covar pair",
+        )?;
+        let y = covar_value(&y_value, input.tag)?;
+        let x = covar_value(&x_value, input.pair_tag)?;
         if let (Some(y), Some(x)) = (y, x) {
             if matches!(
                 input.func,
@@ -19873,11 +22087,11 @@ fn feed(
         return Ok(());
     }
     if matches!(input.func, AggFunc::ArgMax | AggFunc::ArgMin) {
-        update_arg_max(accumulator, columns, row, input)?;
+        update_arg_max(accumulator, table, row, input)?;
         return Ok(());
     }
     if input.func == AggFunc::IsOrdered {
-        update_is_ordered(accumulator, columns, row, input)?;
+        update_is_ordered(accumulator, table, row, input)?;
         return Ok(());
     }
     if matches!(
@@ -19887,10 +22101,10 @@ fn feed(
             | AggFunc::PercentileCont
             | AggFunc::QuantileCont
     ) {
-        update_percentile_disc(accumulator, columns, row, input)?;
+        update_percentile_disc(accumulator, table, row, input)?;
         return Ok(());
     }
-    absorb(accumulator, contribution(columns, row, input)?, input.func);
+    absorb(accumulator, contribution(table, row, input)?, input.func);
     Ok(())
 }
 
@@ -19900,6 +22114,37 @@ fn covar_pair(
     aggregate: &AggregateExpr,
 ) -> Result<(Option<usize>, i32), Error> {
     reject_covar_type(tag)?;
+    if let Some(expression) = &aggregate.pair_expression {
+        let pair_tag = select_operand_tag(table, expression).map_err(|error| {
+            if let Some(name) = error
+                .message
+                .strip_prefix("unknown column `")
+                .and_then(|message| message.strip_suffix('`'))
+            {
+                let offset = aggregate
+                    .pair_expression_source
+                    .as_deref()
+                    .and_then(|source| source.find(name))
+                    .unwrap_or_default();
+                Error::at(
+                    format!("Invalid column: {name}"),
+                    aggregate
+                        .pair_expression_position
+                        .unwrap_or(aggregate.position)
+                        + offset,
+                )
+            } else {
+                error
+            }
+        })?;
+        reject_covar_type(pair_tag)?;
+        return Ok((None, pair_tag));
+    }
+    if let Some(value) = &aggregate.pair_literal {
+        let pair_tag = aggregate_literal_tag(value);
+        reject_covar_type(pair_tag)?;
+        return Ok((None, pair_tag));
+    }
     let name = aggregate
         .pair
         .as_deref()
@@ -19943,8 +22188,7 @@ fn covar_value(value: &Scalar, tag: i32) -> Result<Option<f64>, Error> {
         },
         qdb_types::TAG_STRING | qdb_types::TAG_VARCHAR => {
             let text = scalar_text(value);
-            let parsed = parse_questdb_f64(&text).filter(|number| number.is_finite());
-            let Some(number) = parsed else {
+            let Some(number) = parse_questdb_f64(&text) else {
                 let kind = qdb_types::type_name(tag);
                 return Err(Error::new(format!(
                     "inconvertible value: `{text}` [{kind} -> DOUBLE]"
@@ -19954,8 +22198,7 @@ fn covar_value(value: &Scalar, tag: i32) -> Result<Option<f64>, Error> {
         }
         qdb_types::TAG_CHAR => {
             let text = scalar_text(value);
-            let parsed = parse_questdb_f64(&text).filter(|number| number.is_finite());
-            let Some(number) = parsed else {
+            let Some(number) = parse_questdb_f64(&text) else {
                 return Err(Error::new(format!(
                     "inconvertible value: {text} [CHAR -> DOUBLE]"
                 )));
@@ -19999,27 +22242,36 @@ fn sparkline_scalar(values: &[f64], params: Option<SparkParams>) -> Result<Scala
     if values.is_empty() {
         return Ok(Scalar::Null);
     }
-    let (user_min, user_max, width) = match params {
+    let (user_min, user_max, width, function_position) = match params {
         Some(params) => {
             let width = match params.width {
                 Some(width) if width >= 1 => width as usize,
-                _ => return Err(Error::new("width must be a positive integer")),
+                _ => {
+                    return Err(Error::at(
+                        "width must be a positive integer",
+                        params.width_position,
+                    ));
+                }
             };
             (
                 params.min_bits.map(f64::from_bits),
                 params.max_bits.map(f64::from_bits),
                 width,
+                params.function_position,
             )
         }
-        None => (None, None, values.len()),
+        None => (None, None, values.len(), 0),
     };
     if let (Some(min), Some(max)) = (user_min, user_max) {
         if min > max {
-            return Err(Error::new(format!(
-                "sparkline() min must not exceed max [min={}, max={}]",
-                spark_bound_text(min),
-                spark_bound_text(max)
-            )));
+            return Err(Error::at(
+                format!(
+                    "sparkline() min must not exceed max [min={}, max={}]",
+                    spark_bound_text(min),
+                    spark_bound_text(max)
+                ),
+                function_position,
+            ));
         }
     }
     let mut min = values[0];
@@ -20081,6 +22333,12 @@ fn twap_pair(
     aggregate: &AggregateExpr,
 ) -> Result<(Option<usize>, i32), Error> {
     reject_covar_type(tag)?;
+    if aggregate.pair_expression.is_some() || aggregate.pair_literal.is_some() {
+        return Err(Error::at(
+            "twap() requires the table's designated timestamp as the second argument",
+            aggregate.position,
+        ));
+    }
     let name = aggregate
         .pair
         .as_deref()
@@ -20089,8 +22347,9 @@ fn twap_pair(
         .column_index(name)
         .ok_or_else(|| Error::new(format!("Invalid column: {name}")))?;
     if index as i32 != table.meta.timestamp_index {
-        return Err(Error::new(
+        return Err(Error::at(
             "twap() requires the table's designated timestamp as the second argument",
+            aggregate.position,
         ));
     }
     Ok((Some(index), table.meta.columns[index].tag))
@@ -20375,6 +22634,10 @@ fn start_accumulator(aggregate: &AggregateExpr, input: &AggColumn) -> Accumulato
                     Some(Scalar::Long(number)) => i32::try_from(number).ok(),
                     _ => None,
                 },
+                function_position: aggregate
+                    .spark_function_position
+                    .unwrap_or(aggregate.position),
+                width_position: aggregate.spark_width_position.unwrap_or(aggregate.position),
             });
         }
     }
@@ -20444,10 +22707,28 @@ fn string_agg_delimiter(
             .as_ref()
             .map(separator_type_name)
             .unwrap_or("CHAR");
+        let third = match &aggregate.extra {
+            Some(AggregateExtra::Column(name)) => {
+                let index = table
+                    .column_index(name)
+                    .ok_or_else(|| Error::new(format!("Invalid column: {name}")))?;
+                qdb_types::type_name(table.meta.columns[index].tag).to_string()
+            }
+            Some(AggregateExtra::Type(kind)) => kind.clone(),
+            Some(AggregateExtra::Expression(_, _, _)) => "TIMESTAMP".to_string(),
+            None => separator_type_name(more).to_string(),
+        };
+        let mut parts = vec![
+            qdb_types::type_name(tag).to_string(),
+            second.to_string(),
+            third,
+        ];
+        for extra in &aggregate.extra_more {
+            parts.push(aggregate_extra_type(table, extra)?);
+        }
         return Err(Error::new(format!(
-            "there is no matching function `{fname}` with the argument types: ({}, {second}, {})",
-            qdb_types::type_name(tag),
-            separator_type_name(more)
+            "there is no matching function `{fname}` with the argument types: ({})",
+            parts.join(", ")
         )));
     }
     let Some(separator) = &aggregate.separator else {
@@ -20479,7 +22760,7 @@ fn string_agg_delimiter(
 fn separator_type_name(value: &Scalar) -> &'static str {
     match value {
         Scalar::Null => "CHAR",
-        Scalar::Text(text) if text.chars().count() <= 1 => "CHAR",
+        Scalar::Text(text) if text.encode_utf16().count() <= 1 => "CHAR",
         _ => "STRING",
     }
 }
@@ -20504,10 +22785,10 @@ fn reject_approx_count_distinct(tag: i32, aggregate: &AggregateExpr) -> Result<(
             .as_ref()
             .map(precision_type_name)
             .unwrap_or("INT");
-        return Err(Error::new(format!(
+        return Err(Error::at(format!(
             "there is no matching function `approx_count_distinct` with the argument types: ({}, {second}, INT)",
             qdb_types::type_name(tag)
-        )));
+        ), aggregate.position));
     }
     if !supported {
         let message = match &aggregate.precision {
@@ -20521,18 +22802,21 @@ fn reject_approx_count_distinct(tag: i32, aggregate: &AggregateExpr) -> Result<(
                 qdb_types::type_name(tag)
             ),
         };
-        return Err(Error::new(message));
+        return Err(Error::at(message, aggregate.position));
     }
     if let Some(precision) = &aggregate.precision {
         let in_range = matches!(precision, Scalar::Long(number) if (4..=18).contains(number));
         if !in_range {
             if matches!(precision, Scalar::Double(_)) {
-                return Err(Error::new(format!(
+                return Err(Error::at(format!(
                     "there is no matching function `approx_count_distinct` with the argument types: ({}, DOUBLE)",
                     qdb_types::type_name(tag)
-                )));
+                ), aggregate.position));
             }
-            return Err(Error::new("precision must be between 4 and 18"));
+            return Err(Error::at(
+                "precision must be between 4 and 18",
+                aggregate.position,
+            ));
         }
     }
     Ok(())
@@ -20544,7 +22828,7 @@ fn precision_type_name(value: &Scalar) -> &'static str {
         Scalar::Long(number) if *number > i64::from(i32::MIN) && *number <= i64::from(i32::MAX) => {
             "INT"
         }
-        Scalar::Null => "INT",
+        Scalar::Null => "NULL",
         _ => "LONG",
     }
 }
@@ -20555,9 +22839,10 @@ fn approx_distinct_value(value: &Scalar, input: &AggColumn) -> Result<Option<Sca
             let text = scalar_text(value);
             let Some(number) = parse_integer_text(&text) else {
                 let kind = qdb_types::type_name(input.tag);
-                return Err(Error::new(format!(
-                    "inconvertible value: `{text}` [{kind} -> LONG]"
-                )));
+                return Err(Error::at(
+                    format!("inconvertible value: `{text}` [{kind} -> LONG]"),
+                    0,
+                ));
             };
             Ok(Some(Scalar::Long(number)))
         }
@@ -20565,9 +22850,10 @@ fn approx_distinct_value(value: &Scalar, input: &AggColumn) -> Result<Option<Sca
             let text = scalar_text(value);
             let parsed = parse_integer_text(&text).and_then(|number| i32::try_from(number).ok());
             let Some(number) = parsed else {
-                return Err(Error::new(format!(
-                    "inconvertible value: {text} [CHAR -> INT]"
-                )));
+                return Err(Error::at(
+                    format!("inconvertible value: {text} [CHAR -> INT]"),
+                    0,
+                ));
             };
             Ok(Some(Scalar::Int(number)))
         }
@@ -20717,8 +23003,7 @@ fn stddev_addend(value: &Scalar, input: &AggColumn) -> Result<Option<Scalar>, Er
         },
         qdb_types::TAG_STRING | qdb_types::TAG_VARCHAR => {
             let text = scalar_text(value);
-            let parsed = parse_questdb_f64(&text).filter(|number| number.is_finite());
-            let Some(number) = parsed else {
+            let Some(number) = parse_questdb_f64(&text) else {
                 let kind = qdb_types::type_name(input.tag);
                 return Err(Error::new(format!(
                     "inconvertible value: `{text}` [{kind} -> DOUBLE]"
@@ -20728,8 +23013,7 @@ fn stddev_addend(value: &Scalar, input: &AggColumn) -> Result<Option<Scalar>, Er
         }
         qdb_types::TAG_CHAR => {
             let text = scalar_text(value);
-            let parsed = parse_questdb_f64(&text).filter(|number| number.is_finite());
-            let Some(number) = parsed else {
+            let Some(number) = parse_questdb_f64(&text) else {
                 return Err(Error::new(format!(
                     "inconvertible value: {text} [CHAR -> DOUBLE]"
                 )));
@@ -20760,25 +23044,36 @@ fn arg_max_pair(
     if let Some(kind) = &aggregate.third_type {
         let second = match &aggregate.pair {
             Some(name) => median_column_type(table, name)?,
+            None if aggregate.pair_expression.is_some() => qdb_types::type_name(
+                select_operand_tag(table, aggregate.pair_expression.as_ref().unwrap())?,
+            )
+            .to_string(),
             None => "UNKNOWN".to_string(),
         };
         let third = percentile_shown_type(table, kind)?;
-        return Err(arg_types(aggregate.func, &[first, second, third]));
+        let mut parts = vec![first, second, third];
+        for extra in &aggregate.extra_more {
+            parts.push(aggregate_extra_type(table, extra)?);
+        }
+        return Err(arg_types(aggregate.func, &parts));
     }
-    let Some(name) = &aggregate.pair else {
+    let (other, key_tag) = if let Some(expression) = &aggregate.pair_expression {
+        (None, select_operand_tag(table, expression)?)
+    } else if let Some(name) = &aggregate.pair {
+        let other = table
+            .column_index(name)
+            .ok_or_else(|| Error::new(format!("Invalid column: {name}")))?;
+        (Some(other), table.meta.columns[other].tag)
+    } else {
         return Err(arg_types(aggregate.func, &[first]));
     };
-    let other = table
-        .column_index(name)
-        .ok_or_else(|| Error::new(format!("Invalid column: {name}")))?;
-    let key_tag = table.meta.columns[other].tag;
     if matches!(tag, qdb_types::TAG_BOOLEAN) || matches!(key_tag, qdb_types::TAG_BOOLEAN) {
         return Err(arg_types(
             aggregate.func,
             &[first, qdb_types::type_name(key_tag).to_string()],
         ));
     }
-    Ok((Some(other), key_tag))
+    Ok((other, key_tag))
 }
 
 fn arg_types(func: AggFunc, parts: &[String]) -> Error {
@@ -20847,7 +23142,7 @@ fn arg_max_result_tag(value: i32, key: i32) -> i32 {
 
 fn update_arg_max(
     accumulator: &mut Accumulator,
-    columns: &[Vec<Scalar>],
+    table: &Table,
     row: usize,
     input: &AggColumn,
 ) -> Result<(), Error> {
@@ -20855,20 +23150,30 @@ fn update_arg_max(
         return Ok(());
     };
     let min = *min;
-    let value_index = input
-        .index
-        .ok_or_else(|| Error::new("internal: arg_max column"))?;
-    let key_index = input
-        .pair_index
-        .ok_or_else(|| Error::new("internal: arg_max key"))?;
-    let Some(next_key) = arg_key(&columns[key_index][row], input)? else {
+    let next_value = aggregate_arg_value(
+        table,
+        row,
+        input.index,
+        input.literal.as_ref(),
+        input.expression.as_deref(),
+        "internal: arg_max column",
+    )?;
+    let next_key_value = aggregate_arg_value(
+        table,
+        row,
+        input.pair_index,
+        input.pair_literal.as_ref(),
+        input.pair_expression.as_deref(),
+        "internal: arg_max key",
+    )?;
+    let Some(next_key) = arg_key(&next_key_value, input)? else {
         return Ok(());
     };
     if key
         .as_ref()
         .is_none_or(|best| arg_key_beats(&next_key, best, min))
     {
-        *value = arg_value(&columns[value_index][row], input, min)?;
+        *value = arg_value(&next_value, input, min)?;
         *key = Some(next_key);
     }
     Ok(())
@@ -21035,6 +23340,7 @@ fn percentile_spec(
     let second = match (&aggregate.extra, &aggregate.precision) {
         (Some(AggregateExtra::Type(kind)), _) => kind.clone(),
         (Some(AggregateExtra::Column(name)), _) => median_column_type(table, name)?,
+        (Some(AggregateExtra::Expression(_, _, _)), _) => "TIMESTAMP".to_string(),
         (None, Some(number)) => median_number_type(number).to_string(),
         (None, None) => {
             return Err(percentile_types(&[first]));
@@ -21045,7 +23351,9 @@ fn percentile_spec(
         parts.push(percentile_shown_type(table, kind)?);
     }
     if let Some(kind) = &aggregate.fourth_type {
-        parts.push(percentile_shown_type(table, kind)?);
+        for token in kind.split(", ") {
+            parts.push(percentile_shown_type(table, token)?);
+        }
     }
     let acceptable = !matches!(tag, qdb_types::TAG_BOOLEAN | qdb_types::TAG_SYMBOL);
     if !acceptable || aggregate.fourth_type.is_some() {
@@ -21110,6 +23418,7 @@ fn median_precision(table: &Table, tag: i32, aggregate: &AggregateExpr) -> Resul
         let second = match &aggregate.extra {
             Some(AggregateExtra::Type(kind)) => kind.clone(),
             Some(AggregateExtra::Column(name)) => median_column_type(table, name)?,
+            Some(AggregateExtra::Expression(_, _, _)) => "TIMESTAMP".to_string(),
             None => match &aggregate.precision {
                 Some(number) => median_number_type(number).to_string(),
                 None => "UNKNOWN".to_string(),
@@ -21125,6 +23434,7 @@ fn median_precision(table: &Table, tag: i32, aggregate: &AggregateExpr) -> Resul
         let second = match extra {
             AggregateExtra::Type(kind) => kind.clone(),
             AggregateExtra::Column(name) => median_column_type(table, name)?,
+            AggregateExtra::Expression(_, _, _) => "TIMESTAMP".to_string(),
         };
         return Err(Error::new(format!(
             "there is no matching function `approx_median` with the argument types: ({}, {second})",
@@ -21443,6 +23753,18 @@ fn mode_result_tag(tag: i32) -> i32 {
 }
 
 fn mode_scalar(seen: &[(Scalar, i64)]) -> Scalar {
+    if seen
+        .iter()
+        .all(|(value, _)| matches!(value, Scalar::Long(_)))
+    {
+        return mode_numeric_map_value(seen, true);
+    }
+    if seen
+        .iter()
+        .all(|(value, _)| matches!(value, Scalar::Double(_)))
+    {
+        return mode_numeric_map_value(seen, false);
+    }
     let mut best: Option<&(Scalar, i64)> = None;
     for item in seen {
         if best.is_none_or(|(_, count)| item.1 > *count) {
@@ -21450,6 +23772,80 @@ fn mode_scalar(seen: &[(Scalar, i64)]) -> Scalar {
         }
     }
     best.map(|(value, _)| value.clone()).unwrap_or(Scalar::Null)
+}
+
+fn mode_numeric_map_value(seen: &[(Scalar, i64)], longs: bool) -> Scalar {
+    fn hash(value: &Scalar, longs: bool) -> usize {
+        let mut hash = match value {
+            Scalar::Long(value) if longs => *value as u64,
+            Scalar::Double(value) if !longs => value.to_bits(),
+            _ => unreachable!("mode numeric values have one consistent type"),
+        };
+        hash ^= hash >> 37;
+        hash = hash.wrapping_mul(0x1656_6791_9E37_79F9);
+        hash ^= hash >> 32;
+        hash as usize
+    }
+
+    fn insert(slots: &mut [Option<(Scalar, i64)>], value: &Scalar, count: i64, longs: bool) {
+        let mask = slots.len() - 1;
+        let mut index = hash(value, longs) & mask;
+        loop {
+            match &mut slots[index] {
+                Some((stored, stored_count)) if stored == value => {
+                    *stored_count = count;
+                    return;
+                }
+                Some(_) => index = (index + 1) & mask,
+                slot @ None => {
+                    *slot = Some((value.clone(), count));
+                    return;
+                }
+            }
+        }
+    }
+
+    let mut capacity = 8usize;
+    let mut size_limit = (capacity as f64 * 0.7) as usize;
+    let mut slots = vec![None; capacity];
+    let mut size = 0usize;
+    for (value, count) in seen {
+        let mask = capacity - 1;
+        let mut index = hash(value, longs) & mask;
+        loop {
+            match &mut slots[index] {
+                Some((stored, stored_count)) if stored == value => {
+                    *stored_count += count;
+                    break;
+                }
+                Some(_) => index = (index + 1) & mask,
+                slot @ None => {
+                    *slot = Some((value.clone(), *count));
+                    size += 1;
+                    break;
+                }
+            }
+        }
+        if size >= size_limit {
+            let old_slots = slots;
+            capacity *= 2;
+            size_limit *= 2;
+            slots = vec![None; capacity];
+            for (old_value, old_count) in old_slots.into_iter().flatten() {
+                insert(&mut slots, &old_value, old_count, longs);
+            }
+        }
+    }
+    let mut best: Option<(Scalar, i64)> = None;
+    for (value, count) in slots.into_iter().flatten() {
+        if best
+            .as_ref()
+            .is_none_or(|(_, best_count)| count > *best_count)
+        {
+            best = Some((value, count));
+        }
+    }
+    best.map(|(value, _)| value).unwrap_or(Scalar::Null)
 }
 
 fn mode_addend(value: &Scalar, input: &AggColumn) -> Result<Option<Scalar>, Error> {
@@ -21585,6 +23981,31 @@ fn avg_addend(value: &Scalar, input: &AggColumn) -> Result<Option<Scalar>, Error
             return Ok(None);
         };
         return Ok(Some(Scalar::Double(if *bit { 1.0 } else { 0.0 })));
+    }
+    if matches!(input.tag, qdb_types::TAG_STRING | qdb_types::TAG_VARCHAR) {
+        if value.is_null() {
+            return Ok(None);
+        }
+        let text = scalar_text(value);
+        let Some(number) = parse_questdb_f64(&text) else {
+            return Err(Error::new(format!(
+                "inconvertible value: `{text}` [{} -> DOUBLE]",
+                qdb_types::type_name(input.tag)
+            )));
+        };
+        return Ok(number.is_finite().then_some(Scalar::Double(number)));
+    }
+    if input.tag == qdb_types::TAG_CHAR {
+        if value.is_null() || matches!(value, Scalar::Char(0)) {
+            return Ok(None);
+        }
+        let text = scalar_text(value);
+        let Some(number) = parse_questdb_f64(&text) else {
+            return Err(Error::new(format!(
+                "inconvertible value: {text} [CHAR -> SHORT]"
+            )));
+        };
+        return Ok(number.is_finite().then_some(Scalar::Double(number)));
     }
     sum_addend(value, input)
 }
@@ -21956,7 +24377,7 @@ fn row_matches(table: &Table, row: usize, filter: &Filter) -> Result<bool, Error
                 .ok_or_else(|| Error::new(format!("Invalid column: {column}")))?;
             let left = &table.columns[index][row];
             let tag = table.meta.columns[index].tag;
-            sql_cmp(left, tag, *op, literal)
+            sql_cmp(left, tag, *op, literal).map_err(where_comparison_error)
         }
         Filter::CompareColumns { left, op, right } => {
             let left_index = table
@@ -22015,7 +24436,9 @@ fn row_matches(table: &Table, row: usize, filter: &Filter) -> Result<bool, Error
                 {
                     compare_columns(&left, left_tag, literal, literal_tag(literal), *op)
                 }
-                FilterOperand::Literal(literal) => sql_cmp(&left, left_tag, *op, literal),
+                FilterOperand::Literal(literal) => {
+                    sql_cmp(&left, left_tag, *op, literal).map_err(where_comparison_error)
+                }
                 FilterOperand::Projection(_) | FilterOperand::Arithmetic(_) => {
                     let (right, right_tag) = eval_filter_operand(table, row, right)?;
                     compare_columns(&left, left_tag, &right, right_tag, *op)
@@ -22633,8 +25056,9 @@ fn eval_filter_operand(
             filter_arithmetic_value(&left, left_tag, &right, right_tag, expr.op, expr.position)
         }
         FilterOperand::Projection(expr) => {
-            let resolved = resolve_proj(table, expr)?;
-            let value = eval_checked(table, row, &resolved)?;
+            let projection = strip_market_function_qualifiers(expr);
+            let resolved = resolve_proj(table, &projection)?;
+            let value = eval_checked(table, row, &resolved).map_err(where_comparison_error)?;
             let tag = match &resolved {
                 ResolvedProj::Column { index } => table.meta.columns[*index].tag,
                 _ => resolved.expr_tag(),
@@ -22642,6 +25066,27 @@ fn eval_filter_operand(
             Ok((value, tag))
         }
     }
+}
+
+fn strip_market_function_qualifiers(expression: &Proj) -> Proj {
+    let mut projection = expression.clone();
+    let args = match &mut projection {
+        Proj::Mid(expr) => Some(&mut expr.args),
+        Proj::Spread(expr) => Some(&mut expr.args),
+        Proj::SpreadBps(expr) => Some(&mut expr.args),
+        Proj::Wmid(expr) => Some(&mut expr.args),
+        _ => None,
+    };
+    if let Some(args) = args {
+        for arg in args {
+            if let ConcatArg::Column(name) = arg {
+                if let Some((_, column)) = name.rsplit_once('.') {
+                    *name = column.to_string();
+                }
+            }
+        }
+    }
+    projection
 }
 
 fn eval_filter_arithmetic_operand(
@@ -23435,7 +25880,9 @@ fn sql_cmp(left: &Scalar, tag: i32, op: CmpOp, literal: &Scalar) -> Result<bool,
         };
         let (literal, _) = match convert_arithmetic_text(literal, source_tag, tag) {
             Ok(converted) => converted,
-            Err(_) if matches!(op, CmpOp::Eq | CmpOp::NotEq) => {
+            Err(_)
+                if source_tag == qdb_types::TAG_CHAR && matches!(op, CmpOp::Eq | CmpOp::NotEq) =>
+            {
                 return Ok(op == CmpOp::NotEq);
             }
             Err(error) => return Err(error),
@@ -23485,6 +25932,14 @@ fn sql_cmp(left: &Scalar, tag: i32, op: CmpOp, literal: &Scalar) -> Result<bool,
         CmpOp::LtEq => ordering != Ordering::Greater,
         CmpOp::GtEq => ordering != Ordering::Less,
     })
+}
+
+fn where_comparison_error(error: Error) -> Error {
+    if error.position.is_none() && error.message.starts_with("inconvertible value:") {
+        Error::at(error.message, 0)
+    } else {
+        error
+    }
 }
 
 fn cmp_bool(left: &Scalar, literal: &Scalar) -> Result<Ordering, Error> {
@@ -23590,13 +26045,14 @@ fn percentile_disc_second_type(table: &Table, aggregate: &AggregateExpr) -> Resu
                 .ok_or_else(|| Error::new(format!("Invalid column: {name}")))?;
             Ok(qdb_types::type_name(table.meta.columns[other].tag).to_string())
         }
+        Some(AggregateExtra::Expression(_, _, _)) => Ok("TIMESTAMP".to_string()),
         None => Ok("DOUBLE".to_string()),
     }
 }
 
 fn update_percentile_disc(
     accumulator: &mut Accumulator,
-    columns: &[Vec<Scalar>],
+    table: &Table,
     row: usize,
     input: &AggColumn,
 ) -> Result<(), Error> {
@@ -23609,15 +26065,18 @@ fn update_percentile_disc(
     else {
         return Err(Error::new("internal: percentile_disc accumulator"));
     };
-    let index = input
-        .index
-        .ok_or_else(|| Error::new("internal: percentile_disc column"))?;
-    let value = &columns[index][row];
+    let value = if let Some(index) = input.index {
+        table.columns[index][row].clone()
+    } else if let Some(expression) = &input.expression {
+        eval_select_operand(table, row, expression)?.0
+    } else {
+        return Err(Error::new("internal: percentile_disc column"));
+    };
     if *floating {
-        if let Some(number) = percentile_disc_double(value, input)? {
+        if let Some(number) = percentile_disc_double(&value, input)? {
             doubles.push(number);
         }
-    } else if let Some(number) = percentile_disc_long(value, input)? {
+    } else if let Some(number) = percentile_disc_long(&value, input)? {
         longs.push(number);
     }
     Ok(())
@@ -23831,7 +26290,7 @@ fn percentile_disc_index(percentile: f64, size: usize) -> usize {
 
 fn update_is_ordered(
     accumulator: &mut Accumulator,
-    columns: &[Vec<Scalar>],
+    table: &Table,
     row: usize,
     input: &AggColumn,
 ) -> Result<(), Error> {
@@ -23841,10 +26300,14 @@ fn update_is_ordered(
     if !*ordered {
         return Ok(());
     }
-    let index = input
-        .index
-        .ok_or_else(|| Error::new("internal: isOrdered column"))?;
-    let current = ordered_long(&columns[index][row], input)?;
+    let value = if let Some(index) = input.index {
+        table.columns[index][row].clone()
+    } else if let Some(expression) = &input.expression {
+        eval_select_operand(table, row, expression)?.0
+    } else {
+        return Err(Error::new("internal: isOrdered column"));
+    };
+    let current = ordered_long(&value, input)?;
     if let Some(prev) = *previous {
         if current < prev {
             *ordered = false;
@@ -28820,6 +31283,17 @@ mod tests {
             ("SELECT ts FROM sensors s WHERE lower(s.location)::SYMBOL IN (SELECT t.location FROM sensors t WHERE t.location='madrid') ORDER BY ts", "ts\n2020-01-02T03:04:05.000000Z\n2020-01-02T03:04:07.000000Z\n"),
             ("SELECT ts FROM sensors WHERE lower(location)::SYMBOL IN (SELECT location FROM sensors WHERE location IS NULL) ORDER BY ts", "ts\n2020-01-02T03:04:06.000000Z\n"),
             ("SELECT ts FROM sensors WHERE lower(location)::SYMBOL NOT IN (SELECT location FROM sensors WHERE location IS NULL) ORDER BY ts", "ts\n2020-01-02T03:04:05.000000Z\n2020-01-02T03:04:07.000000Z\n2020-01-02T03:04:08.000000Z\n"),
+            ("SELECT ts FROM sensors WHERE location IS NOT NULL AND lower(location)::SYMBOL IN (SELECT location FROM sensors WHERE location='madrid') ORDER BY ts", "ts\n2020-01-02T03:04:05.000000Z\n2020-01-02T03:04:07.000000Z\n"),
+            ("SELECT ts FROM sensors WHERE lower(location)::SYMBOL IN (SELECT location FROM sensors WHERE id=99) OR id=1 ORDER BY ts", "ts\n2020-01-02T03:04:05.000000Z\n"),
+            ("SELECT ts FROM sensors WHERE (id=1 OR lower(location)::SYMBOL IN (SELECT location FROM sensors WHERE id=99)) ORDER BY ts", "ts\n2020-01-02T03:04:05.000000Z\n"),
+            ("SELECT ts FROM sensors WHERE id=1 OR lower(location)::SYMBOL IN (SELECT location FROM sensors WHERE location='madrid') AND location='madrid' ORDER BY ts", "ts\n2020-01-02T03:04:05.000000Z\n2020-01-02T03:04:07.000000Z\n"),
+            ("SELECT ts FROM sensors WHERE NOT (lower(location)::SYMBOL IN (SELECT location FROM sensors WHERE id=99)) ORDER BY ts", "ts\n2020-01-02T03:04:05.000000Z\n2020-01-02T03:04:06.000000Z\n2020-01-02T03:04:07.000000Z\n2020-01-02T03:04:08.000000Z\n"),
+            ("SELECT ts FROM sensors WHERE lower(location)::SYMBOL IN (SELECT location FROM sensors WHERE location='madrid') AND upper(location)::SYMBOL IN (SELECT upper(location) FROM sensors WHERE location='MADRID') ORDER BY ts", "ts\n"),
+            ("SELECT ts FROM sensors WHERE lower(location)::SYMBOL IN (SELECT location FROM sensors WHERE location='madrid') OR upper(location)::SYMBOL IN (SELECT upper(location) FROM sensors WHERE location='東京') ORDER BY ts", "ts\n2020-01-02T03:04:05.000000Z\n2020-01-02T03:04:07.000000Z\n2020-01-02T03:04:08.000000Z\n"),
+            ("SELECT ts FROM sensors WHERE (lower(location)::SYMBOL IN (SELECT location FROM sensors WHERE location='madrid') OR trim(location)::SYMBOL IN (SELECT location FROM sensors WHERE location='東京')) AND upper(location)::SYMBOL IN (SELECT upper(location) FROM sensors WHERE location='MADRID') ORDER BY ts", "ts\n"),
+            ("SELECT ts FROM sensors WHERE lower(location)::SYMBOL IN (SELECT location FROM sensors WHERE id=99) OR trim(location)::SYMBOL IN (SELECT location FROM sensors WHERE location='東京') ORDER BY ts", "ts\n2020-01-02T03:04:08.000000Z\n"),
+            ("SELECT ts FROM sensors WHERE lower(location)::SYMBOL NOT IN (SELECT location FROM sensors WHERE location='東京') AND upper(location)::SYMBOL NOT IN (SELECT upper(location) FROM sensors WHERE location='MISSING') ORDER BY ts", "ts\n2020-01-02T03:04:05.000000Z\n2020-01-02T03:04:06.000000Z\n2020-01-02T03:04:07.000000Z\n"),
+            ("SELECT ts FROM sensors WHERE lower(location)::SYMBOL IN (SELECT location FROM sensors WHERE location IS NULL) OR upper(location)::SYMBOL IN (SELECT upper(location) FROM sensors WHERE location='MADRID') ORDER BY ts", "ts\n2020-01-02T03:04:06.000000Z\n"),
         ];
         for (sql, expected) in cases {
             assert_eq!(
@@ -28967,6 +31441,135 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.message, "cannot compare LONG with type CURSOR");
         assert_eq!(error.position, Some(106));
+        let error = execute(
+            &sensors,
+            "SELECT ts FROM sensors WHERE lower(location)::SYMBOL IN (SELECT location FROM sensors WHERE location='madrid') OR id IN (SELECT id FROM sensors)",
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "cannot compare LONG with type CURSOR");
+        assert_eq!(error.position, Some(121));
+
+        for (sql, message, position) in [
+            (
+                "SELECT ts FROM sensors WHERE abs(id) IN (SELECT location FROM sensors) OR lower(location)::SYMBOL IN (SELECT location FROM sensors)",
+                "cannot compare LONG with type CURSOR",
+                41,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE id+1 IN (SELECT location FROM sensors) OR lower(location)::SYMBOL IN (SELECT location FROM sensors)",
+                "cannot compare LONG with type CURSOR",
+                38,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE day_of_week(ts) IN (SELECT location FROM sensors) OR lower(location)::SYMBOL IN (SELECT location FROM sensors)",
+                "cannot compare LONG with type CURSOR",
+                49,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE ok IN (SELECT location FROM sensors) OR lower(location)::SYMBOL IN (SELECT location FROM sensors)",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                32,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE to_uuid(id,id) IN (SELECT location FROM sensors) OR lower(location)::SYMBOL IN (SELECT location FROM sensors)",
+                "constant expected",
+                48,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE abs(id) IN (SELECT id FROM sensors) OR id IN (SELECT id FROM sensors)",
+                "cannot compare LONG with type CURSOR",
+                75,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE reading IN (SELECT id FROM sensors) OR id IN (SELECT id FROM sensors)",
+                "cannot compare LONG with type CURSOR",
+                75,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE id IN (SELECT id FROM sensors) OR reading IN (SELECT id FROM sensors)",
+                "cannot compare DOUBLE with type CURSOR",
+                75,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE ok IN (SELECT id FROM sensors) OR id IN (SELECT id FROM sensors)",
+                "cannot compare LONG with type CURSOR",
+                70,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE id IN (SELECT id FROM sensors) OR ok IN (SELECT id FROM sensors)",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                66,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE ok IN (SELECT id FROM sensors) OR abs(id) IN (SELECT id FROM sensors)",
+                "cannot compare LONG with type CURSOR",
+                75,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE abs(id) IN (SELECT id FROM sensors) OR ok IN (SELECT id FROM sensors)",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                71,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE abs(id) IN (SELECT id FROM sensors) OR reading IN (SELECT id FROM sensors) OR ok IN (SELECT id FROM sensors)",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                110,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE ok IN (SELECT id FROM sensors) OR reading IN (SELECT id FROM sensors) OR abs(id) IN (SELECT id FROM sensors)",
+                "cannot compare LONG with type CURSOR",
+                114,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE abs(id) IN (SELECT id FROM sensors) AND reading IN (SELECT id FROM sensors) AND ok IN (SELECT id FROM sensors)",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                112,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE abs(id) IN (SELECT id FROM sensors) OR location IN (SELECT id FROM sensors)",
+                "supported column types are VARCHAR, SYMBOL and STRING, found: LONG",
+                77,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE abs(id) IN (SELECT id FROM sensors) OR location IN (SELECT ch FROM sensors)",
+                "supported column types are VARCHAR, SYMBOL and STRING, found: CHAR",
+                77,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE abs(id) IN (SELECT id FROM sensors) OR lower(location)::SYMBOL IN (SELECT id FROM sensors)",
+                "supported column types are VARCHAR, SYMBOL and STRING, found: LONG",
+                92,
+            ),
+            (
+                "SELECT ts FROM sensors s WHERE abs(s.id) IN (SELECT id FROM sensors) OR s.id IN (SELECT id FROM sensors)",
+                "cannot compare LONG with type CURSOR",
+                81,
+            ),
+            (
+                "SELECT ts FROM sensors s WHERE s.id IN (SELECT id FROM sensors) OR s.ok IN (SELECT id FROM sensors)",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                72,
+            ),
+            (
+                "SELECT ts FROM sensors s WHERE NOT (abs(s.id) IN (SELECT id FROM sensors) OR s.ok IN (SELECT id FROM sensors))",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                82,
+            ),
+            (
+                "SELECT ts FROM sensors s WHERE (s.ok IN (SELECT id FROM sensors) OR s.reading IN (SELECT id FROM sensors)) AND s.id IN (SELECT id FROM sensors)",
+                "cannot compare LONG with type CURSOR",
+                120,
+            ),
+            (
+                "SELECT ts FROM sensors s WHERE abs(s.id) IN (SELECT id FROM sensors) OR s.reading IN (SELECT id FROM sensors) OR s.ok IN (SELECT id FROM sensors)",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                118,
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(position), "{sql}");
+        }
     }
 
     #[test]
@@ -28990,6 +31593,87 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.message, "cannot compare LONG with type CURSOR");
         assert_eq!(error.position, Some(18));
+    }
+
+    #[test]
+    fn scalar_cursor_projection_errors_match_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (sql, message, position) in [
+            (
+                "SELECT abs(id) IN (SELECT id FROM sensors) AS matched FROM sensors",
+                "cannot compare LONG with type CURSOR",
+                19,
+            ),
+            (
+                "SELECT id IN (SELECT id FROM sensors) OR abs(id) IN (SELECT id FROM sensors) AS matched FROM sensors",
+                "cannot compare LONG with type CURSOR",
+                53,
+            ),
+            (
+                "SELECT id IN (SELECT id FROM sensors) OR ok IN (SELECT id FROM sensors) AS matched FROM sensors",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                44,
+            ),
+            (
+                "SELECT (id IN (SELECT id FROM sensors) OR ok IN (SELECT id FROM sensors)) AS matched FROM sensors",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                45,
+            ),
+            (
+                "SELECT abs(id) IN (SELECT id FROM sensors) OR location IN (SELECT id FROM sensors) AS matched FROM sensors",
+                "supported column types are VARCHAR, SYMBOL and STRING, found: LONG",
+                55,
+            ),
+            (
+                "SELECT abs(id) IN (SELECT id FROM sensors) OR reading IN (SELECT id FROM sensors) OR ok IN (SELECT id FROM sensors) AS matched FROM sensors",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                88,
+            ),
+            (
+                "SELECT s.id IN (SELECT id FROM sensors) OR s.ok IN (SELECT id FROM sensors) AS matched FROM sensors s",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                48,
+            ),
+            (
+                "SELECT NOT (id IN (SELECT id FROM sensors) OR ok IN (SELECT id FROM sensors)) AS matched FROM sensors",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                49,
+            ),
+            (
+                "SELECT (id IN (SELECT id FROM sensors) OR reading IN (SELECT id FROM sensors)) AND ok IN (SELECT id FROM sensors) AS matched FROM sensors",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                86,
+            ),
+            (
+                "SELECT NOT (abs(s.id) IN (SELECT id FROM sensors) OR s.reading IN (SELECT id FROM sensors) OR s.ok IN (SELECT id FROM sensors)) AS matched FROM sensors s",
+                "there is no matching operator `in` with the argument types: BOOLEAN in CURSOR",
+                99,
+            ),
+            (
+                "SELECT abs(id) IN (SELECT id FROM sensors) OR location IN (SELECT ok FROM sensors) AS matched FROM sensors",
+                "supported column types are VARCHAR, SYMBOL and STRING, found: BOOLEAN",
+                55,
+            ),
+            (
+                "SELECT abs(id) IN (SELECT id FROM sensors) OR location IN (SELECT ch FROM sensors) AS matched FROM sensors",
+                "supported column types are VARCHAR, SYMBOL and STRING, found: CHAR",
+                55,
+            ),
+            (
+                "SELECT (abs(id) IN (SELECT id FROM sensors) OR location IN (SELECT ch FROM sensors)) AS matched FROM sensors",
+                "supported column types are VARCHAR, SYMBOL and STRING, found: CHAR",
+                56,
+            ),
+            (
+                "SELECT id IN (SELECT id FROM sensors) OR ok IN (SELECT ok FROM sensors) AS matched FROM sensors",
+                "there is no matching operator `in` with the argument types: BOOLEAN in BOOLEAN",
+                44,
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(position), "{sql}");
+        }
     }
 
     #[test]
@@ -34208,6 +36892,693 @@ mod tests {
     }
 
     #[test]
+    fn where_numeric_string_literal_comparisons_match_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (sql, expected) in [
+            (
+                "SELECT id FROM sensors WHERE id = '1' ORDER BY ts",
+                "id\n1\n",
+            ),
+            ("SELECT id FROM sensors WHERE id = 'a' LIMIT 0", "id\n"),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+        }
+        for (sql, message) in [
+            (
+                "SELECT id FROM sensors WHERE id = 'bad' LIMIT 0",
+                "inconvertible value: `bad` [STRING -> LONG]",
+            ),
+            (
+                "SELECT id FROM sensors WHERE id <> 'bad' LIMIT 0",
+                "inconvertible value: `bad` [STRING -> LONG]",
+            ),
+            (
+                "SELECT s.id FROM sensors s WHERE s.id = '1x' LIMIT 0",
+                "inconvertible value: `1x` [STRING -> LONG]",
+            ),
+            (
+                "SELECT s.id FROM sensors s WHERE CAST(s.id AS LONG) = 'bad' LIMIT 0",
+                "inconvertible value: `bad` [STRING -> LONG]",
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(0), "{sql}");
+        }
+    }
+
+    #[test]
+    fn where_abs_string_conversion_matches_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (sql, expected) in [
+            ("SELECT abs(note) FROM sensors LIMIT 0", "abs(note)\n"),
+            (
+                "SELECT abs('2.5') FROM sensors LIMIT 1",
+                "abs('2.5')\n2.5\n",
+            ),
+            ("SELECT abs('2') FROM sensors LIMIT 1", "abs('2')\n2\n"),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+        }
+        for (sql, message) in [
+            (
+                "SELECT abs(note) FROM sensors",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT abs('bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT abs('a') FROM sensors LIMIT 1",
+                "inconvertible value: a [CHAR -> SHORT]",
+            ),
+            (
+                "SELECT abs(tag) FROM sensors",
+                "inconvertible value: `v1` [VARCHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT s.id FROM sensors s WHERE abs(s.note) > 0 LIMIT 0",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(0), "{sql}");
+        }
+    }
+
+    #[test]
+    fn where_sqrt_string_conversion_and_qualified_alias_match_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (sql, expected) in [
+            ("SELECT sqrt(note) FROM sensors LIMIT 0", "sqrt(note)\n"),
+            ("SELECT sqrt(ch) FROM sensors LIMIT 0", "sqrt(ch)\n"),
+            (
+                "SELECT sqrt('2.5') FROM sensors LIMIT 1",
+                "sqrt('2.5')\n1.5811388300841898\n",
+            ),
+            (
+                "SELECT s.id, sqrt(s.note) FROM sensors AS s WHERE s.id = 2 LIMIT 1",
+                "id\tsqrt(s.note)\n2\tNULL\n",
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+        }
+        for (sql, message) in [
+            (
+                "SELECT sqrt(ch) FROM sensors LIMIT 1",
+                "inconvertible value: A [CHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT sqrt('bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT s.id FROM sensors s WHERE sqrt(s.note) > 0 LIMIT 0",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT sqrt(tag) FROM sensors",
+                "inconvertible value: `v1` [VARCHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT sqrt('a') FROM sensors LIMIT 1",
+                "inconvertible value: a [CHAR -> DOUBLE]",
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(0), "{sql}");
+        }
+    }
+
+    #[test]
+    fn where_round_sign_string_conversions_match_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (sql, expected) in [
+            ("SELECT round(note) FROM sensors LIMIT 0", "round(note)\n"),
+            ("SELECT sign(note) FROM sensors LIMIT 0", "sign(note)\n"),
+            (
+                "SELECT round('2.5') FROM sensors LIMIT 1",
+                "round('2.5')\n3.0\n",
+            ),
+            (
+                "SELECT sign('2.5') FROM sensors LIMIT 1",
+                "sign('2.5')\n1.0\n",
+            ),
+            ("SELECT sign('2') FROM sensors LIMIT 1", "sign('2')\n1\n"),
+            (
+                "SELECT round('NaN') FROM sensors LIMIT 1",
+                "round('NaN')\nNULL\n",
+            ),
+            (
+                "SELECT sign('NaN') FROM sensors LIMIT 1",
+                "sign('NaN')\nNULL\n",
+            ),
+            (
+                "SELECT s.id, round(s.note), sign(s.note) FROM sensors AS s WHERE s.id = 2 LIMIT 1",
+                "id\tround(s.note)\tsign(s.note)\n2\tNULL\tNULL\n",
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+        }
+        for (sql, message) in [
+            (
+                "SELECT round(note) FROM sensors",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT sign(note) FROM sensors",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT round('bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT sign('bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT round('a') FROM sensors LIMIT 1",
+                "inconvertible value: a [CHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT sign('a') FROM sensors LIMIT 1",
+                "inconvertible value: a [CHAR -> SHORT]",
+            ),
+            (
+                "SELECT s.id FROM sensors s WHERE round(s.note) > 0 LIMIT 0",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT s.id FROM sensors s WHERE sign(s.note) > 0 LIMIT 0",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT round(tag) FROM sensors",
+                "inconvertible value: `v1` [VARCHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT sign(tag) FROM sensors",
+                "inconvertible value: `v1` [VARCHAR -> DOUBLE]",
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(0), "{sql}");
+        }
+    }
+
+    #[test]
+    fn where_floor_ceil_string_conversions_match_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (sql, expected) in [
+            ("SELECT floor(note) FROM sensors LIMIT 0", "floor(note)\n"),
+            ("SELECT ceil(note) FROM sensors LIMIT 0", "ceil(note)\n"),
+            ("SELECT floor(ch) FROM sensors LIMIT 0", "floor(ch)\n"),
+            ("SELECT ceil(ch) FROM sensors LIMIT 0", "ceil(ch)\n"),
+            (
+                "SELECT floor('2.5'), ceil('2.5') FROM sensors LIMIT 1",
+                "floor('2.5')\tceil('2.5')\n2.0\t3.0\n",
+            ),
+            (
+                "SELECT floor('2'), ceil('2') FROM sensors LIMIT 1",
+                "floor('2')\tceil('2')\n2.0\t2.0\n",
+            ),
+            (
+                "SELECT floor('NaN'), ceil('NaN') FROM sensors LIMIT 1",
+                "floor('NaN')\tceil('NaN')\nNULL\tNULL\n",
+            ),
+            (
+                "SELECT floor(NULL), ceil(NULL) FROM sensors LIMIT 1",
+                "floor(NULL)\tceil(NULL)\nNULL\tNULL\n",
+            ),
+            (
+                "SELECT s.id, floor(s.note), ceil(s.note) FROM sensors AS s WHERE s.id = 2 LIMIT 1",
+                "id\tfloor(s.note)\tceil(s.note)\n2\tNULL\tNULL\n",
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+        }
+        for (sql, message) in [
+            (
+                "SELECT floor(note) FROM sensors",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT ceil(note) FROM sensors",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT floor(tag) FROM sensors LIMIT 1",
+                "inconvertible value: `v1` [VARCHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT ceil(tag) FROM sensors LIMIT 1",
+                "inconvertible value: `v1` [VARCHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT floor('bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT ceil('bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT floor('a') FROM sensors LIMIT 1",
+                "inconvertible value: a [CHAR -> FLOAT]",
+            ),
+            (
+                "SELECT ceil('a') FROM sensors LIMIT 1",
+                "inconvertible value: a [CHAR -> FLOAT]",
+            ),
+            (
+                "SELECT floor(ch) FROM sensors",
+                "inconvertible value: A [CHAR -> FLOAT]",
+            ),
+            (
+                "SELECT ceil(ch) FROM sensors",
+                "inconvertible value: A [CHAR -> FLOAT]",
+            ),
+            (
+                "SELECT s.id FROM sensors AS s WHERE floor(s.note) > 0 LIMIT 0",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT s.id FROM sensors AS s WHERE ceil(s.note) > 0 LIMIT 0",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(0), "{sql}");
+        }
+    }
+
+    #[test]
+    fn where_sin_cos_tan_text_conversions_match_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (function, expected_value) in [
+            ("sin", "0.479425538604203"),
+            ("cos", "0.8775825618903728"),
+            ("tan", "0.5463024898437905"),
+        ] {
+            let sql = format!("SELECT {function}('0.5') FROM sensors LIMIT 1");
+            let result = execute(&sensors, &sql).unwrap();
+            assert_eq!(
+                render_tsv(&result),
+                format!("{function}('0.5')\n{expected_value}\n")
+            );
+
+            let sql =
+                format!("SELECT s.id, {function}(s.note) FROM sensors AS s WHERE s.id = 2 LIMIT 1");
+            let result = execute(&sensors, &sql).unwrap();
+            assert_eq!(
+                render_tsv(&result),
+                format!("id\t{function}(s.note)\n2\tNULL\n")
+            );
+
+            let sql = format!("SELECT s.id FROM sensors AS s WHERE {function}(s.note) > 0 LIMIT 0");
+            let error = execute(&sensors, &sql).unwrap_err();
+            assert_eq!(
+                error.message,
+                "inconvertible value: `alpha` [STRING -> DOUBLE]"
+            );
+            assert_eq!(error.position, Some(0));
+        }
+    }
+
+    #[test]
+    fn where_inverse_trig_text_conversions_match_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (function, expected_value) in [
+            ("asin", "0.5235987755982989"),
+            ("acos", "1.0471975511965979"),
+            ("atan", "0.4636476090008061"),
+        ] {
+            let sql = format!("SELECT {function}('0.5') FROM sensors LIMIT 1");
+            let result = execute(&sensors, &sql).unwrap();
+            assert_eq!(
+                render_tsv(&result),
+                format!("{function}('0.5')\n{expected_value}\n")
+            );
+
+            let sql = format!("SELECT {function}('2'), {function}('NaN') FROM sensors LIMIT 1");
+            let result = execute(&sensors, &sql).unwrap();
+            let expected_domain = if function == "atan" {
+                "1.1071487177940904"
+            } else {
+                "NULL"
+            };
+            assert_eq!(
+                render_tsv(&result),
+                format!("{function}('2')\t{function}('NaN')\n{expected_domain}\tNULL\n")
+            );
+
+            let sql = format!("SELECT s.id FROM sensors AS s WHERE {function}(s.note) > 0 LIMIT 0");
+            let error = execute(&sensors, &sql).unwrap_err();
+            assert_eq!(
+                error.message,
+                "inconvertible value: `alpha` [STRING -> DOUBLE]"
+            );
+            assert_eq!(error.position, Some(0));
+        }
+    }
+
+    #[test]
+    fn where_degrees_radians_cot_text_conversions_match_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (function, expected_value) in [
+            ("degrees", "28.64788975654116"),
+            ("radians", "0.008726646259971648"),
+            ("cot", "1.830487721712452"),
+        ] {
+            let sql = format!("SELECT {function}('0.5') FROM sensors LIMIT 1");
+            let result = execute(&sensors, &sql).unwrap();
+            assert_eq!(
+                render_tsv(&result),
+                format!("{function}('0.5')\n{expected_value}\n")
+            );
+
+            let sql =
+                format!("SELECT s.id, {function}(s.note) FROM sensors AS s WHERE s.id = 2 LIMIT 1");
+            let result = execute(&sensors, &sql).unwrap();
+            assert_eq!(
+                render_tsv(&result),
+                format!("id\t{function}(s.note)\n2\tNULL\n")
+            );
+
+            let sql = format!("SELECT {function}('Infinity') FROM sensors LIMIT 1");
+            let result = execute(&sensors, &sql).unwrap();
+            assert_eq!(
+                render_tsv(&result),
+                format!("{function}('Infinity')\nNULL\n")
+            );
+
+            let sql = format!("SELECT s.id FROM sensors AS s WHERE {function}(s.note) > 0 LIMIT 0");
+            let error = execute(&sensors, &sql).unwrap_err();
+            assert_eq!(
+                error.message,
+                "inconvertible value: `alpha` [STRING -> DOUBLE]"
+            );
+            assert_eq!(error.position, Some(0));
+        }
+    }
+
+    #[test]
+    fn where_atan2_text_coercions_and_error_order_match_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (sql, expected) in [
+            (
+                "SELECT atan2('0.5', '1.0') FROM sensors LIMIT 1",
+                "atan2('0.5', '1.0')\n0.4636476090008061\n",
+            ),
+            (
+                "SELECT atan2(note, reading) FROM sensors LIMIT 0",
+                "atan2(note, reading)\n",
+            ),
+            (
+                "SELECT s.id, atan2(s.note, s.reading) FROM sensors AS s WHERE s.id=2 LIMIT 1",
+                "id\tatan2(s.note, s.reading)\n2\tNULL\n",
+            ),
+            (
+                "SELECT atan2(reading, note) FROM sensors WHERE id=2 LIMIT 1",
+                "atan2(reading, note)\nNULL\n",
+            ),
+            (
+                "SELECT atan2('NaN','1') FROM sensors LIMIT 1",
+                "atan2('NaN', '1')\nNULL\n",
+            ),
+            (
+                "SELECT atan2('Infinity','1') FROM sensors LIMIT 1",
+                "atan2('Infinity', '1')\n1.5707963267948966\n",
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+        }
+        for (sql, message) in [
+            (
+                "SELECT atan2('bad', '1.0') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT atan2('0.5', 'bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT atan2('bad', 'bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT atan2(NULL, 'bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT atan2(NULL, note) FROM sensors LIMIT 1",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT atan2('0.5', 'a') FROM sensors LIMIT 1",
+                "inconvertible value: a [CHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT atan2('a', '0.5') FROM sensors LIMIT 1",
+                "inconvertible value: a [CHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT s.id FROM sensors AS s WHERE atan2(s.note, s.reading)>0 LIMIT 0",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(0), "{sql}");
+        }
+    }
+
+    #[test]
+    fn where_power_text_coercions_match_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (sql, expected) in [
+            (
+                "SELECT power('2','3') FROM sensors LIMIT 1",
+                "power('2', '3')\n8.0\n",
+            ),
+            (
+                "SELECT power(note,2) FROM sensors LIMIT 0",
+                "power(note, 2)\n",
+            ),
+            (
+                "SELECT power('NaN',2), power('Infinity',2) FROM sensors LIMIT 1",
+                "power('NaN', 2)\tpower('Infinity', 2)\nNULL\tNULL\n",
+            ),
+            (
+                "SELECT power(NULL,0), power(0,NULL) FROM sensors LIMIT 1",
+                "power(NULL, 0)\tpower(0, NULL)\n1.0\tNULL\n",
+            ),
+            (
+                "SELECT s.id,power(s.note,s.reading) FROM sensors AS s WHERE s.id=2 LIMIT 1",
+                "id\tpower(s.note, s.reading)\n2\tNULL\n",
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+        }
+        for (sql, message) in [
+            (
+                "SELECT power('bad','3') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT power('2','bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT power('bad','bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT power(NULL,'bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT power('bad',NULL) FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT power(note,2) FROM sensors",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT power(2,note) FROM sensors",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT power(tag,2) FROM sensors LIMIT 1",
+                "inconvertible value: `v1` [VARCHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT power(ch,2) FROM sensors LIMIT 1",
+                "inconvertible value: A [CHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT power('a',2) FROM sensors LIMIT 1",
+                "inconvertible value: a [CHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT s.id FROM sensors AS s WHERE power(s.note,s.reading)>0 LIMIT 0",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT power('bad',2) FROM sensors LIMIT 0",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT power(2,'bad') FROM sensors LIMIT 0",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(0), "{sql}");
+        }
+    }
+
+    #[test]
+    fn market_numeric_functions_convert_text_arguments_like_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (sql, expected) in [
+            (
+                "SELECT mid('2','4') FROM sensors LIMIT 1",
+                "mid('2', '4')\n3.0\n",
+            ),
+            (
+                "SELECT spread('2','4') FROM sensors LIMIT 1",
+                "spread('2', '4')\n2.0\n",
+            ),
+            (
+                "SELECT spread_bps('2','4') FROM sensors LIMIT 1",
+                "spread_bps('2', '4')\n6666.666666666666\n",
+            ),
+            (
+                "SELECT wmid('2','3','4','5') FROM sensors LIMIT 1",
+                "wmid('2', '3', '4', '5')\n3.2857142857142856\n",
+            ),
+            (
+                "SELECT mid(note,reading), spread(note,reading), spread_bps(note,reading), wmid(note,reading,score,id) FROM sensors LIMIT 0",
+                "mid(note, reading)\tspread(note, reading)\tspread_bps(note, reading)\twmid(note, reading, score, id)\n",
+            ),
+            (
+                "SELECT mid(NULL,4), spread(NULL,4), spread_bps(NULL,4), wmid(NULL,3,4,5) FROM sensors LIMIT 1",
+                "mid(NULL, 4)\tspread(NULL, 4)\tspread_bps(NULL, 4)\twmid(NULL, 3, 4, 5)\nNULL\tNULL\tNULL\tNULL\n",
+            ),
+            (
+                "SELECT s.id,mid(s.note,s.reading),spread(s.note,s.reading),spread_bps(s.note,s.reading),wmid(s.note,s.reading,s.score,s.id) FROM sensors AS s WHERE s.id=2 LIMIT 1",
+                "id\tmid(s.note, s.reading)\tspread(s.note, s.reading)\tspread_bps(s.note, s.reading)\twmid(s.note, s.reading, s.score, s.id)\n2\tNULL\tNULL\tNULL\tNULL\n",
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+        }
+        for (sql, message) in [
+            (
+                "SELECT mid('bad','4') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT spread('2','bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT spread_bps('2','bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT wmid('2','3','bad','5') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT wmid('2','3','4','bad') FROM sensors LIMIT 1",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT mid(note,reading) FROM sensors",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT spread(tag,reading) FROM sensors LIMIT 1",
+                "inconvertible value: `v1` [VARCHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT spread_bps(ch,reading) FROM sensors LIMIT 1",
+                "inconvertible value: A [CHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT s.id FROM sensors AS s WHERE mid(s.note,s.reading)>0 LIMIT 0",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT s.id FROM sensors AS s WHERE spread_bps(s.note,s.reading)>0 LIMIT 0",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT s.id FROM sensors AS s WHERE wmid(s.note,s.reading,s.score,s.id)>0 LIMIT 0",
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(0), "{sql}");
+        }
+    }
+
+    #[test]
+    fn logarithmic_functions_convert_text_like_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (function, expected_value, edge) in [
+            ("ln", "0.6931471805599453", "0"),
+            ("log", "0.3010299956639812", "0"),
+            ("exp", "7.38905609893065", "1000"),
+        ] {
+            let sql = format!("SELECT {function}('2') FROM sensors LIMIT 1");
+            let result = execute(&sensors, &sql).unwrap();
+            assert_eq!(
+                render_tsv(&result),
+                format!("{function}('2')\n{expected_value}\n")
+            );
+
+            let sql = format!("SELECT {function}('{edge}') FROM sensors LIMIT 1");
+            let result = execute(&sensors, &sql).unwrap();
+            assert_eq!(render_tsv(&result), format!("{function}('{edge}')\nNULL\n"));
+
+            let sql =
+                format!("SELECT s.id,{function}(s.note) FROM sensors AS s WHERE s.id=2 LIMIT 1");
+            let result = execute(&sensors, &sql).unwrap();
+            assert_eq!(
+                render_tsv(&result),
+                format!("id\t{function}(s.note)\n2\tNULL\n")
+            );
+
+            let sql = format!("SELECT s.id FROM sensors AS s WHERE {function}(s.note)>0 LIMIT 0");
+            let error = execute(&sensors, &sql).unwrap_err();
+            assert_eq!(
+                error.message,
+                "inconvertible value: `alpha` [STRING -> DOUBLE]"
+            );
+            assert_eq!(error.position, Some(0));
+        }
+    }
+
+    #[test]
     fn where_arithmetic_comparison_operands_match_captured_exec() {
         let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
         let cases = [
@@ -34992,6 +38363,73 @@ mod tests {
     }
 
     #[test]
+    fn where_temporal_cast_comparisons_match_questdb() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for (sql, expected) in [
+            (
+                "SELECT ts FROM sensors WHERE ts::date = day ORDER BY ts",
+                "ts\n",
+            ),
+            (
+                "SELECT ts FROM sensors WHERE day::timestamp <= ts ORDER BY ts",
+                "ts\n2020-01-02T03:04:05.000000Z\n2020-01-02T03:04:07.000000Z\n",
+            ),
+            (
+                "SELECT ts FROM sensors WHERE CAST(ts AS DATE) = day ORDER BY ts",
+                "ts\n",
+            ),
+            (
+                "SELECT ts FROM sensors s WHERE s.ts::date = s.day ORDER BY s.ts",
+                "ts\n",
+            ),
+            (
+                "SELECT ts FROM sensors AS s WHERE CAST(s.ts AS DATE) >= s.day ORDER BY s.ts",
+                "ts\n2020-01-02T03:04:05.000000Z\n2020-01-02T03:04:07.000000Z\n",
+            ),
+            (
+                "SELECT ts FROM sensors WHERE (ts::date = day OR id = 1) ORDER BY ts",
+                "ts\n2020-01-02T03:04:05.000000Z\n",
+            ),
+            (
+                "SELECT ts FROM sensors WHERE ts::date = day LIMIT 0",
+                "ts\n",
+            ),
+        ] {
+            assert_eq!(
+                render_tsv(&execute(&sensors, sql).unwrap()),
+                expected,
+                "{sql}"
+            );
+        }
+        for (sql, message, position) in [
+            (
+                "SELECT ts FROM sensors WHERE CAST(ts AS DATE) = 'bad' LIMIT 0",
+                "Invalid date [str=bad]",
+                48,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE ts::date = 'bad' LIMIT 0",
+                "Invalid date [str=bad]",
+                40,
+            ),
+            (
+                "SELECT ts FROM sensors s WHERE CAST(s.ts AS DATE) = 'bad' LIMIT 0",
+                "Invalid date [str=bad]",
+                52,
+            ),
+            (
+                "SELECT ts FROM sensors WHERE CAST(ts AS TIMESTAMP) = 'bad' LIMIT 0",
+                "Invalid date [str=bad]",
+                53,
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(position), "{sql}");
+        }
+    }
+
+    #[test]
     fn where_arithmetic_temporal_result_types_match_captured_exec() {
         let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
         let temporal = [("date", "day"), ("timestamp", "ts")];
@@ -35284,12 +38722,11 @@ mod tests {
             "SELECT wmid(note, reading, score, id) FROM sensors",
         )
         .unwrap_err();
-        assert!(
-            err.message
-                .contains("expression type mismatch, expected: DOUBLE, actual: STRING"),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            "inconvertible value: `alpha` [STRING -> DOUBLE]"
         );
+        assert_eq!(err.position, Some(0));
         let err = execute(
             &sensors,
             "SELECT wmid(missing, reading, score, id) FROM sensors",
@@ -35391,12 +38828,11 @@ mod tests {
             err.message
         );
         let err = execute(&sensors, "SELECT spread_bps(note, score) FROM sensors").unwrap_err();
-        assert!(
-            err.message
-                .contains("expression type mismatch, expected: DOUBLE, actual: STRING"),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            "inconvertible value: `alpha` [STRING -> DOUBLE]"
         );
+        assert_eq!(err.position, Some(0));
         let err = execute(&sensors, "SELECT spread_bps(missing, score) FROM sensors").unwrap_err();
         assert!(
             err.message.contains("Invalid column: missing"),
@@ -35490,12 +38926,11 @@ mod tests {
             err.message
         );
         let err = execute(&sensors, "SELECT spread(note, score) FROM sensors").unwrap_err();
-        assert!(
-            err.message
-                .contains("expression type mismatch, expected: DOUBLE, actual: STRING"),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            "inconvertible value: `alpha` [STRING -> DOUBLE]"
         );
+        assert_eq!(err.position, Some(0));
         let err = execute(&sensors, "SELECT spread(missing, score) FROM sensors").unwrap_err();
         assert!(
             err.message.contains("Invalid column: missing"),
@@ -35587,12 +39022,11 @@ mod tests {
             err.message
         );
         let err = execute(&sensors, "SELECT mid(note, score) FROM sensors").unwrap_err();
-        assert!(
-            err.message
-                .contains("expression type mismatch, expected: DOUBLE, actual: STRING"),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            "inconvertible value: `alpha` [STRING -> DOUBLE]"
         );
+        assert_eq!(err.position, Some(0));
         let err = execute(&sensors, "SELECT mid(missing, score) FROM sensors").unwrap_err();
         assert!(
             err.message.contains("Invalid column: missing"),
@@ -37822,11 +41256,9 @@ mod tests {
             err.message
         );
         let err = execute(&sensors, "SELECT abs(note) FROM sensors").unwrap_err();
-        assert!(
-            err.message
-                .contains("there is no matching function `abs` with the argument types: (STRING)"),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            "inconvertible value: `alpha` [STRING -> DOUBLE]"
         );
         let err = execute(&sensors, "SELECT abs(ok) FROM sensors").unwrap_err();
         assert!(
@@ -37971,12 +41403,9 @@ mod tests {
             err.message
         );
         let err = execute(&sensors, "SELECT round(note) FROM sensors").unwrap_err();
-        assert!(
-            err.message.contains(
-                "there is no matching function `round` with the argument types: (STRING)"
-            ),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            "inconvertible value: `alpha` [STRING -> DOUBLE]"
         );
         let err = execute(&sensors, "SELECT round(ok) FROM sensors").unwrap_err();
         assert!(
@@ -38121,9 +41550,8 @@ mod tests {
         );
         let err = execute(&sensors, "SELECT floor(note) FROM sensors").unwrap_err();
         assert!(
-            err.message.contains(
-                "there is no matching function `floor` with the argument types: (STRING)"
-            ),
+            err.message
+                .contains("inconvertible value: `alpha` [STRING -> DOUBLE]"),
             "{}",
             err.message
         );
@@ -38289,7 +41717,7 @@ mod tests {
         let err = execute(&sensors, "SELECT ceil(note) FROM sensors").unwrap_err();
         assert!(
             err.message
-                .contains("there is no matching function `ceil` with the argument types: (STRING)"),
+                .contains("inconvertible value: `alpha` [STRING -> DOUBLE]"),
             "{}",
             err.message
         );
@@ -38446,11 +41874,9 @@ mod tests {
             err.message
         );
         let err = execute(&sensors, "SELECT sign(note) FROM sensors").unwrap_err();
-        assert!(
-            err.message
-                .contains("there is no matching function `sign` with the argument types: (STRING)"),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            "inconvertible value: `alpha` [STRING -> DOUBLE]"
         );
         let err = execute(&sensors, "SELECT sign(ok) FROM sensors").unwrap_err();
         assert!(
@@ -38580,12 +42006,9 @@ mod tests {
             err.message
         );
         let err = execute(&sensors, "SELECT sqrt(note) FROM sensors").unwrap_err();
-        assert!(
-            err.message.contains(
-                "argument type mismatch for function `sqrt` at #1 expected: DOUBLE, actual: STRING"
-            ),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            "inconvertible value: `alpha` [STRING -> DOUBLE]"
         );
         let err = execute(&sensors, "SELECT sqrt(ok) FROM sensors").unwrap_err();
         assert!(
@@ -38768,12 +42191,11 @@ mod tests {
             err.message
         );
         let err = execute(&sensors, "SELECT power(note, 2) FROM sensors").unwrap_err();
-        assert!(
-            err.message
-                .contains("expression type mismatch, expected: DOUBLE, actual: STRING"),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            "inconvertible value: `alpha` [STRING -> DOUBLE]"
         );
+        assert_eq!(err.position, Some(0));
         let err = execute(&sensors, "SELECT power(missing, 1) FROM sensors").unwrap_err();
         assert!(
             err.message.contains("Invalid column: missing"),
@@ -38891,13 +42313,11 @@ mod tests {
             err.message
         );
         let err = execute(&sensors, "SELECT ln(note) FROM sensors").unwrap_err();
-        assert!(
-            err.message.contains(
-                "argument type mismatch for function `ln` at #1 expected: DOUBLE, actual: STRING"
-            ),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            "inconvertible value: `alpha` [STRING -> DOUBLE]"
         );
+        assert_eq!(err.position, Some(0));
         let err = execute(&sensors, "SELECT ln(ok) FROM sensors").unwrap_err();
         assert!(
             err.message.contains(
@@ -39030,13 +42450,11 @@ mod tests {
             err.message
         );
         let err = execute(&sensors, "SELECT log(note) FROM sensors").unwrap_err();
-        assert!(
-            err.message.contains(
-                "argument type mismatch for function `log` at #1 expected: DOUBLE, actual: STRING"
-            ),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            "inconvertible value: `alpha` [STRING -> DOUBLE]"
         );
+        assert_eq!(err.position, Some(0));
         let err = execute(&sensors, "SELECT log(ok) FROM sensors").unwrap_err();
         assert!(
             err.message.contains(
@@ -39174,13 +42592,11 @@ mod tests {
             err.message
         );
         let err = execute(&sensors, "SELECT exp(note) FROM sensors").unwrap_err();
-        assert!(
-            err.message.contains(
-                "argument type mismatch for function `exp` at #1 expected: DOUBLE, actual: STRING"
-            ),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            "inconvertible value: `alpha` [STRING -> DOUBLE]"
         );
+        assert_eq!(err.position, Some(0));
         let err = execute(&sensors, "SELECT exp(ok) FROM sensors").unwrap_err();
         assert!(
             err.message.contains(
@@ -39787,9 +43203,8 @@ mod tests {
         );
         let err = execute(&sensors, "SELECT round_down(note, 0) FROM sensors").unwrap_err();
         assert!(
-            err.message.contains(
-                "there is no matching function `round_down` with the argument types: (STRING, INT)"
-            ),
+            err.message
+                .contains("inconvertible value: `alpha` [STRING -> DOUBLE]"),
             "{}",
             err.message
         );
@@ -39963,9 +43378,8 @@ mod tests {
         );
         let err = execute(&sensors, "SELECT round_up(note, 0) FROM sensors").unwrap_err();
         assert!(
-            err.message.contains(
-                "there is no matching function `round_up` with the argument types: (STRING, INT)"
-            ),
+            err.message
+                .contains("inconvertible value: `alpha` [STRING -> DOUBLE]"),
             "{}",
             err.message
         );
@@ -40048,7 +43462,8 @@ mod tests {
         );
         let err = execute(&sensors, "SELECT round_half_even(note, 0) FROM sensors").unwrap_err();
         assert!(
-            err.message.contains("there is no matching function `round_half_even` with the argument types: (STRING, INT)"),
+            err.message
+                .contains("inconvertible value: `alpha` [STRING -> DOUBLE]"),
             "{}",
             err.message
         );
@@ -44286,6 +47701,59 @@ mod tests {
     }
 
     #[test]
+    fn statistical_aggregates_ignore_text_non_finite_values() {
+        let funcs = [
+            AggFunc::StdDev,
+            AggFunc::Variance,
+            AggFunc::VarPop,
+            AggFunc::VarSamp,
+            AggFunc::StdDevPop,
+            AggFunc::StdDevSamp,
+            AggFunc::KSum,
+            AggFunc::NSum,
+        ];
+        for func in funcs {
+            let input = AggColumn {
+                index: Some(0),
+                literal: None,
+                expression: None,
+                tag: qdb_types::TAG_STRING,
+                func,
+                symbol_keys: Vec::new(),
+                delimiter: '\0',
+                pair_index: None,
+                pair_literal: None,
+                pair_expression: None,
+                pair_tag: 0,
+                clock_index: None,
+                clock_expression: None,
+                precision: 1,
+                percentile: 0.5,
+            };
+            for text in ["NaN", "Infinity", "-Infinity"] {
+                assert_eq!(
+                    stddev_addend(&Scalar::Text(text.to_string()), &input).unwrap(),
+                    None,
+                    "{}({text})",
+                    moment_name(func)
+                );
+            }
+            assert_eq!(
+                stddev_addend(&Scalar::Text("2.5".to_string()), &input).unwrap(),
+                Some(Scalar::Double(2.5)),
+                "{} finite conversion",
+                moment_name(func)
+            );
+            let error =
+                stddev_addend(&Scalar::Text("not-a-number".to_string()), &input).unwrap_err();
+            assert_eq!(
+                error.message,
+                "inconvertible value: `not-a-number` [STRING -> DOUBLE]"
+            );
+        }
+    }
+
+    #[test]
     fn variance_matches_captured_exec() {
         let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
         let days = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h2");
@@ -45889,6 +49357,52 @@ mod tests {
                 .contains("inconvertible value: A [CHAR -> DOUBLE]"),
             "{}",
             err.message
+        );
+    }
+
+    #[test]
+    fn covariance_inputs_omit_non_finite_text_and_keep_conversion_errors() {
+        for tag in [qdb_types::TAG_STRING, qdb_types::TAG_VARCHAR] {
+            for text in ["NaN", "Infinity", "-Infinity"] {
+                assert_eq!(
+                    covar_value(&Scalar::Text(text.to_string()), tag).unwrap(),
+                    None,
+                    "{} -> DOUBLE",
+                    qdb_types::type_name(tag)
+                );
+                assert_eq!(
+                    weighted_avg_value(&Scalar::Text(text.to_string()), tag).unwrap(),
+                    None,
+                    "weighted {} -> DOUBLE",
+                    qdb_types::type_name(tag)
+                );
+            }
+            assert_eq!(
+                covar_value(&Scalar::Text("2.5".to_string()), tag).unwrap(),
+                Some(2.5)
+            );
+            assert_eq!(
+                weighted_avg_value(&Scalar::Text("2.5".to_string()), tag).unwrap(),
+                Some(2.5)
+            );
+            let error = covar_value(&Scalar::Text("oops".to_string()), tag).unwrap_err();
+            assert_eq!(
+                error.message,
+                format!(
+                    "inconvertible value: `oops` [{} -> DOUBLE]",
+                    qdb_types::type_name(tag)
+                )
+            );
+        }
+        assert_eq!(
+            covar_value(&Scalar::Text("2".to_string()), qdb_types::TAG_CHAR).unwrap(),
+            Some(2.0)
+        );
+        assert_eq!(
+            covar_value(&Scalar::Text("A".to_string()), qdb_types::TAG_CHAR)
+                .unwrap_err()
+                .message,
+            "inconvertible value: A [CHAR -> DOUBLE]"
         );
     }
 
@@ -48829,6 +52343,7 @@ mod tests {
             "{}",
             err.message
         );
+        assert_eq!(err.position, Some(31));
         let err = execute(
             &sensors,
             "SELECT sparkline(flags, 0, 42, null) FROM sensors",
@@ -48839,6 +52354,7 @@ mod tests {
             "{}",
             err.message
         );
+        assert_eq!(err.position, Some(31));
         let err = execute(&sensors, "SELECT sparkline(flags, 5, 1, 2) FROM sensors").unwrap_err();
         assert!(
             err.message
@@ -48846,12 +52362,1943 @@ mod tests {
             "{}",
             err.message
         );
+        assert_eq!(err.position, Some(17));
         let result = execute(
             &sensors,
             "SELECT sparkline(flags, 0, 42, 0) FROM sensors WHERE id > 100",
         )
         .unwrap();
         assert_eq!(render_tsv(&result), "sparkline(flags, 0, 42, 0)\nNULL\n");
+    }
+
+    #[test]
+    fn weighted_numeric_aggregates_convert_text_arguments_in_order() {
+        let sensors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        for function in [
+            "vwap",
+            "weighted_avg",
+            "weighted_stddev",
+            "weighted_stddev_rel",
+            "weighted_stddev_freq",
+        ] {
+            for (arguments, expected) in [
+                (
+                    ("note", "tag"),
+                    "inconvertible value: `alpha` [STRING -> DOUBLE]",
+                ),
+                (
+                    ("reading", "tag"),
+                    "inconvertible value: `v1` [VARCHAR -> DOUBLE]",
+                ),
+                (
+                    ("tag", "reading"),
+                    "inconvertible value: `v1` [VARCHAR -> DOUBLE]",
+                ),
+            ] {
+                let sql = format!(
+                    "SELECT {function}({}, {}) FROM sensors",
+                    arguments.0, arguments.1
+                );
+                let error = execute(&sensors, &sql).unwrap_err();
+                assert_eq!(error.message, expected, "{sql}");
+                assert_eq!(error.position, Some(0), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_aggregate_literals_match_captured_exec() {
+        let sensors = root();
+        let cases = [
+            (
+                "SELECT avg('2') FROM sensors",
+                "avg('2')",
+                Scalar::Double(2.0),
+            ),
+            (
+                "SELECT stddev('2') FROM sensors",
+                "stddev('2')",
+                Scalar::Double(0.0),
+            ),
+            (
+                "SELECT variance('2') FROM sensors",
+                "variance('2')",
+                Scalar::Double(0.0),
+            ),
+            (
+                "SELECT stddev('NaN') FROM sensors",
+                "stddev('NaN')",
+                Scalar::Null,
+            ),
+            (
+                "SELECT weighted_avg('2','3') FROM sensors",
+                "weighted_avg('2', '3')",
+                Scalar::Double(2.0),
+            ),
+            (
+                "SELECT vwap(2,3) FROM sensors",
+                "vwap(2, 3)",
+                Scalar::Double(2.0),
+            ),
+            (
+                "SELECT weighted_stddev('2','3') FROM sensors",
+                "weighted_stddev('2', '3')",
+                Scalar::Double(0.0),
+            ),
+            (
+                "SELECT weighted_stddev_freq('2','3') FROM sensors",
+                "weighted_stddev_freq('2', '3')",
+                Scalar::Double(0.0),
+            ),
+            (
+                "SELECT covar_pop('2','3') FROM sensors",
+                "covar_pop('2', '3')",
+                Scalar::Double(0.0),
+            ),
+            (
+                "SELECT corr('2','3') FROM sensors",
+                "corr('2', '3')",
+                Scalar::Null,
+            ),
+            (
+                "SELECT weighted_avg('2',flags) FROM sensors",
+                "weighted_avg('2', flags)",
+                Scalar::Double(2.0),
+            ),
+            (
+                "SELECT weighted_avg(reading,'2') FROM sensors",
+                "weighted_avg(reading, '2')",
+                Scalar::Double(0.5),
+            ),
+            (
+                "SELECT covar_pop(NULL,3) FROM sensors",
+                "covar_pop(NULL, 3)",
+                Scalar::Null,
+            ),
+        ];
+        for (sql, label, value) in cases {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(result.columns, vec![label], "{sql}");
+            assert_eq!(result.rows, vec![vec![value]], "{sql}");
+        }
+        for (sql, message) in [
+            (
+                "SELECT stddev('bad') FROM sensors",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT stddev('A') FROM sensors",
+                "inconvertible value: A [CHAR -> DOUBLE]",
+            ),
+            (
+                "SELECT avg('bad') FROM sensors",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT avg('A') FROM sensors",
+                "inconvertible value: A [CHAR -> SHORT]",
+            ),
+            (
+                "SELECT weighted_avg('bad','3') FROM sensors",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+            (
+                "SELECT weighted_avg('2','bad') FROM sensors",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(0), "{sql}");
+        }
+        let empty = execute(
+            &sensors,
+            "SELECT weighted_avg('bad','3') FROM sensors LIMIT 0",
+        )
+        .unwrap();
+        assert_eq!(empty.columns, ["weighted_avg('bad', '3')"]);
+        assert!(empty.rows.is_empty());
+    }
+
+    #[test]
+    fn numeric_aggregates_accept_scalar_expression_arguments() {
+        let sensors = root();
+        for (sql, label, value) in [
+            (
+                "SELECT avg(reading + 2) FROM sensors",
+                "avg(reading + 2)",
+                Scalar::Double(2.5),
+            ),
+            (
+                "SELECT avg(abs(reading)) FROM sensors",
+                "avg(abs(reading))",
+                Scalar::Double(0.5),
+            ),
+            (
+                "SELECT sum(reading * 2) FROM sensors",
+                "sum(reading * 2)",
+                Scalar::Double(3.0),
+            ),
+            (
+                "SELECT min(reading + 2) FROM sensors",
+                "min(reading + 2)",
+                Scalar::Double(2.0),
+            ),
+            (
+                "SELECT weighted_avg(reading * 2, flags + 1) FROM sensors",
+                "weighted_avg(reading * 2, flags + 1)",
+                Scalar::Double(0.6),
+            ),
+            (
+                "SELECT covar_pop(reading + 2, flags * 3) FROM sensors",
+                "covar_pop(reading + 2, flags * 3)",
+                Scalar::Double(-11.0),
+            ),
+            (
+                "SELECT avg(abs(-2)) FROM sensors",
+                "avg(abs(-(2)))",
+                Scalar::Double(2.0),
+            ),
+            (
+                "SELECT avg(1 + 2) FROM sensors",
+                "avg(1 + 2)",
+                Scalar::Double(3.0),
+            ),
+            (
+                "SELECT weighted_avg(reading, 1 + flags) FROM sensors",
+                "weighted_avg(reading, 1 + flags)",
+                Scalar::Double(0.3),
+            ),
+            (
+                "SELECT approx_median(reading + 2) FROM sensors",
+                "approx_median(reading + 2)",
+                Scalar::Double(2.0),
+            ),
+            (
+                "SELECT approx_median(abs(reading)) FROM sensors",
+                "approx_median(abs(reading))",
+                Scalar::Double(0.0),
+            ),
+            (
+                "SELECT approx_percentile(reading + 2, 0.5) FROM sensors",
+                "approx_percentile(reading + 2, 0.5)",
+                Scalar::Double(2.0),
+            ),
+            (
+                "SELECT percentile_disc(reading + 2, 0.5) FROM sensors",
+                "percentile_disc(reading + 2, 0.5)",
+                Scalar::Double(2.0),
+            ),
+            (
+                "SELECT percentile_cont(reading + 2, 0.5) FROM sensors",
+                "percentile_cont(reading + 2, 0.5)",
+                Scalar::Double(2.0),
+            ),
+            (
+                "SELECT quantile_disc(reading * 2, 0.5) FROM sensors",
+                "quantile_disc(reading * 2, 0.5)",
+                Scalar::Double(0.0),
+            ),
+            (
+                "SELECT quantile_cont(abs(reading), 0.5) FROM sensors",
+                "quantile_cont(abs(reading), 0.5)",
+                Scalar::Double(0.0),
+            ),
+            (
+                "SELECT avg(reading / 0) FROM sensors",
+                "avg(reading / 0)",
+                Scalar::Null,
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(result.columns, [label], "{sql}");
+            assert_eq!(result.rows, [vec![value]], "{sql}");
+        }
+
+        let error = execute(&sensors, "SELECT avg(unknown_column + 2) FROM sensors").unwrap_err();
+        assert_eq!(error.message, "Invalid column: unknown_column");
+        assert_eq!(error.position, Some(11));
+
+        let error = execute(&sensors, "SELECT avg(note + 1) FROM sensors").unwrap_err();
+        assert_eq!(
+            error.message,
+            "inconvertible value: `alpha` [STRING -> INT]"
+        );
+        assert_eq!(error.position, Some(0));
+
+        let empty = execute(&sensors, "SELECT avg(note + 1) FROM sensors LIMIT 0").unwrap();
+        assert_eq!(empty.columns, ["avg(note + 1)"]);
+        assert!(empty.rows.is_empty());
+
+        let grouped = execute(
+            &sensors,
+            "SELECT id, avg(reading + 2) FROM sensors GROUP BY id ORDER BY id",
+        )
+        .unwrap();
+        assert_eq!(grouped.columns, ["id", "avg(reading + 2)"]);
+        assert_eq!(
+            grouped.rows,
+            [
+                vec![Scalar::Null, Scalar::Double(2.0)],
+                vec![Scalar::Long(-1), Scalar::Double(2.0)],
+                vec![Scalar::Long(1), Scalar::Double(3.5)],
+                vec![Scalar::Long(2), Scalar::Null],
+            ]
+        );
+    }
+
+    #[test]
+    fn specialized_aggregates_accept_scalar_expression_arguments() {
+        let sensors = root();
+        for (sql, label, value) in [
+            (
+                "SELECT first_not_null(reading + 2) FROM sensors",
+                "first_not_null(reading + 2)",
+                Scalar::Double(3.5),
+            ),
+            (
+                "SELECT last_not_null(abs(reading)) FROM sensors",
+                "last_not_null(abs(reading))",
+                Scalar::Double(0.0),
+            ),
+            (
+                "SELECT first_not_null(lower(note)) FROM sensors",
+                "first_not_null(lower(note))",
+                Scalar::Text("alpha".to_string()),
+            ),
+            (
+                "SELECT first_not_null(s.reading + 2) FROM sensors s",
+                "first_not_null(s.reading + 2)",
+                Scalar::Double(3.5),
+            ),
+            (
+                "SELECT bit_and(id + 1) FROM sensors",
+                "bit_and(id + 1)",
+                Scalar::Long(0),
+            ),
+            (
+                "SELECT bit_or(id + 1) FROM sensors",
+                "bit_or(id + 1)",
+                Scalar::Long(3),
+            ),
+            (
+                "SELECT bit_xor(id + 1) FROM sensors",
+                "bit_xor(id + 1)",
+                Scalar::Long(1),
+            ),
+            (
+                "SELECT mode(abs(id)) FROM sensors",
+                "mode(abs(id))",
+                Scalar::Long(1),
+            ),
+            (
+                "SELECT string_agg(lower(note), ',') FROM sensors",
+                "string_agg(lower(note), ',')",
+                Scalar::Text("alpha,,βeta".to_string()),
+            ),
+            (
+                "SELECT string_distinct_agg(lower(note), ',') FROM sensors",
+                "string_distinct_agg(lower(note), ',')",
+                Scalar::Text("alpha,,βeta".to_string()),
+            ),
+            (
+                "SELECT string_agg(lower(s.note), '|') FROM sensors s",
+                "string_agg(lower(s.note), '|')",
+                Scalar::Text("alpha||βeta".to_string()),
+            ),
+            (
+                "SELECT isOrdered(id + 1) FROM sensors",
+                "isOrdered(id + 1)",
+                Scalar::Boolean(false),
+            ),
+            (
+                "SELECT count_distinct(abs(id)) FROM sensors",
+                "count_distinct(abs(id))",
+                Scalar::Long(2),
+            ),
+            (
+                "SELECT arg_max(reading + 1, flags) FROM sensors",
+                "arg_max(reading + 1, flags)",
+                Scalar::Double(1.0),
+            ),
+            (
+                "SELECT arg_min(reading, flags + 1) FROM sensors",
+                "arg_min(reading, flags + 1)",
+                Scalar::Double(0.0),
+            ),
+            (
+                "SELECT arg_max(note, ts) FROM sensors",
+                "arg_max(note, ts)",
+                Scalar::Text("βeta".to_string()),
+            ),
+            (
+                "SELECT arg_max(note, id) FROM sensors",
+                "arg_max(note, id)",
+                Scalar::Null,
+            ),
+            (
+                "SELECT arg_max(note, score) FROM sensors",
+                "arg_max(note, score)",
+                Scalar::Text("alpha".to_string()),
+            ),
+            (
+                "SELECT arg_max(tag, ts) FROM sensors",
+                "arg_max(tag, ts)",
+                Scalar::Text("0123456789ABCDEF".to_string()),
+            ),
+            (
+                "SELECT arg_min(ch, ts) FROM sensors",
+                "arg_min(ch, ts)",
+                Scalar::Char('A' as u16),
+            ),
+            (
+                "SELECT twap(reading + 1, ts) FROM sensors",
+                "twap(reading + 1, ts)",
+                Scalar::Double(2.0),
+            ),
+            (
+                "SELECT twap(abs(reading), ts) FROM sensors",
+                "twap(abs(reading), ts)",
+                Scalar::Double(1.0),
+            ),
+            (
+                "SELECT sparkline(id + 1) FROM sensors",
+                "sparkline(id + 1)",
+                Scalar::Text("▅█▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(abs(id), 0, 10, 3) FROM sensors",
+                "sparkline(abs(id), 0, 10, 3)",
+                Scalar::Text("▁▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, 0, 10, 2 + 1) FROM sensors",
+                "sparkline(id, 0, 10, 2 + 1)",
+                Scalar::Text("▁▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, 0.0 / 0.0, 10, 3) FROM sensors",
+                "sparkline(id, 0.0 / 0.0, 10, 3)",
+                Scalar::Text("▂▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, 0, 1.0 / 0.0, 3) FROM sensors",
+                "sparkline(id, 0, 1.0 / 0.0, 3)",
+                Scalar::Text("▄█▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, abs(0), 10, abs(3)) FROM sensors",
+                "sparkline(id, abs(0), 10, abs(3))",
+                Scalar::Text("▁▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, sqrt(0), 10, 3) FROM sensors",
+                "sparkline(id, sqrt(0), 10, 3)",
+                Scalar::Text("▁▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, power(2, 2), 10, 3) FROM sensors",
+                "sparkline(id, power(2, 2), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, greatest(0, 1), 10, 3) FROM sensors",
+                "sparkline(id, greatest(0, 1), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, least(0, 1), 10, 3) FROM sensors",
+                "sparkline(id, least(0, 1), 10, 3)",
+                Scalar::Text("▁▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, round(1.4), 10, 3) FROM sensors",
+                "sparkline(id, round(1.4), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, round_down(1.4, 0), 10, 3) FROM sensors",
+                "sparkline(id, round_down(1.4, 0), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, round_up(1.4, 0), 10, 3) FROM sensors",
+                "sparkline(id, round_up(1.4, 0), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, round_half_even(1.4, 0), 10, 3) FROM sensors",
+                "sparkline(id, round_half_even(1.4, 0), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, sign(2), 10, 3) FROM sensors",
+                "sparkline(id, sign(2), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, exp(1), 10, 3) FROM sensors",
+                "sparkline(id, exp(1), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, ln(2), 10, 3) FROM sensors",
+                "sparkline(id, ln(2), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, log(2), 10, 3) FROM sensors",
+                "sparkline(id, log(2), 10, 3)",
+                Scalar::Text("▁▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, sin(1), 10, 3) FROM sensors",
+                "sparkline(id, sin(1), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, cos(1), 10, 3) FROM sensors",
+                "sparkline(id, cos(1), 10, 3)",
+                Scalar::Text("▁▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, tan(1), 10, 3) FROM sensors",
+                "sparkline(id, tan(1), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, asin(0.5), 10, 3) FROM sensors",
+                "sparkline(id, asin(0.5), 10, 3)",
+                Scalar::Text("▁▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, acos(0.5), 10, 3) FROM sensors",
+                "sparkline(id, acos(0.5), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, atan(1), 10, 3) FROM sensors",
+                "sparkline(id, atan(1), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, atan2(1, 2), 10, 3) FROM sensors",
+                "sparkline(id, atan2(1, 2), 10, 3)",
+                Scalar::Text("▁▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, radians(1), 10, 3) FROM sensors",
+                "sparkline(id, radians(1), 10, 3)",
+                Scalar::Text("▁▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, cot(1), 10, 3) FROM sensors",
+                "sparkline(id, cot(1), 10, 3)",
+                Scalar::Text("▁▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, mid(1, 2), 10, 3) FROM sensors",
+                "sparkline(id, mid(1, 2), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, spread(1, 2), 10, 3) FROM sensors",
+                "sparkline(id, spread(1, 2), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, degrees(1), 100, 3) FROM sensors",
+                "sparkline(id, degrees(1), 100, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, spread_bps(1, 2), 10000, 3) FROM sensors",
+                "sparkline(id, spread_bps(1, 2), 10000, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, 1 & 3, 10, 3) FROM sensors",
+                "sparkline(id, 1 & 3, 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, 1::double, 10, 3) FROM sensors",
+                "sparkline(id, 1::double, 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, 1 / 2, 10, 3) FROM sensors",
+                "sparkline(id, 1 / 2, 10, 3)",
+                Scalar::Text("▁▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, 3 % 2, 10, 3) FROM sensors",
+                "sparkline(id, 3 % 2, 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, 1 ^ 3, 10, 3) FROM sensors",
+                "sparkline(id, 1 ^ 3, 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, -1, 10, 3) FROM sensors",
+                "sparkline(id, -(1), 10, 3)",
+                Scalar::Text("▂▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, 9223372036854775807 + 1, 10, 3) FROM sensors",
+                "sparkline(id, 9223372036854775807 + 1, 10, 3)",
+                Scalar::Text("▂▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, power(0, -1), 10, 3) FROM sensors",
+                "sparkline(id, power(0, -(1)), 10, 3)",
+                Scalar::Text("▂▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, 0, 10, 1 / 1) FROM sensors",
+                "sparkline(id, 0, 10, 1 / 1)",
+                Scalar::Text("▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, null, null, 3) FROM sensors",
+                "sparkline(id, null, null, 3)",
+                Scalar::Text("▅█▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, null + 1, 10, 3) FROM sensors",
+                "sparkline(id, null + 1, 10, 3)",
+                Scalar::Text("▂▂▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, wmid(1, 2, 3, 4), 10, 3) FROM sensors",
+                "sparkline(id, wmid(1, 2, 3, 4), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+            (
+                "SELECT sparkline(id, pi(), 10, 3) FROM sensors",
+                "sparkline(id, pi(), 10, 3)",
+                Scalar::Text("▁▁▁".to_string()),
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(result.columns, [label], "{sql}");
+            assert_eq!(result.rows, [vec![value]], "{sql}");
+        }
+        for (sql, expected) in [
+            (
+                "SELECT bit_and(reading + 1) FROM sensors",
+                "there is no matching function `bit_and` with the argument types: (DOUBLE)",
+            ),
+            (
+                "SELECT first_not_null(flags > 0) FROM sensors",
+                "there is no matching function `first_not_null` with the argument types: (BOOLEAN)",
+            ),
+            (
+                "SELECT twap(reading, ts + 1) FROM sensors",
+                "twap() requires the table's designated timestamp as the second argument",
+            ),
+            (
+                "SELECT first_not_null(id, id) FROM sensors",
+                "there is no matching function `first_not_null` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT last_not_null(id, id) FROM sensors",
+                "there is no matching function `last_not_null` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT bit_or(id, id) FROM sensors",
+                "there is no matching function `bit_or` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT mode(id, id) FROM sensors",
+                "there is no matching function `mode` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT isOrdered(id, id) FROM sensors",
+                "there is no matching function `isOrdered` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT arg_max(id, flags, id) FROM sensors",
+                "there is no matching function `arg_max` with the argument types: (LONG, INT, LONG)",
+            ),
+            (
+                "SELECT arg_min(id, flags, id) FROM sensors",
+                "there is no matching function `arg_min` with the argument types: (LONG, INT, LONG)",
+            ),
+            (
+                "SELECT string_agg(note, ',', id) FROM sensors",
+                "there is no matching function `string_agg` with the argument types: (STRING, CHAR, LONG)",
+            ),
+            (
+                "SELECT string_distinct_agg(note, ',', id) FROM sensors",
+                "there is no matching function `string_distinct_agg` with the argument types: (STRING, CHAR, LONG)",
+            ),
+            (
+                "SELECT bit_xor(id, id) FROM sensors",
+                "there is no matching function `bit_xor` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT bool_and(ok, id) FROM sensors",
+                "wrong number of arguments for function `bool_and`; expected: 1, provided: 2",
+            ),
+            (
+                "SELECT bool_or(ok, id) FROM sensors",
+                "wrong number of arguments for function `bool_or`; expected: 1, provided: 2",
+            ),
+            (
+                "SELECT count_distinct(id, id) FROM sensors",
+                "there is no matching function `count_distinct` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT approx_count_distinct(id, 3, 2) FROM sensors",
+                "there is no matching function `approx_count_distinct` with the argument types: (LONG, INT, INT)",
+            ),
+            (
+                "SELECT approx_median(id, 3, 2) FROM sensors",
+                "there is no matching function `approx_median` with the argument types: (LONG, INT, INT)",
+            ),
+            (
+                "SELECT approx_percentile(id, 0.5, 3, 2, 1) FROM sensors",
+                "there is no matching function `approx_percentile` with the argument types: (LONG, DOUBLE, INT, INT, INT)",
+            ),
+            (
+                "SELECT percentile_disc(id, 0.5, 2) FROM sensors",
+                "there is no matching function `percentile_disc` with the argument types: (LONG, DOUBLE, INT)",
+            ),
+            (
+                "SELECT quantile_cont(id, 0.5, 2) FROM sensors",
+                "there is no matching function `quantile_cont` with the argument types: (LONG, DOUBLE, INT)",
+            ),
+            (
+                "SELECT sum(id, id) FROM sensors",
+                "there is no matching function `sum` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT min(id, id) FROM sensors",
+                "there is no matching function `min` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT max(id, id) FROM sensors",
+                "there is no matching function `max` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT avg(id, id) FROM sensors",
+                "there is no matching function `avg` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT first(id, id) FROM sensors",
+                "there is no matching function `first` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT last(id, id) FROM sensors",
+                "there is no matching function `last` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT count(id, id) FROM sensors",
+                "there is no matching function `count` with the argument types: (LONG, LONG)",
+            ),
+            (
+                "SELECT string_agg(note, ',', id, flags) FROM sensors",
+                "there is no matching function `string_agg` with the argument types: (STRING, CHAR, LONG, INT)",
+            ),
+            (
+                "SELECT first_not_null(id, id, flags) FROM sensors",
+                "there is no matching function `first_not_null` with the argument types: (LONG, LONG, INT)",
+            ),
+            (
+                "SELECT bit_or(id, id, flags) FROM sensors",
+                "there is no matching function `bit_or` with the argument types: (LONG, LONG, INT)",
+            ),
+            (
+                "SELECT bit_and(id, id, flags) FROM sensors",
+                "there is no matching function `bit_and` with the argument types: (LONG, LONG, INT)",
+            ),
+            (
+                "SELECT mode(id, id, flags) FROM sensors",
+                "there is no matching function `mode` with the argument types: (LONG, LONG, INT)",
+            ),
+            (
+                "SELECT arg_min(id, flags, id, flags) FROM sensors",
+                "there is no matching function `arg_min` with the argument types: (LONG, INT, LONG, INT)",
+            ),
+            (
+                "SELECT approx_count_distinct(id, 3, 4, 5) FROM sensors",
+                "there is no matching function `approx_count_distinct` with the argument types: (LONG, INT, INT, INT)",
+            ),
+            (
+                "SELECT approx_count_distinct(id, 3, 4, 5, 6) FROM sensors",
+                "there is no matching function `approx_count_distinct` with the argument types: (LONG, INT, INT, INT, INT)",
+            ),
+            (
+                "SELECT approx_percentile(id, 0.5, 3, 4, 5, 6) FROM sensors",
+                "there is no matching function `approx_percentile` with the argument types: (LONG, DOUBLE, INT, INT, INT, INT)",
+            ),
+            (
+                "SELECT approx_percentile(id, 0.5, 3, 4) FROM sensors",
+                "there is no matching function `approx_percentile` with the argument types: (LONG, DOUBLE, INT, INT)",
+            ),
+            (
+                "SELECT percentile_disc(id, 0.5, 2, 3) FROM sensors",
+                "there is no matching function `percentile_disc` with the argument types: (LONG, DOUBLE, INT, INT)",
+            ),
+            (
+                "SELECT quantile_cont(id, 0.5, 2, 3) FROM sensors",
+                "there is no matching function `quantile_cont` with the argument types: (LONG, DOUBLE, INT, INT)",
+            ),
+            (
+                "SELECT sum(id, id, flags, id) FROM sensors",
+                "there is no matching function `sum` with the argument types: (LONG, LONG, INT, LONG)",
+            ),
+            (
+                "SELECT first_not_null(id, id, flags, id) FROM sensors",
+                "there is no matching function `first_not_null` with the argument types: (LONG, LONG, INT, LONG)",
+            ),
+            (
+                "SELECT string_distinct_agg(note, ',', id, flags) FROM sensors",
+                "there is no matching function `string_distinct_agg` with the argument types: (STRING, CHAR, LONG, INT)",
+            ),
+            (
+                "SELECT arg_max(id, flags, id, flags, note) FROM sensors",
+                "there is no matching function `arg_max` with the argument types: (LONG, INT, LONG, INT, STRING)",
+            ),
+            (
+                "SELECT approx_percentile(id, 0.5, 3, 4) FROM sensors",
+                "there is no matching function `approx_percentile` with the argument types: (LONG, DOUBLE, INT, INT)",
+            ),
+            (
+                "SELECT percentile_disc(id, 0.5, 2, 3) FROM sensors",
+                "there is no matching function `percentile_disc` with the argument types: (LONG, DOUBLE, INT, INT)",
+            ),
+            (
+                "SELECT quantile_cont(id, 0.5, 2, 3) FROM sensors",
+                "there is no matching function `quantile_cont` with the argument types: (LONG, DOUBLE, INT, INT)",
+            ),
+            (
+                "SELECT string_distinct_agg(note, ',', id, flags) FROM sensors",
+                "there is no matching function `string_distinct_agg` with the argument types: (STRING, CHAR, LONG, INT)",
+            ),
+            (
+                "SELECT arg_max(id, flags, id, flags, note) FROM sensors",
+                "there is no matching function `arg_max` with the argument types: (LONG, INT, LONG, INT, STRING)",
+            ),
+            (
+                "SELECT twap(reading, ts, id) FROM sensors",
+                "wrong number of arguments for function `twap`; expected: 2, provided: 3",
+            ),
+            (
+                "SELECT weighted_avg(reading, score, id) FROM sensors",
+                "wrong number of arguments for function `weighted_avg`; expected: 2, provided: 3",
+            ),
+            (
+                "SELECT vwap(reading, score, id) FROM sensors",
+                "wrong number of arguments for function `vwap`; expected: 2, provided: 3",
+            ),
+            (
+                "SELECT sparkline(abs(id), 0, 10, 3, 1) FROM sensors",
+                "there is no matching function `sparkline` with the argument types: (LONG, INT, INT, INT, INT)",
+            ),
+            (
+                "SELECT sparkline(id, 0, 10, 2147483648) FROM sensors",
+                "there is no matching function `sparkline` with the argument types: (LONG, INT, INT, LONG)",
+            ),
+            (
+                "SELECT sparkline(id, 0, 10, id + 1) FROM sensors",
+                "there is no matching function `sparkline` with the argument types: (LONG, INT, INT, LONG)",
+            ),
+            (
+                "SELECT sparkline(id, 0, 10, power(2, 2)) FROM sensors",
+                "there is no matching function `sparkline` with the argument types: (LONG, INT, INT, DOUBLE)",
+            ),
+            (
+                "SELECT sparkline(id, floor(1.8), ceil(10.1), round(3.2)) FROM sensors",
+                "there is no matching function `sparkline` with the argument types: (LONG, DOUBLE, DOUBLE, DOUBLE)",
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, expected, "{sql}");
+            assert_eq!(error.position, Some(7), "{sql}");
+        }
+        let error =
+            execute(&sensors, "SELECT sparkline(id, 0, 10, 1 / 2) FROM sensors").unwrap_err();
+        assert_eq!(error.message, "width must be a positive integer");
+        assert_eq!(error.position, Some(30));
+        let error =
+            execute(&sensors, "SELECT sparkline(id, 0, 10, null) FROM sensors").unwrap_err();
+        assert_eq!(error.message, "width must be a positive integer");
+        assert_eq!(error.position, Some(28));
+        let error = execute(&sensors, "SELECT sparkline(id, 0, 10, -1) FROM sensors").unwrap_err();
+        assert_eq!(error.message, "width must be a positive integer");
+        assert_eq!(error.position, Some(28));
+        let error = execute(&sensors, "SELECT arg_min(note, score) FROM sensors").unwrap_err();
+        assert_eq!(
+            error.message,
+            "inconvertible value: `alpha` [STRING -> DOUBLE]"
+        );
+        assert_eq!(error.position, Some(0));
+        let error = execute(&sensors, "SELECT arg_min(tag, ts) FROM sensors").unwrap_err();
+        assert_eq!(error.message, "inconvertible value: `v1` [VARCHAR -> CHAR]");
+        assert_eq!(error.position, Some(0));
+    }
+
+    #[test]
+    fn first_last_not_null_char_symbol_and_grouping_match_questdb() {
+        let sensors = root();
+        for (sql, label, value) in [
+            (
+                "SELECT first_not_null(note) FROM sensors",
+                "first_not_null(note)",
+                Scalar::Text("alpha".to_string()),
+            ),
+            (
+                "SELECT last_not_null(note) FROM sensors",
+                "last_not_null(note)",
+                Scalar::Text("βeta".to_string()),
+            ),
+            (
+                "SELECT first_not_null(ch) FROM sensors",
+                "first_not_null(ch)",
+                Scalar::Char('A' as u16),
+            ),
+            (
+                "SELECT last_not_null(ch) FROM sensors",
+                "last_not_null(ch)",
+                Scalar::Char('東' as u16),
+            ),
+            (
+                "SELECT first_not_null(tag) FROM sensors",
+                "first_not_null(tag)",
+                Scalar::Text("v1".to_string()),
+            ),
+            (
+                "SELECT last_not_null(tag) FROM sensors",
+                "last_not_null(tag)",
+                Scalar::Text("0123456789ABCDEF".to_string()),
+            ),
+            (
+                "SELECT first_not_null(note) FROM sensors WHERE note IS NULL",
+                "first_not_null(note)",
+                Scalar::Null,
+            ),
+            (
+                "SELECT last_not_null(tag) FROM sensors WHERE tag IS NULL",
+                "last_not_null(tag)",
+                Scalar::Null,
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(result.columns, [label], "{sql}");
+            assert_eq!(result.rows, [vec![value]], "{sql}");
+        }
+        let sql = "SELECT location, first_not_null(note), last_not_null(note) FROM sensors GROUP BY location ORDER BY location";
+        let result = execute(&sensors, sql).unwrap();
+        assert_eq!(
+            render_tsv(&result),
+            "location\tfirst_not_null(note)\tlast_not_null(note)\nNULL\tNULL\tNULL\nmadrid\talpha\t\n東京\tβeta\tβeta\n"
+        );
+    }
+
+    #[test]
+    fn bit_aggregates_and_mode_ties_nulls_and_grouping_match_questdb() {
+        let sensors = root();
+        for (sql, label, value) in [
+            (
+                "SELECT bit_and(flags) FROM sensors",
+                "bit_and(flags)",
+                Scalar::Int(0),
+            ),
+            (
+                "SELECT bit_or(flags) FROM sensors",
+                "bit_or(flags)",
+                Scalar::Int(42),
+            ),
+            (
+                "SELECT bit_xor(flags) FROM sensors",
+                "bit_xor(flags)",
+                Scalar::Int(32),
+            ),
+            (
+                "SELECT mode(flags) FROM sensors",
+                "mode(flags)",
+                Scalar::Long(0),
+            ),
+            ("SELECT mode(id) FROM sensors", "mode(id)", Scalar::Long(1)),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(result.columns, [label], "{sql}");
+            assert_eq!(result.rows, [vec![value]], "{sql}");
+        }
+        for sql in [
+            "SELECT bit_and(id) FROM sensors WHERE id IS NULL",
+            "SELECT bit_or(id) FROM sensors WHERE id IS NULL",
+            "SELECT bit_xor(id) FROM sensors WHERE id IS NULL",
+            "SELECT mode(id) FROM sensors WHERE id IS NULL",
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(result.rows, [vec![Scalar::Null]], "{sql}");
+        }
+        let sql = "SELECT location, bit_and(id), bit_or(id), bit_xor(id), mode(id) FROM sensors GROUP BY location ORDER BY location";
+        let result = execute(&sensors, sql).unwrap();
+        assert_eq!(
+            render_tsv(&result),
+            "location\tbit_and(id)\tbit_or(id)\tbit_xor(id)\tmode(id)\nNULL\t2\t2\t2\t2\nmadrid\t1\t1\t1\t1\n東京\t-1\t-1\t-1\t-1\n"
+        );
+    }
+
+    #[test]
+    fn distinct_aggregates_types_nulls_and_precision_match_questdb() {
+        let sensors = root();
+        for (sql, label) in [
+            (
+                "SELECT count_distinct(note) FROM sensors",
+                "count_distinct(note)",
+            ),
+            (
+                "SELECT count_distinct(tag) FROM sensors",
+                "count_distinct(tag)",
+            ),
+            (
+                "SELECT count_distinct(ch) FROM sensors",
+                "count_distinct(ch)",
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(result.columns, [label], "{sql}");
+            assert_eq!(result.rows, [vec![Scalar::Long(3)]], "{sql}");
+        }
+        for sql in [
+            "SELECT count_distinct(note) FROM sensors WHERE note IS NULL",
+            "SELECT approx_count_distinct(id) FROM sensors WHERE id IS NULL",
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(result.rows, [vec![Scalar::Long(0)]], "{sql}");
+        }
+        for precision in [4, 18] {
+            let sql = format!("SELECT approx_count_distinct(id, {precision}) FROM sensors");
+            let result = execute(&sensors, &sql).unwrap();
+            assert_eq!(result.rows, [vec![Scalar::Long(3)]], "{sql}");
+        }
+        for precision in [0, 1, 3, 19, 1000] {
+            let sql = format!("SELECT approx_count_distinct(id, {precision}) FROM sensors");
+            let error = execute(&sensors, &sql).unwrap_err();
+            assert_eq!(error.message, "precision must be between 4 and 18", "{sql}");
+            assert_eq!(error.position, Some(7), "{sql}");
+        }
+        let error = execute(
+            &sensors,
+            "SELECT approx_count_distinct(id, null) FROM sensors",
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "precision must be between 4 and 18");
+        assert_eq!(error.position, Some(7));
+        let error = execute(
+            &sensors,
+            "SELECT approx_count_distinct(id, 3.5) FROM sensors",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message,
+            "there is no matching function `approx_count_distinct` with the argument types: (LONG, DOUBLE)"
+        );
+        assert_eq!(error.position, Some(7));
+        let error =
+            execute(&sensors, "SELECT approx_count_distinct(tag) FROM sensors").unwrap_err();
+        assert_eq!(error.message, "inconvertible value: `v1` [VARCHAR -> LONG]");
+        assert_eq!(error.position, Some(0));
+        let sql = "SELECT location, count_distinct(note) FROM sensors GROUP BY location ORDER BY location";
+        let result = execute(&sensors, sql).unwrap();
+        assert_eq!(
+            render_tsv(&result),
+            "location\tcount_distinct(note)\nNULL\t0\nmadrid\t2\n東京\t1\n"
+        );
+    }
+
+    #[test]
+    fn distinct_aggregate_arities_aliases_and_expressions_match_questdb() {
+        let sensors = root();
+        for (sql, expected) in [
+            (
+                "SELECT count_distinct(s.id) FROM sensors s",
+                Scalar::Long(3),
+            ),
+            (
+                "SELECT count_distinct(abs(s.id)) FROM sensors s",
+                Scalar::Long(2),
+            ),
+            (
+                "SELECT approx_count_distinct(s.id, 4) FROM sensors s",
+                Scalar::Long(3),
+            ),
+            (
+                "SELECT approx_count_distinct(abs(s.id), 4) FROM sensors s",
+                Scalar::Long(2),
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(result.rows, [vec![expected]], "{sql}");
+        }
+        for (sql, message, position) in [
+            (
+                "SELECT count_distinct() FROM sensors",
+                "function `count_distinct` requires arguments",
+                7,
+            ),
+            (
+                "SELECT count_distinct(*) FROM sensors",
+                "too few arguments for '*' [found=0,expected=2]",
+                22,
+            ),
+            (
+                "SELECT count_distinct(id, id) FROM sensors",
+                "there is no matching function `count_distinct` with the argument types: (LONG, LONG)",
+                7,
+            ),
+            (
+                "SELECT approx_count_distinct() FROM sensors",
+                "function `approx_count_distinct` requires arguments",
+                7,
+            ),
+            (
+                "SELECT approx_count_distinct(*) FROM sensors",
+                "too few arguments for '*' [found=0,expected=2]",
+                29,
+            ),
+            (
+                "SELECT approx_count_distinct(id, 14, 1) FROM sensors",
+                "there is no matching function `approx_count_distinct` with the argument types: (LONG, INT, INT)",
+                7,
+            ),
+            (
+                "SELECT approx_count_distinct(id, 14, 1, 2) FROM sensors",
+                "there is no matching function `approx_count_distinct` with the argument types: (LONG, INT, INT, INT)",
+                7,
+            ),
+            (
+                "SELECT approx_count_distinct(id, null, 1) FROM sensors",
+                "there is no matching function `approx_count_distinct` with the argument types: (LONG, NULL, INT)",
+                7,
+            ),
+            (
+                "SELECT approx_count_distinct(abs(reading)) FROM sensors",
+                "there is no matching function `approx_count_distinct` with the argument types: (DOUBLE)",
+                7,
+            ),
+            (
+                "SELECT approx_count_distinct(abs(s.reading), 4) FROM sensors s",
+                "there is no matching function `approx_count_distinct` with the argument types: (DOUBLE, INT)",
+                7,
+            ),
+            (
+                "SELECT approx_count_distinct(abs(id), 3) FROM sensors",
+                "precision must be between 4 and 18",
+                7,
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(position), "{sql}");
+        }
+    }
+
+    #[test]
+    fn distinct_aggregates_grouped_h2_aliases_match_questdb() {
+        let days = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h2");
+        for (sql, expected) in [
+            (
+                "SELECT id % 2 AS bucket, count_distinct(note), approx_count_distinct(id, 4) FROM days GROUP BY bucket ORDER BY bucket",
+                "bucket\tcount_distinct(note)\tapprox_count_distinct(id, 4)\nNULL\t1\t0\n0\t0\t1\n1\t2\t2\n",
+            ),
+            (
+                "SELECT location AS city, count_distinct(note), approx_count_distinct(ts) FROM days GROUP BY city ORDER BY city",
+                "city\tcount_distinct(note)\tapprox_count_distinct(ts)\nNULL\t0\t1\nmadrid\t2\t2\n東京\t1\t1\n",
+            ),
+            (
+                "SELECT location AS city, approx_count_distinct(id) FROM days WHERE id IS NULL GROUP BY city ORDER BY city",
+                "city\tapprox_count_distinct(id)\n東京\t0\n",
+            ),
+            (
+                "SELECT day_of_week(ts) AS dow, count_distinct(id), approx_count_distinct(id, 4) FROM days GROUP BY dow ORDER BY dow",
+                "dow\tcount_distinct(id)\tapprox_count_distinct(id, 4)\n4\t2\t2\n5\t1\t1\n",
+            ),
+            (
+                "SELECT week_of_year(ts) AS week, count_distinct(note) FROM days GROUP BY week ORDER BY week",
+                "week\tcount_distinct(note)\n1\t3\n",
+            ),
+            (
+                "SELECT day_of_week(d.ts) AS dow, count_distinct(d.id) FROM days d GROUP BY dow ORDER BY dow",
+                "dow\tcount_distinct(d.id)\n4\t2\n5\t1\n",
+            ),
+            (
+                "SELECT year(ts) AS y, count_distinct(note) FROM days GROUP BY y ORDER BY y",
+                "y\tcount_distinct(note)\n2020\t3\n",
+            ),
+            (
+                "SELECT lower(location) AS loc, count_distinct(id) FROM days GROUP BY loc ORDER BY loc",
+                "loc\tcount_distinct(id)\nNULL\t1\nmadrid\t2\n東京\t0\n",
+            ),
+            (
+                "SELECT coalesce(location, 'x') AS loc, approx_count_distinct(id) FROM days GROUP BY loc ORDER BY loc",
+                "loc\tapprox_count_distinct(id)\nmadrid\t2\nx\t1\n東京\t0\n",
+            ),
+            (
+                "SELECT abs(id) AS magnitude, count() FROM days GROUP BY magnitude ORDER BY magnitude",
+                "magnitude\tcount()\nNULL\t1\n1\t1\n2\t1\n3\t1\n",
+            ),
+            (
+                "SELECT day(ts) AS d, count_distinct(note) FROM days GROUP BY d ORDER BY d",
+                "d\tcount_distinct(note)\n2\t1\n3\t2\n",
+            ),
+            (
+                "SELECT year(d.ts) AS y, count_distinct(d.note) FROM days d GROUP BY y ORDER BY y",
+                "y\tcount_distinct(d.note)\n2020\t3\n",
+            ),
+        ] {
+            let result = execute(&days, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+        }
+        for (sql, message, position) in [
+            (
+                "SELECT location AS city, approx_count_distinct(id, 3) FROM days GROUP BY city ORDER BY city",
+                "precision must be between 4 and 18",
+                25,
+            ),
+            (
+                "SELECT location AS city, approx_count_distinct(note) FROM days GROUP BY city ORDER BY city",
+                "inconvertible value: `alpha` [STRING -> LONG]",
+                0,
+            ),
+        ] {
+            let error = execute(&days, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(position), "{sql}");
+        }
+    }
+
+    #[test]
+    fn grouped_scalar_projection_matrix_matches_questdb() {
+        let days = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h2");
+        for (sql, expected) in [
+            (
+                "SELECT trim(note) AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\nNULL\t1\nalpha\t1\nbeta\t1\n東京\t1\n",
+            ),
+            (
+                "SELECT regexp_replace(note, 'a', 'x') AS k, count_distinct(id) FROM days GROUP BY k ORDER BY k",
+                "k\tcount_distinct(id)\nNULL\t1\nbetx\t1\nxlphx\t1\n東京\t0\n",
+            ),
+            (
+                "SELECT split_part(note, 'a', 1) AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\nNULL\t1\n\t1\nbet\t1\n東京\t1\n",
+            ),
+            (
+                "SELECT quote_ident(location) AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\nNULL\t1\nmadrid\t2\n東京\t1\n",
+            ),
+            (
+                "SELECT id::string AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\nNULL\t1\n1\t1\n2\t1\n3\t1\n",
+            ),
+            (
+                "SELECT id > 1 AS k, count_distinct(note) FROM days GROUP BY k ORDER BY k",
+                "k\tcount_distinct(note)\nfalse\t2\ntrue\t1\n",
+            ),
+            (
+                "SELECT floor(id) AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\n1.0\t1\n2.0\t1\n3.0\t1\nNULL\t1\n",
+            ),
+            (
+                "SELECT note LIKE 'a%' AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\nfalse\t3\ntrue\t1\n",
+            ),
+            (
+                "SELECT current_schema() AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\npublic\t4\n",
+            ),
+            (
+                "SELECT greatest(id, 1) AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\n1\t2\n2\t1\n3\t1\n",
+            ),
+            (
+                "SELECT sin(id) AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\n0.1411200080598672\t1\n0.8414709848078965\t1\n0.9092974268256817\t1\nNULL\t1\n",
+            ),
+            (
+                "SELECT json_extract(note, '$.x') AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\nNULL\t4\n",
+            ),
+            (
+                "SELECT regexp_replace(note, 'a', 'x'), count() FROM days GROUP BY regexp_replace(note, 'a', 'x') ORDER BY regexp_replace(note, 'a', 'x')",
+                "regexp_replace(note, 'a', 'x')\tcount()\nNULL\t1\nbetx\t1\nxlphx\t1\n東京\t1\n",
+            ),
+            (
+                "SELECT current_schema(), count() FROM days GROUP BY current_schema() ORDER BY current_schema()",
+                "current_schema()\tcount()\npublic\t4\n",
+            ),
+            (
+                "SELECT geo_distance_meters(id, id, 2, 2) AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\n0.0\t1\n157355.35223956942\t1\n157403.28236654474\t1\nNULL\t1\n",
+            ),
+            (
+                "SELECT within_radius(id, id, 2, 2, 3) AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\nfalse\t1\ntrue\t3\n",
+            ),
+            (
+                "SELECT within_box(id, id, 0, 0, 2, 2) AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\nfalse\t2\ntrue\t2\n",
+            ),
+            (
+                "SELECT geo_within_radius_latlon(id, id, 2, 2, 3) AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\nfalse\t3\ntrue\t1\n",
+            ),
+            (
+                "SELECT make_geohash(id, id, 4) AS k, count() FROM days GROUP BY k ORDER BY k",
+                "k\tcount()\n0000\t1\n1100\t3\n",
+            ),
+            (
+                "SELECT geo_distance_meters(d.id, d.id, 2, 2) AS k, count() FROM days d GROUP BY k ORDER BY k",
+                "k\tcount()\n0.0\t1\n157355.35223956942\t1\n157403.28236654474\t1\nNULL\t1\n",
+            ),
+            (
+                "SELECT within_radius(d.id, d.id, 2, 2, 3) AS k, count() FROM days d GROUP BY k ORDER BY k",
+                "k\tcount()\nfalse\t1\ntrue\t3\n",
+            ),
+            (
+                "SELECT greatest(d.id, 1) AS k, count() FROM days d GROUP BY k ORDER BY k",
+                "k\tcount()\n1\t2\n2\t1\n3\t1\n",
+            ),
+        ] {
+            let result = execute(&days, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+        }
+        for (sql, message) in [
+            (
+                "SELECT to_str(id) AS k, count_distinct(note) FROM days GROUP BY k ORDER BY k",
+                "there is no matching function `to_str` with the argument types: (LONG)",
+            ),
+            (
+                "SELECT to_char(ts, 'yyyy') AS k, count() FROM days GROUP BY k ORDER BY k",
+                "wrong number of arguments for function `to_char`; expected: 1, provided: 2",
+            ),
+        ] {
+            let error = execute(&days, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(7), "{sql}");
+        }
+    }
+
+    #[test]
+    fn grouped_scalar_projection_extended_matrix_matches_questdb() {
+        let days = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h2");
+        for (sql, expected) in [
+            ("SELECT CASE id WHEN 1 THEN 1 ELSE 2 END AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\n1\t1\n2\t3\n"),
+            ("SELECT CASE WHEN id > 1 THEN null ELSE 'x' END AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\n\t2\nx\t2\n"),
+            ("SELECT CASE WHEN id > 1 THEN 'large' ELSE 'small' END AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nlarge\t2\nsmall\t2\n"),
+            ("SELECT CASE WHEN id > 1 THEN note ELSE 'small' END AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nNULL\t1\nbeta\t1\nsmall\t2\n"),
+            ("SELECT CASE id WHEN 1 THEN note ELSE 'other' END AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nalpha\t1\nother\t3\n"),
+            ("SELECT CASE id WHEN 1 THEN note END AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nNULL\t3\nalpha\t1\n"),
+            ("SELECT CASE WHEN d.id > 1 THEN d.note ELSE 'small' END AS k, count() FROM days d GROUP BY k ORDER BY k", "k\tcount()\nNULL\t1\nbeta\t1\nsmall\t2\n"),
+            ("SELECT CASE WHEN id > 1 THEN lower(note) ELSE 'small' END AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nNULL\t1\nbeta\t1\nsmall\t2\n"),
+            ("SELECT CASE WHEN id > 1 THEN concat(note, '!') ELSE 'small' END AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\n!\t1\nbeta!\t1\nsmall\t2\n"),
+            ("SELECT CASE WHEN d.id > 1 THEN lower(d.note) ELSE null END AS k, count() FROM days d GROUP BY k ORDER BY k", "k\tcount()\nNULL\t3\nbeta\t1\n"),
+            ("SELECT CASE WHEN id > 1 THEN lpad(lower(note), 6, 'x') ELSE concat('s', note) END AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nNULL\t1\nsalpha\t1\ns東京\t1\nxxbeta\t1\n"),
+            ("SELECT note || ':' || location AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\n:\t1\nalpha:madrid\t1\nbeta:madrid\t1\n東京:東京\t1\n"),
+            ("SELECT d.note || ':' || d.location AS k, count() FROM days d GROUP BY k ORDER BY k", "k\tcount()\n:\t1\nalpha:madrid\t1\nbeta:madrid\t1\n東京:東京\t1\n"),
+            ("SELECT lower(concat(d.note, '!')) AS k, count() FROM days d GROUP BY k ORDER BY k", "k\tcount()\n!\t1\nalpha!\t1\nbeta!\t1\n東京!\t1\n"),
+            ("SELECT switch(id, 1, 'one', 2, 'two', 'other') AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\none\t1\nother\t2\ntwo\t1\n"),
+            ("SELECT switch(id, 1, 'one', 'other') AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\none\t1\nother\t3\n"),
+            ("SELECT switch(id, 1, lower(note), 2, concat(note, '!'), 'other') AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\n!\t1\nalpha\t1\nother\t2\n"),
+            ("SELECT switch(d.id, 1, lower(d.note), 2, concat(d.note, '!'), 'other') AS k, count() FROM days d GROUP BY k ORDER BY k", "k\tcount()\n!\t1\nalpha\t1\nother\t2\n"),
+            ("SELECT switch(id, 1, lower(note), 2, null, 'other') AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nNULL\t1\nalpha\t1\nother\t2\n"),
+            ("SELECT switch(id, 1, lower(note)) AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nNULL\t3\nalpha\t1\n"),
+            ("SELECT switch(id, 1, abs(id), 2, 3, 0) AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\n0\t2\n1\t1\n3\t1\n"),
+            ("SELECT switch(id, 1, abs(id), 2, null) AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nNULL\t3\n1\t1\n"),
+            ("SELECT switch(id, '1', lower(note), 'other') AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nalpha\t1\nother\t3\n"),
+            ("SELECT bar(id, 0, 3, 10) AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nNULL\t1\n██████████\t1\n██████▋\t1\n███▎\t1\n"),
+            ("SELECT to_uuid(0, id) AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\n00000000-0000-0001-0000-000000000000\t1\n00000000-0000-0002-0000-000000000000\t1\n00000000-0000-0003-0000-000000000000\t1\n80000000-0000-0000-0000-000000000000\t1\n"),
+            ("SELECT to_uuid(9223372036854775807, 9223372036854775807) AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\n7fffffff-ffff-ffff-7fff-ffffffffffff\t4\n"),
+            ("SELECT to_timestamp('2020-01-02T00:00:00.000000Z', 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ') AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\n2020-01-02T00:00:00.000000Z\t4\n"),
+            ("SELECT to_date('2020-01-02', 'yyyy-MM-dd') AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\n2020-01-02T00:00:00.000Z\t4\n"),
+            ("SELECT to_date('nope', 'yyyy-MM-dd') AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nNULL\t4\n"),
+            ("SELECT lpad(note, 6, 'x') AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nNULL\t1\nxalpha\t1\nxxbeta\t1\nxxxx東京\t1\n"),
+            ("SELECT lpad(lower(note), 8, 'x') AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nNULL\t1\nxxxalpha\t1\nxxxxbeta\t1\nxxxxxx東京\t1\n"),
+            ("SELECT lpad(lower(d.note), 8, 'x') AS k, count() FROM days d GROUP BY k ORDER BY k", "k\tcount()\nNULL\t1\nxxxalpha\t1\nxxxxbeta\t1\nxxxxxx東京\t1\n"),
+            ("SELECT rpad(note, 6, 'x') AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nNULL\t1\nalphax\t1\nbetaxx\t1\n東京xxxx\t1\n"),
+            ("SELECT pg_catalog.version() AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\nPostgreSQL 12.3, compiled by Visual C++ build 1914, 64-bit, QuestDB\t4\n"),
+            ("SELECT pg_catalog.pg_get_userbyid(1) AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\npublic\t4\n"),
+            ("SELECT pg_catalog.pg_table_is_visible(1) AS k, count() FROM days GROUP BY k ORDER BY k", "k\tcount()\ntrue\t4\n"),
+        ] {
+            let result = execute(&days, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+        }
+        let error = execute(
+            &days,
+            "SELECT missing, count() FROM days GROUP BY missing ORDER BY missing",
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "Invalid column: missing");
+        assert_eq!(error.position, Some(43));
+        let error = execute(
+            &days,
+            "SELECT CASE WHEN missing > 1 THEN 'large' ELSE 'small' END AS k, count() FROM days GROUP BY k ORDER BY k",
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "Invalid column: missing");
+        assert_eq!(error.position, Some(17));
+        let error = execute(
+            &days,
+            "SELECT CASE WHEN id > 1 THEN lower(missing) ELSE 'x' END AS k, count() FROM days GROUP BY k ORDER BY k",
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "Invalid column: missing");
+        assert_eq!(error.position, Some(35));
+        let error =
+            execute(&days, "SELECT switch(id, 1, lower(missing), 'x') FROM days").unwrap_err();
+        assert_eq!(error.message, "Invalid column: missing");
+        assert_eq!(error.position, Some(27));
+        for (sql, message, position) in [
+            (
+                "SELECT switch(id, 1, lower(note), 2, 3) FROM days",
+                "inconvertible types: INT -> STRING [from=INT, to=STRING]",
+                37,
+            ),
+            (
+                "SELECT switch(id, 1, lower(note), 1, concat(note, '!'), 'x') FROM days",
+                "duplicate branch",
+                34,
+            ),
+            (
+                "SELECT switch(id, 1, lower(note), 2, 3) FROM days LIMIT 0",
+                "inconvertible types: INT -> STRING [from=INT, to=STRING]",
+                37,
+            ),
+            (
+                "SELECT switch(id, 'x', lower(note), 'other') FROM days",
+                "inconvertible value: x [CHAR -> LONG]",
+                0,
+            ),
+            (
+                "SELECT switch(id, '1.5', lower(note), 'other') FROM days",
+                "inconvertible value: `1.5` [STRING -> LONG]",
+                0,
+            ),
+        ] {
+            let error = execute(&days, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(position), "{sql}");
+        }
+        for (sql, message, position) in [
+            (
+                "SELECT CASE WHEN id THEN 'x' ELSE 'y' END AS k, count() FROM days GROUP BY k ORDER BY k",
+                "BOOLEAN expected, found LONG",
+                17,
+            ),
+            (
+                "SELECT CASE WHEN id > 1 THEN 'x' ELSE 2 END AS k, count() FROM days GROUP BY k ORDER BY k",
+                "inconvertible types: INT -> CHAR [from=INT, to=CHAR]",
+                38,
+            ),
+        ] {
+            let error = execute(&days, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(position), "{sql}");
+        }
+        for (sql, expected_tag) in [
+            (
+                "SELECT CASE WHEN id > 1 THEN null ELSE 'x' END FROM days",
+                qdb_types::TAG_CHAR,
+            ),
+            (
+                "SELECT CASE id WHEN 1 THEN 1 ELSE 2 END FROM days",
+                qdb_types::TAG_INT,
+            ),
+        ] {
+            let query = parse_query(sql).unwrap();
+            let SelectList::Projection(projections) = query.columns else {
+                panic!("expected CASE projection: {sql}");
+            };
+            assert_eq!(
+                resolve_proj(&open_table(&days, "days").unwrap(), &projections.items[0])
+                    .unwrap()
+                    .expr_tag(),
+                expected_tag,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn switch_nested_scalar_key_types_match_questdb() {
+        let sensors = root();
+        for (sql, expected) in [
+            (
+                "SELECT switch(ok, true, lower(note), 'other') FROM sensors",
+                "switch(ok, true, lower(note), 'other')\nalpha\nother\n\nother\n",
+            ),
+            (
+                "SELECT switch(location, 'madrid', lower(note), 'other') FROM sensors",
+                "switch(location, 'madrid', lower(note), 'other')\nalpha\nother\n\nother\n",
+            ),
+            (
+                "SELECT switch(ch, 'A', lower(note), 'other') FROM sensors",
+                "switch(ch, 'A', lower(note), 'other')\nalpha\nother\nother\nother\n",
+            ),
+            (
+                "SELECT switch(reading, 1.5, lower(note), 'other') FROM sensors",
+                "switch(reading, 1.5, lower(note), 'other')\nalpha\nother\nother\nother\n",
+            ),
+            (
+                "SELECT switch(reading, '1.5', lower(note), 'other') FROM sensors",
+                "switch(reading, '1.5', lower(note), 'other')\nalpha\nother\nother\nother\n",
+            ),
+            (
+                "SELECT switch(score, 1.25, lower(note), 'other') FROM sensors",
+                "switch(score, 1.25, lower(note), 'other')\nalpha\nother\nother\nother\n",
+            ),
+            (
+                "SELECT switch(score, '1.25', lower(note), 'other') FROM sensors",
+                "switch(score, '1.25', lower(note), 'other')\nalpha\nother\nother\nother\n",
+            ),
+            (
+                "SELECT switch(ts, 1577934245000000, lower(note), 'other') FROM sensors",
+                "switch(ts, 1577934245000000, lower(note), 'other')\nalpha\nother\nother\nother\n",
+            ),
+            (
+                "SELECT switch(day, 1577923200000, lower(note), 'other') FROM sensors",
+                "switch(day, 1577923200000, lower(note), 'other')\nalpha\nother\nother\nother\n",
+            ),
+            (
+                "SELECT switch(day, '2020-01-02', lower(note), 'other') FROM sensors",
+                "switch(day, '2020-01-02', lower(note), 'other')\nalpha\nother\nother\nother\n",
+            ),
+            (
+                "SELECT switch(tag, 'v1', lower(note), 'other') FROM sensors",
+                "switch(tag, 'v1', lower(note), 'other')\nalpha\nother\nother\nother\n",
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+            let query = parse_query(sql).unwrap();
+            let SelectList::Projection(projections) = query.columns else {
+                panic!("expected switch projection: {sql}");
+            };
+            assert_eq!(
+                resolve_proj(
+                    &open_table(&sensors, "sensors").unwrap(),
+                    &projections.items[0]
+                )
+                .unwrap()
+                .expr_tag(),
+                qdb_types::TAG_STRING,
+                "{sql}"
+            );
+        }
+        for (sql, message) in [
+            (
+                "SELECT switch(day, 'bad', lower(note), 'other') FROM sensors",
+                "inconvertible value: `bad` [STRING -> DATE]",
+            ),
+            (
+                "SELECT switch(ts, 'bad', lower(note), 'other') FROM sensors",
+                "inconvertible value: `bad` [STRING -> TIMESTAMP_NS]",
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(0), "{sql}");
+        }
+        for (sql, message, position) in [
+            (
+                "SELECT switch(location, 1, lower(note), 'other') FROM sensors",
+                "type mismatch [expected=SYMBOL, actual=INT]",
+                24,
+            ),
+            (
+                "SELECT switch(ch, 1, lower(note), 'other') FROM sensors",
+                "type mismatch [expected=CHAR, actual=INT]",
+                18,
+            ),
+            (
+                "SELECT switch(reading, 'bad', lower(note), 'other') FROM sensors",
+                "inconvertible value: `bad` [STRING -> DOUBLE]",
+                0,
+            ),
+            (
+                "SELECT switch(score, 'bad', lower(note), 'other') FROM sensors",
+                "inconvertible value: `bad` [STRING -> FLOAT]",
+                0,
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(position), "{sql}");
+        }
+    }
+
+    #[test]
+    fn case_numeric_and_temporal_result_coercions_match_questdb() {
+        let sensors = root();
+        for (sql, expected, expected_tag) in [
+            (
+                "SELECT CASE WHEN id = 1 THEN score ELSE null END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\n1.25\t1\nNULL\t3\n",
+                qdb_types::TAG_FLOAT,
+            ),
+            (
+                "SELECT CASE WHEN id = 1 THEN null ELSE score END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\nNULL\t2\n0.0\t1\n-1.5\t1\n",
+                qdb_types::TAG_FLOAT,
+            ),
+            (
+                "SELECT CASE WHEN id = 1 THEN score ELSE reading END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\n1.25\t1\nNULL\t1\n0.0\t1\n-0.0\t1\n",
+                qdb_types::TAG_DOUBLE,
+            ),
+            (
+                "SELECT CASE WHEN id = 1 THEN score ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\n1.25\t1\n1.0\t3\n",
+                qdb_types::TAG_FLOAT,
+            ),
+            (
+                "SELECT CASE id WHEN 1 THEN score ELSE null END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\n1.25\t1\nNULL\t3\n",
+                qdb_types::TAG_FLOAT,
+            ),
+            (
+                "SELECT CASE WHEN id = 1 THEN ts ELSE null END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\n2020-01-02T03:04:05.000000Z\t1\nNULL\t3\n",
+                qdb_types::TAG_TIMESTAMP,
+            ),
+            (
+                "SELECT CASE WHEN id = 1 THEN day ELSE null END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\n2020-01-02T00:00:00.000Z\t1\nNULL\t3\n",
+                qdb_types::TAG_DATE,
+            ),
+            (
+                "SELECT CASE WHEN id = 1 THEN score ELSE reading END AS k, count() FROM sensors GROUP BY k LIMIT 0",
+                "k\tcount()\n",
+                qdb_types::TAG_DOUBLE,
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+            let query = parse_query(sql).unwrap();
+            let SelectList::Grouped(grouped) = query.columns else {
+                panic!("expected CASE projection: {sql}");
+            };
+            assert_eq!(
+                select_operand_tag(
+                    &open_table(&sensors, "sensors").unwrap(),
+                    &grouped.keys[0].operand
+                )
+                .unwrap(),
+                expected_tag,
+                "{sql}"
+            );
+        }
+        for (sql, message, position) in [
+            (
+                "SELECT CASE WHEN id = 1 THEN ts ELSE day END AS k, count() FROM sensors GROUP BY k",
+                "inconvertible types: TIMESTAMP -> DATE [from=TIMESTAMP, to=DATE]",
+                29,
+            ),
+            (
+                "SELECT CASE WHEN id = 1 THEN ts ELSE 1577934245000000 END AS k, count() FROM sensors GROUP BY k",
+                "inconvertible types: TIMESTAMP -> LONG [from=TIMESTAMP, to=LONG]",
+                29,
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(position), "{sql}");
+        }
+    }
+
+    #[test]
+    fn case_boolean_symbol_char_results_match_questdb() {
+        let sensors = root();
+        for (sql, expected, expected_tag) in [
+            (
+                "SELECT CASE WHEN id = 1 THEN ok ELSE null END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\ntrue\t1\nfalse\t3\n",
+                qdb_types::TAG_BOOLEAN,
+            ),
+            (
+                "SELECT CASE WHEN id = 1 THEN null ELSE ok END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\nfalse\t3\ntrue\t1\n",
+                qdb_types::TAG_BOOLEAN,
+            ),
+            (
+                "SELECT CASE id WHEN 1 THEN ok ELSE null END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\ntrue\t1\nfalse\t3\n",
+                qdb_types::TAG_BOOLEAN,
+            ),
+            (
+                "SELECT CASE WHEN id = 1 THEN tag ELSE null END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\nv1\t1\nNULL\t3\n",
+                qdb_types::TAG_VARCHAR,
+            ),
+            (
+                "SELECT CASE WHEN id = 1 THEN ch ELSE null END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\nA\t1\n\t3\n",
+                qdb_types::TAG_CHAR,
+            ),
+            (
+                "SELECT CASE WHEN id = 1 THEN ch ELSE 'x' END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\nA\t1\nx\t3\n",
+                qdb_types::TAG_CHAR,
+            ),
+            (
+                "SELECT CASE WHEN id = 1 THEN tag ELSE ch END AS k, count() FROM sensors GROUP BY k",
+                "k\tcount()\nv1\t1\n\t1\nβ\t1\n東\t1\n",
+                qdb_types::TAG_VARCHAR,
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(render_tsv(&result), expected, "{sql}");
+            let query = parse_query(sql).unwrap();
+            let SelectList::Grouped(grouped) = query.columns else {
+                panic!("expected CASE projection: {sql}");
+            };
+            assert_eq!(
+                select_operand_tag(&open_table(&sensors, "sensors").unwrap(), &grouped.keys[0].operand).unwrap(),
+                expected_tag,
+                "{sql}"
+            );
+        }
+        for (sql, message, position) in [
+            (
+                "SELECT CASE WHEN id = 1 THEN ok ELSE 'x' END AS k, count() FROM sensors GROUP BY k",
+                "inconvertible types: BOOLEAN -> CHAR [from=BOOLEAN, to=CHAR]",
+                29,
+            ),
+            (
+                "SELECT CASE WHEN id = 1 THEN ok ELSE tag END AS k, count() FROM sensors GROUP BY k",
+                "inconvertible types: BOOLEAN -> VARCHAR [from=BOOLEAN, to=VARCHAR]",
+                29,
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(position), "{sql}");
+        }
+    }
+
+    #[test]
+    fn string_aggregates_separator_unicode_null_and_grouping_match_questdb() {
+        let sensors = root();
+        for (sql, name) in [
+            ("SELECT string_agg(note, '💧') FROM sensors", "string_agg"),
+            (
+                "SELECT string_distinct_agg(note, '💧') FROM sensors",
+                "string_distinct_agg",
+            ),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(
+                error.message,
+                format!("there is no matching function `{name}` with the argument types: (STRING, STRING)")
+            );
+            assert_eq!(error.position, Some(7));
+        }
+        for sql in [
+            "SELECT string_agg(note, null) FROM sensors",
+            "SELECT string_agg(note, '') FROM sensors",
+            "SELECT string_distinct_agg(note, null) FROM sensors",
+            "SELECT string_distinct_agg(note, '') FROM sensors",
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(
+                result.rows,
+                [vec![Scalar::Text("alpha\0\0βeta".to_string())]],
+                "{sql}"
+            );
+        }
+        for (sql, label) in [
+            (
+                "SELECT location, string_agg(note, '|') FROM sensors GROUP BY location ORDER BY location",
+                "string_agg(note, '|')",
+            ),
+            (
+                "SELECT location, string_distinct_agg(note, '|') FROM sensors GROUP BY location ORDER BY location",
+                "string_distinct_agg(note, '|')",
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(result.columns, ["location", label], "{sql}");
+            assert_eq!(
+                render_tsv(&result),
+                format!("location\t{label}\nNULL\tNULL\nmadrid\talpha|\n東京\tβeta\n"),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn arg_extrema_nulls_grouping_and_aliases_match_questdb() {
+        let sensors = root();
+        for sql in [
+            "SELECT arg_min(note, id) FROM sensors",
+            "SELECT location, arg_min(note, id), arg_max(note, id) FROM sensors GROUP BY location ORDER BY location",
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(
+                error.message,
+                "inconvertible value: `alpha` [STRING -> DOUBLE]",
+                "{sql}"
+            );
+            assert_eq!(error.position, Some(0), "{sql}");
+        }
+        for (sql, label, value) in [
+            (
+                "SELECT arg_max(s.note, s.id) FROM sensors s",
+                "arg_max(s.note, s.id)",
+                Scalar::Null,
+            ),
+            (
+                "SELECT arg_min(s.ch, s.ts) FROM sensors s",
+                "arg_min(s.ch, s.ts)",
+                Scalar::Char('A' as u16),
+            ),
+            (
+                "SELECT arg_max(note, ts) FROM sensors WHERE note IS NULL",
+                "arg_max(note, ts)",
+                Scalar::Null,
+            ),
+            (
+                "SELECT arg_min(note, ts) FROM sensors WHERE note IS NULL",
+                "arg_min(note, ts)",
+                Scalar::Null,
+            ),
+            (
+                "SELECT arg_max(note, id) FROM sensors WHERE id IS NULL",
+                "arg_max(note, id)",
+                Scalar::Null,
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(result.columns, [label], "{sql}");
+            assert_eq!(result.rows, [vec![value]], "{sql}");
+        }
+    }
+
+    #[test]
+    fn haversine_accepts_scalar_expressions_for_each_argument() {
+        let sensors = root();
+        for (sql, label, value) in [
+            (
+                "SELECT haversine_dist_deg(reading + 1, score, ts) FROM sensors",
+                "haversine_dist_deg(reading + 1, score, ts)",
+                383.84327780180143,
+            ),
+            (
+                "SELECT haversine_dist_deg(reading, score + 1, ts) FROM sensors",
+                "haversine_dist_deg(reading, score + 1, ts)",
+                383.9025620024131,
+            ),
+            (
+                "SELECT haversine_dist_deg(reading, score, ts + 1) FROM sensors",
+                "haversine_dist_deg(reading, score, ts + 1)",
+                383.9025620024131,
+            ),
+            (
+                "SELECT haversine_dist_deg(reading, score, id + 1) FROM sensors",
+                "haversine_dist_deg(reading, score, id + 1)",
+                348.2912473784972,
+            ),
+            (
+                "SELECT haversine_dist_deg(abs(reading), score, ts) FROM sensors",
+                "haversine_dist_deg(abs(reading), score, ts)",
+                383.9025620024131,
+            ),
+        ] {
+            let result = execute(&sensors, sql).unwrap();
+            assert_eq!(result.columns, [label], "{sql}");
+            let [Scalar::Double(actual)] = result.rows[0].as_slice() else {
+                panic!("unexpected result for {sql}: {:?}", result.rows);
+            };
+            assert!((actual - value).abs() < 1e-12, "{sql}: {actual}");
+        }
+        let error = execute(
+            &sensors,
+            "SELECT haversine_dist_deg(reading, score, ts, id) FROM sensors",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message,
+            "wrong number of arguments for function `haversine_dist_deg`; expected: 3, provided: 4"
+        );
+        assert_eq!(error.position, Some(7));
+    }
+
+    #[test]
+    fn weighted_aggregates_convert_text_columns_per_row_with_alias_and_limit_zero() {
+        let mut table = cursor_table(
+            "weighted_text",
+            "price",
+            qdb_types::TAG_STRING,
+            vec![
+                Scalar::Text("1.5".to_string()),
+                Scalar::Text("2.5".to_string()),
+                Scalar::Null,
+                Scalar::Text("NaN".to_string()),
+                Scalar::Text("Infinity".to_string()),
+                Scalar::Text("3.5".to_string()),
+            ],
+        )
+        .unwrap();
+        table.meta.columns.push(ColumnMeta {
+            name: "weight".to_string(),
+            raw_type: qdb_types::TAG_VARCHAR,
+            tag: qdb_types::TAG_VARCHAR,
+            symbol_index: None,
+        });
+        table.meta.column_count = 2;
+        table.columns.push(vec![
+            Scalar::Text("2".to_string()),
+            Scalar::Text("2".to_string()),
+            Scalar::Text("4".to_string()),
+            Scalar::Text("1".to_string()),
+            Scalar::Text("1".to_string()),
+            Scalar::Text("0".to_string()),
+        ]);
+
+        for (function, expected) in [
+            ("vwap", 2.0),
+            ("weighted_avg", 2.0),
+            ("weighted_stddev", 0.5_f64.sqrt()),
+            ("weighted_stddev_rel", 0.5_f64.sqrt()),
+            ("weighted_stddev_freq", (1.0 / 3.0_f64).sqrt()),
+        ] {
+            let sql = format!("SELECT {function}(s.price, s.weight) FROM weighted_text AS s");
+            let query = parse_query(&sql).unwrap();
+            let result = execute_on(&table, &query).unwrap();
+            assert_eq!(
+                result.columns,
+                vec![format!("{function}(s.price, s.weight)")]
+            );
+            assert_eq!(result.rows, vec![vec![Scalar::Double(expected)]], "{sql}");
+        }
+
+        let mut invalid = table.clone();
+        invalid.columns[1][0] = Scalar::Text("bad".to_string());
+        for sql in [
+            "SELECT vwap(price, weight) FROM weighted_text LIMIT 0",
+            "SELECT weighted_avg(price, weight) FROM weighted_text LIMIT 0",
+            "SELECT weighted_stddev(price, weight) FROM weighted_text LIMIT 0",
+            "SELECT price, weighted_avg(price, weight) FROM weighted_text GROUP BY price LIMIT 0",
+        ] {
+            let query = parse_query(sql).unwrap();
+            let result = execute_on(&invalid, &query).unwrap();
+            assert!(result.rows.is_empty(), "{sql}");
+        }
+        let query = parse_query("SELECT weighted_avg(price, weight) FROM weighted_text").unwrap();
+        let error = execute_on(&invalid, &query).unwrap_err();
+        assert_eq!(
+            error.message,
+            "inconvertible value: `bad` [VARCHAR -> DOUBLE]"
+        );
+        assert_eq!(error.position, Some(0));
     }
 
     #[test]
@@ -49067,13 +54514,9 @@ mod tests {
             "{}",
             err.message
         );
-        let err = execute(&sensors, "SELECT weighted_avg(reading, 1) FROM sensors").unwrap_err();
-        assert!(
-            err.message
-                .contains("unsupported: weighted_avg expects a column"),
-            "{}",
-            err.message
-        );
+        let result = execute(&sensors, "SELECT weighted_avg(reading, 1) FROM sensors").unwrap();
+        assert_eq!(result.columns, ["weighted_avg(reading, 1)"]);
+        assert_eq!(result.rows, [[Scalar::Double(0.5)]]);
     }
 
     #[test]
@@ -49273,13 +54716,9 @@ mod tests {
             "{}",
             err.message
         );
-        let err = execute(&sensors, "SELECT weighted_stddev(reading, 1) FROM sensors").unwrap_err();
-        assert!(
-            err.message
-                .contains("unsupported: weighted_stddev expects a column"),
-            "{}",
-            err.message
-        );
+        let result = execute(&sensors, "SELECT weighted_stddev(reading, 1) FROM sensors").unwrap();
+        assert_eq!(result.columns, ["weighted_stddev(reading, 1)"]);
+        assert_eq!(result.rows, [[Scalar::Double(0.8660254037844386)]]);
     }
 
     #[test]
@@ -49498,17 +54937,13 @@ mod tests {
             "{}",
             err.message
         );
-        let err = execute(
+        let result = execute(
             &sensors,
             "SELECT weighted_stddev_freq(reading, 1) FROM sensors",
         )
-        .unwrap_err();
-        assert!(
-            err.message
-                .contains("unsupported: weighted_stddev_freq expects a column"),
-            "{}",
-            err.message
-        );
+        .unwrap();
+        assert_eq!(result.columns, ["weighted_stddev_freq(reading, 1)"]);
+        assert_eq!(result.rows, [[Scalar::Double(0.8660254037844386)]]);
     }
 
     #[test]
@@ -49724,17 +55159,13 @@ mod tests {
             "{}",
             err.message
         );
-        let err = execute(
+        let result = execute(
             &sensors,
             "SELECT weighted_stddev_rel(reading, 1) FROM sensors",
         )
-        .unwrap_err();
-        assert!(
-            err.message
-                .contains("unsupported: weighted_stddev_rel expects a column"),
-            "{}",
-            err.message
-        );
+        .unwrap();
+        assert_eq!(result.columns, ["weighted_stddev_rel(reading, 1)"]);
+        assert_eq!(result.rows, [[Scalar::Double(0.8660254037844386)]]);
     }
 
     #[test]

@@ -1,0 +1,42 @@
+{"case":"mid_numeric_literals","query":"SELECT mid('2','4') FROM sensors LIMIT 1","columns":[{"name":"mid('2', '4')","type":"DOUBLE"}],"dataset":[[3.0]],"count":1}
+{"case":"mid_invalid_literal","query":"SELECT mid('bad',4) FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"mid_string_column_limit0","query":"SELECT mid(note,reading) FROM sensors LIMIT 0","columns":[{"name":"mid(note, reading)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"mid_string_column_error","query":"SELECT mid(note,reading) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"mid_varchar_column_error","query":"SELECT mid(tag,reading) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"mid_char_column_error","query":"SELECT mid(ch,reading) FROM sensors LIMIT 1","error":"inconvertible value: A [CHAR -> DOUBLE]","position":0}
+{"case":"mid_null_literal","query":"SELECT mid(NULL,4) FROM sensors LIMIT 1","columns":[{"name":"mid(NULL, 4)","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"mid_qualified_null","query":"SELECT s.id,mid(s.note,s.reading) FROM sensors AS s WHERE s.id=2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"mid(s.note, s.reading)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"mid_qualified_where_error","query":"SELECT s.id FROM sensors AS s WHERE mid(s.note,s.reading)>0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"spread_numeric_literals","query":"SELECT spread('2','4') FROM sensors LIMIT 1","columns":[{"name":"spread('2', '4')","type":"DOUBLE"}],"dataset":[[2.0]],"count":1}
+{"case":"spread_invalid_literal","query":"SELECT spread('bad',4) FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"spread_string_column_limit0","query":"SELECT spread(note,reading) FROM sensors LIMIT 0","columns":[{"name":"spread(note, reading)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"spread_string_column_error","query":"SELECT spread(note,reading) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"spread_varchar_column_error","query":"SELECT spread(tag,reading) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"spread_char_column_error","query":"SELECT spread(ch,reading) FROM sensors LIMIT 1","error":"inconvertible value: A [CHAR -> DOUBLE]","position":0}
+{"case":"spread_null_literal","query":"SELECT spread(NULL,4) FROM sensors LIMIT 1","columns":[{"name":"spread(NULL, 4)","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"spread_qualified_null","query":"SELECT s.id,spread(s.note,s.reading) FROM sensors AS s WHERE s.id=2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"spread(s.note, s.reading)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"spread_qualified_where_error","query":"SELECT s.id FROM sensors AS s WHERE spread(s.note,s.reading)>0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"spread_bps_numeric_literals","query":"SELECT spread_bps('2','4') FROM sensors LIMIT 1","columns":[{"name":"spread_bps('2', '4')","type":"DOUBLE"}],"dataset":[[6666.666666666666]],"count":1}
+{"case":"spread_bps_invalid_literal","query":"SELECT spread_bps('bad',4) FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"spread_bps_string_column_limit0","query":"SELECT spread_bps(note,reading) FROM sensors LIMIT 0","columns":[{"name":"spread_bps(note, reading)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"spread_bps_string_column_error","query":"SELECT spread_bps(note,reading) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"spread_bps_varchar_column_error","query":"SELECT spread_bps(tag,reading) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"spread_bps_char_column_error","query":"SELECT spread_bps(ch,reading) FROM sensors LIMIT 1","error":"inconvertible value: A [CHAR -> DOUBLE]","position":0}
+{"case":"spread_bps_null_literal","query":"SELECT spread_bps(NULL,4) FROM sensors LIMIT 1","columns":[{"name":"spread_bps(NULL, 4)","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"spread_bps_qualified_null","query":"SELECT s.id,spread_bps(s.note,s.reading) FROM sensors AS s WHERE s.id=2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"spread_bps(s.note, s.reading)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"spread_bps_qualified_where_error","query":"SELECT s.id FROM sensors AS s WHERE spread_bps(s.note,s.reading)>0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"wmid_numeric_literals","query":"SELECT wmid('2','3','4','5') FROM sensors LIMIT 1","columns":[{"name":"wmid('2', '3', '4', '5')","type":"DOUBLE"}],"dataset":[[3.2857142857142856]],"count":1}
+{"case":"wmid_invalid_literal","query":"SELECT wmid('bad',3,4,5) FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"wmid_string_column_limit0","query":"SELECT wmid(note,reading,score,id) FROM sensors LIMIT 0","columns":[{"name":"wmid(note, reading, score, id)","type":"DOUBLE"}],"dataset":[],"count":0}
+{"case":"wmid_string_column_error","query":"SELECT wmid(note,reading,score,id) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"wmid_varchar_column_error","query":"SELECT wmid(tag,reading,score,id) FROM sensors LIMIT 1","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"wmid_char_column_error","query":"SELECT wmid(ch,reading,score,id) FROM sensors LIMIT 1","error":"inconvertible value: A [CHAR -> DOUBLE]","position":0}
+{"case":"wmid_null_literal","query":"SELECT wmid(NULL,3,4,5) FROM sensors LIMIT 1","columns":[{"name":"wmid(NULL, 3, 4, 5)","type":"DOUBLE"}],"dataset":[[null]],"count":1}
+{"case":"wmid_qualified_null","query":"SELECT s.id,wmid(s.note,s.reading,s.score,s.id) FROM sensors AS s WHERE s.id=2 LIMIT 1","columns":[{"name":"id","type":"LONG"},{"name":"wmid(s.note, s.reading, s.score, s.id)","type":"DOUBLE"}],"dataset":[[2,null]],"count":1}
+{"case":"wmid_qualified_where_error","query":"SELECT s.id FROM sensors AS s WHERE wmid(s.note,s.reading,s.score,s.id)>0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"mid_invalid_later_operand_36","query":"SELECT mid('2','bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"spread_invalid_later_operand_37","query":"SELECT spread('2','bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"spread_bps_invalid_later_operand_38","query":"SELECT spread_bps('2','bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"wmid_invalid_later_operand_39","query":"SELECT wmid('2','bad','4','5') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"wmid_invalid_later_operand_40","query":"SELECT wmid('2','3','bad','5') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"wmid_invalid_later_operand_41","query":"SELECT wmid('2','3','4','bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}

@@ -1,0 +1,26 @@
+{"case":"stddev_finite_string","query":"SELECT stddev('2') FROM sensors","columns":[{"name":"stddev('2')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[0.0]],"count":1}
+{"case":"variance_finite_string","query":"SELECT variance('2') FROM sensors","columns":[{"name":"variance('2')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[0.0]],"count":1}
+{"case":"stddev_nan_string","query":"SELECT stddev('NaN') FROM sensors","columns":[{"name":"stddev('NaN')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[null]],"count":1}
+{"case":"stddev_bad_string","query":"SELECT stddev('bad') FROM sensors","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"stddev_char_bad","query":"SELECT stddev('A') FROM sensors","error":"inconvertible value: A [CHAR -> DOUBLE]","position":0}
+{"case":"weighted_avg_string_pair","query":"SELECT weighted_avg('2','3') FROM sensors","columns":[{"name":"weighted_avg('2', '3')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[2.0]],"count":1}
+{"case":"vwap_numeric_pair","query":"SELECT vwap(2,3) FROM sensors","columns":[{"name":"vwap(2, 3)","type":"DOUBLE"}],"timestamp":-1,"dataset":[[2.0]],"count":1}
+{"case":"weighted_stddev_string_pair","query":"SELECT weighted_stddev('2','3') FROM sensors","columns":[{"name":"weighted_stddev('2', '3')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[0.0]],"count":1}
+{"case":"weighted_stddev_freq_string_pair","query":"SELECT weighted_stddev_freq('2','3') FROM sensors","columns":[{"name":"weighted_stddev_freq('2', '3')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[0.0]],"count":1}
+{"case":"covar_pop_string_pair","query":"SELECT covar_pop('2','3') FROM sensors","columns":[{"name":"covar_pop('2', '3')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[0.0]],"count":1}
+{"case":"corr_constant_pair","query":"SELECT corr('2','3') FROM sensors","columns":[{"name":"corr('2', '3')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[null]],"count":1}
+{"case":"weighted_avg_string_column_pair","query":"SELECT weighted_avg('2',flags) FROM sensors","columns":[{"name":"weighted_avg('2', flags)","type":"DOUBLE"}],"timestamp":-1,"dataset":[[2.0]],"count":1}
+{"case":"weighted_avg_column_string_pair","query":"SELECT weighted_avg(reading,'2') FROM sensors","columns":[{"name":"weighted_avg(reading, '2')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[0.5]],"count":1}
+{"case":"weighted_avg_bad_first","query":"SELECT weighted_avg('bad','3') FROM sensors","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"weighted_avg_bad_second","query":"SELECT weighted_avg('2','bad') FROM sensors","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"weighted_avg_bad_limit_zero","query":"SELECT weighted_avg('bad','3') FROM sensors LIMIT 0","columns":[{"name":"weighted_avg('bad', '3')","type":"DOUBLE"}],"timestamp":-1,"dataset":[],"count":0}
+{"case":"covar_null_literal","query":"SELECT covar_pop(NULL,3) FROM sensors","columns":[{"name":"covar_pop(NULL, 3)","type":"DOUBLE"}],"timestamp":-1,"dataset":[[null]],"count":1}
+{"case":"avg_finite_string","query":"SELECT avg('2') FROM sensors","columns":[{"name":"avg('2')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[2.0]],"count":1}
+{"case":"avg_bad_string","query":"SELECT avg('bad') FROM sensors","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"avg_bad_char","query":"SELECT avg('A') FROM sensors","error":"inconvertible value: A [CHAR -> SHORT]","position":0}
+{"case":"weighted_avg_column_numeric_weight","query":"SELECT weighted_avg(reading, 1) FROM sensors","columns":[{"name":"weighted_avg(reading, 1)","type":"DOUBLE"}],"timestamp":-1,"dataset":[[0.5]],"count":1}
+{"case":"vwap_column_numeric_weight","query":"SELECT vwap(reading, 1) FROM sensors","columns":[{"name":"vwap(reading, 1)","type":"DOUBLE"}],"timestamp":-1,"dataset":[[0.5]],"count":1}
+{"case":"weighted_stddev_column_numeric_weight","query":"SELECT weighted_stddev(reading, 1) FROM sensors","columns":[{"name":"weighted_stddev(reading, 1)","type":"DOUBLE"}],"timestamp":-1,"dataset":[[0.8660254037844386]],"count":1}
+{"case":"weighted_stddev_rel_column_numeric_weight","query":"SELECT weighted_stddev_rel(reading, 1) FROM sensors","columns":[{"name":"weighted_stddev_rel(reading, 1)","type":"DOUBLE"}],"timestamp":-1,"dataset":[[0.8660254037844386]],"count":1}
+{"case":"weighted_stddev_freq_column_numeric_weight","query":"SELECT weighted_stddev_freq(reading, 1) FROM sensors","columns":[{"name":"weighted_stddev_freq(reading, 1)","type":"DOUBLE"}],"timestamp":-1,"dataset":[[0.8660254037844386]],"count":1}
+{"case":"covar_column_numeric_pair","query":"SELECT covar_pop(reading, 1) FROM sensors","columns":[{"name":"covar_pop(reading, 1)","type":"DOUBLE"}],"timestamp":-1,"dataset":[[0.0]],"count":1}

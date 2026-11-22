@@ -1,0 +1,7 @@
+{"case":"abs_text_0","query":"SELECT abs(note) FROM sensors LIMIT 0","columns":[{"name":"abs(note)","type":"DOUBLE"}],"timestamp":-1,"dataset":[],"count":0}
+{"case":"abs_text_1","query":"SELECT abs('2.5') FROM sensors LIMIT 1","columns":[{"name":"abs('2.5')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[2.5]],"count":1}
+{"case":"abs_text_2","query":"SELECT abs('bad') FROM sensors LIMIT 1","error":"inconvertible value: `bad` [STRING -> DOUBLE]","position":0}
+{"case":"abs_text_3","query":"SELECT s.id FROM sensors s WHERE abs(s.note) > 0 LIMIT 0","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"abs_text_4","query":"SELECT abs('2') FROM sensors LIMIT 1","columns":[{"name":"abs('2')","type":"SHORT"}],"timestamp":-1,"dataset":[[2]],"count":1}
+{"case":"abs_text_5","query":"SELECT abs('a') FROM sensors LIMIT 1","error":"inconvertible value: a [CHAR -> SHORT]","position":0}
+{"case":"abs_text_6","query":"SELECT abs(tag) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}

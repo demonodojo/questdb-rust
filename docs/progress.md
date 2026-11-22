@@ -1504,12 +1504,333 @@ Verificación: `tools/check.sh` pasó con 377 pruebas SQL, 4 de storage y 3 de t
 
 QuestDB 10.1.0 admite un cursor como fuente de miembros para columnas `SYMBOL`, en filtros `WHERE` y proyecciones `SELECT`. Se portó la primera columna de subconsultas con referencias directas, proyecciones escalares de tipo STRING/SYMBOL/VARCHAR y agregados simples o agrupados. Se comprobaron duplicados, alias en ambas consultas, valores NULL, cursor vacío en `WHERE` y `SELECT`, JOIN, subconsultas anidadas, composición AND/OR, `NOT`, `ORDER BY`, `LIMIT` y proyecciones booleanas; se reproducen además errores y posiciones para salida de cursor incompatible y columnas externas BOOLEAN, numéricas, temporales, textuales y expresiones no admitidas.
 
-`where_symbol_in_subqueries_match_cursor_results`, `where_cursor_expansion_restores_later_error_position`, `symbol_in_subqueries_work_in_select_projections`, `symbol_cursor_projections_empty_and_invalid_types_match_questdb`, `symbol_cursor_projection_composite_errors_match_questdb`, `symbol_cursor_cast_projections_match_questdb`, `symbol_cursor_text_function_cast_projections_match_questdb`, `qualified_symbol_cursor_projections_match_questdb` y `symbol_cursor_projection_headers_match_questdb_without_aliases` verifican ochenta y nueve respuestas completas y cuarenta y tres errores. Los cursores vacíos producen `false` para `IN` y `true` para `NOT IN`, también con valor externo NULL; las referencias externas cualificadas conservan las filas; los errores estáticos proyectados conservan mensaje y posición, incluidos con `LIMIT 0`. Se admiten operandos exteriores de columna o función de texto casteados a SYMBOL en proyecciones y filtros `WHERE`, con evaluaciones de `lower`, `upper`, `trim`, `concat`, `replace`, `substring`, `coalesce` y `left`, además de cursor vacío y NULL como miembro. Los filtros conservan alias cualificados. Los offsets de errores posteriores se restauran tras expandir un cursor anterior. Veintiún encabezados sin alias coinciden en el manifiesto específico para proyecciones directas, escalares, vacías, agregadas, agrupadas, con JOIN, anidadas, ordenadas con límite y combinaciones booleanas `AND`, `OR`, `NOT`, también cuando una o ambas ramas usan cursores vacíos. Capturas `/exec` en `where_symbol_in_subqueries_oracle.jsonl`, `where_symbol_in_subqueries_errors_oracle.jsonl`, `where_in_subquery_rejected_outer_types_oracle.jsonl`, `where_in_subquery_remaining_outer_types_oracle.jsonl`, `where_in_subquery_limit0_oracle.jsonl`, `where_in_subquery_projection_oracle.jsonl` y `where_in_subquery_projection_headers_oracle.jsonl`; el runner compara respuestas completas y errores contra la referencia viva. La composición `AND`/`OR` del filtro con una función casteada a SYMBOL queda pendiente: el port aún devuelve `unsupported: expected comparison after function` en esa forma, mientras QuestDB la ejecuta.
+`where_symbol_in_subqueries_match_cursor_results`, `where_cursor_expansion_restores_later_error_position`, `symbol_in_subqueries_work_in_select_projections`, `symbol_cursor_projections_empty_and_invalid_types_match_questdb`, `symbol_cursor_projection_composite_errors_match_questdb`, `symbol_cursor_cast_projections_match_questdb`, `symbol_cursor_text_function_cast_projections_match_questdb`, `qualified_symbol_cursor_projections_match_questdb` y `symbol_cursor_projection_headers_match_questdb_without_aliases` verifican cien respuestas completas y cuarenta y cuatro errores. Los cursores vacíos producen `false` para `IN` y `true` para `NOT IN`, también con valor externo NULL; las referencias externas cualificadas conservan las filas; los errores estáticos proyectados conservan mensaje y posición, incluidos con `LIMIT 0`. Se admiten operandos exteriores de columna o función de texto casteados a SYMBOL en proyecciones y filtros `WHERE`, con evaluaciones de `lower`, `upper`, `trim`, `concat`, `replace`, `substring`, `coalesce` y `left`, además de cursor vacío y NULL como miembro. Los filtros conservan alias cualificados; también coinciden AND/OR, paréntesis, NOT y precedencia en composiciones con estos predicados. Varias funciones casteadas pueden expandir cursores en una misma expresión `WHERE`: se verifican conjunción, disyunción, tres cursores parentizados, `NOT IN`, miembro NULL y cursor vacío. El error de un cursor posterior conserva el offset 121 tras expandir el primero. Veintiún encabezados sin alias coinciden en el manifiesto específico para proyecciones directas, escalares, vacías, agregadas, agrupadas, con JOIN, anidadas, ordenadas con límite y combinaciones booleanas `AND`, `OR`, `NOT`, también cuando una o ambas ramas usan cursores vacíos. Capturas `/exec` en `where_symbol_in_subqueries_oracle.jsonl`, `where_symbol_in_subqueries_errors_oracle.jsonl`, `where_in_subquery_rejected_outer_types_oracle.jsonl`, `where_in_subquery_remaining_outer_types_oracle.jsonl`, `where_in_subquery_limit0_oracle.jsonl`, `where_in_subquery_projection_oracle.jsonl` y `where_in_subquery_projection_headers_oracle.jsonl`; el runner compara respuestas completas y errores contra la referencia viva.
 
 La expansión reconstruye `select-choose` para las formas directas, escalares, vacías, agregadas, agrupadas, con JOIN, anidadas, con límite y booleanas compuestas cubiertas por el fixture, reproduciendo los nombres publicados por QuestDB. Proyecciones sin alias con varios cursores conservan encabezado, orden y valores para `AND`, `OR`, `NOT` y mezcla de `NOT IN` con `OR`.
 
-Verificación: `tools/check.sh` pasó con 386 pruebas SQL, 4 de storage y 3 de types. `TMPDIR="$PWD/target/oracle-tmp" tools/run_differential.sh` cotejó 89 resultados completos y 43 errores de subconsultas cursor, incluidas seis formas nuevas de `lower(...)::SYMBOL` en `WHERE` con `NOT IN`, cursor vacío, NULL y alias cualificado, y veintiuna formas de operando casteado en proyección. También pasaron `cargo fmt --all -- --check`, `bash -n tools/run_differential.sh` y `git diff --check`.
+Verificación: `tools/check.sh` pasó con 387 pruebas SQL, 4 de storage y 3 de types. `TMPDIR="$PWD/target/oracle-tmp" tools/run_differential.sh` comparó las seis respuestas y el error nuevos contra QuestDB 10.1.0; el manifiesto base de cursores cotejó 45 respuestas completas y 8 errores, además de los manifiestos de proyecciones, cabeceras, tipos externos y `LIMIT 0`. El runner también cotejó 4447 cuentas generales. Pasaron `cargo fmt --all -- --check`, `bash -n tools/run_differential.sh` y `git diff --check`.
+
+## 2026-11-17 — validación de operandos escalares ante cursores `IN`
+
+Se amplió `expand_symbol_cursor` para resolver el tipo de expresiones escalares no textuales en el lado izquierdo de `IN` cuando la lista es un cursor. La validación reproduce los rechazos de QuestDB para `abs(id)`, `id+1`, `day_of_week(ts)`, BOOLEAN, UUID y `netmask(...)`, manteniendo el tratamiento especial de `make_geohash(...)` y los casts `::SYMBOL`. Al combinar cursores inválidos, el port ahora informa el último error como QuestDB, conserva el mensaje asociado a su tipo (LONG, DOUBLE, BOOLEAN o tipo de miembro incompatible) y restaura el offset incluso con tres cursores y condiciones `AND`/`OR`.
+
+Pruebas: `where_cursor_expansion_restores_later_error_position` y `where_symbol_in_subqueries_match_cursor_results` cubren los errores y regresiones de GEOHASH y funciones de texto. `where_in_cursor_scalar_errors_oracle.jsonl` contiene 23 casos, incluidos alias, `NOT`, grupos parentizados y mezclas AND/OR de dos y tres cursores; el runner los coteja en vivo por mensaje y posición. `tools/check.sh` pasó con 387 pruebas SQL, 4 de storage y 3 de types. `TMPDIR="$PWD/target/oracle-tmp" tools/run_differential.sh` cotejó 4447 cuentas generales, 23 errores escalares/cursores y los manifiestos completos existentes. También pasaron `cargo fmt --all -- --check`, `bash -n tools/run_differential.sh` y `git diff --check`.
+
+## 2026-11-17 — prioridad de errores de cursores en proyecciones `SELECT`
+
+La expansión identifica el operando de cada cursor en listas de proyección, incluidas expresiones booleanas parentizadas; resuelve operandos escalares no textuales y comprueba incompatibilidades posteriores antes de devolver el error. Se preservó la extracción del encabezado `NOT (...)` y continúan pasando los manifiestos existentes de cabeceras sin alias. La captura `where_in_cursor_projection_errors_oracle.jsonl` contiene cinco casos: un escalar LONG, dos cursores numéricos, mezcla LONG/BOOLEAN, grupo parentizado y cursor SYMBOL con salida LONG.
+
+`scalar_cursor_projection_errors_match_questdb` pasó. `tools/check.sh` pasó con 387 pruebas SQL, 4 de storage y 3 de types; el runner diferencial cotejó 4447 cuentas generales, los 23 errores de `WHERE` y catorce errores de proyección por mensaje y posición. También pasaron formato, sintaxis del runner y `git diff --check`.
+
+## 2026-11-17 — comparaciones `WHERE` con casts temporales
+
+Se completaron comparaciones entre DATE y TIMESTAMP usando `::date`, `::timestamp`, `CAST(... AS DATE/TIMESTAMP)` y columnas cualificadas por alias. Se verificaron igualdad y comparación relacional, composición `OR`, `LIMIT 0` y errores de conversión estáticos incluso sin filas. Se ajustó el parser para aceptar referencias cualificadas en casts y validar literales temporales con el mensaje y offset de QuestDB.
+
+La prueba `where_temporal_cast_comparisons_match_questdb` cubre siete resultados y cuatro errores. Las respuestas originales están en `where_temporal_cast_comparison_oracle.jsonl`; el runner coteja en vivo columnas, valores, cuenta y errores para once casos contra el commit QuestDB 10.1.0 `e11c837f8a169b533540bd6fa57ef3d520b68ad9`.
+
+Verificación: `tools/check.sh` pasó con 389 pruebas SQL, 4 de storage y 3 de types. `TMPDIR="$PWD/target/oracle-tmp" tools/run_differential.sh` cotejó once casos temporales completos, 4447 cuentas generales y los demás manifiestos vivos. También pasaron formato, sintaxis del runner y `git diff --check`.
+
+## 2026-11-17 — conversiones STRING en comparaciones numéricas de `WHERE`
+
+La comparación directa de LONG con un literal STRING inválido devolvía `false` para `=` y `true` para `<>`, mientras QuestDB devuelve `inconvertible value` con posición 0. Se corrigió la ruta de comparación de literales para propagar ese error; los literales CHAR inválidos mantienen el comportamiento observado para igualdad/desigualdad. La misma corrección aplica a columnas cualificadas por alias y casts numéricos en expresiones.
+
+`where_numeric_string_literal_comparisons_match_questdb` verifica dos respuestas válidas y cuatro errores. La captura completa `where_numeric_string_comparison_oracle.jsonl` queda conectada al runner para cotejar columnas, dataset, cuenta, error y posición en vivo con QuestDB 10.1.0.
+
+Verificación: `tools/check.sh` pasó con 390 pruebas SQL, 4 de storage y 3 de types. `TMPDIR="$PWD/target/oracle-tmp" tools/run_differential.sh` cotejó las seis respuestas/errores numéricos nuevos, los once casos de casts temporales y 4447 cuentas generales. También pasaron formato y `git diff --check`.
+
+## 2026-11-17 — `abs` convierte columnas STRING/VARCHAR y literales de texto
+
+QuestDB devuelve tipo DOUBLE para `abs(STRING/VARCHAR)` y convierte cada valor al evaluar; el port rechazaba la firma antes de consultar filas. Se añadió la conversión por fila y se conserva `inconvertible value` con posición 0 para valores no numéricos. También se verificaron literales STRING/CHAR: `abs('2.5')` produce DOUBLE, `abs('2')` SHORT y `abs('a')` conserva el error `CHAR -> SHORT`. `LIMIT 0` mantiene el tipo inferido sin forzar la conversión de columna.
+
+`where_abs_string_conversion_matches_questdb` cubre resultados, errores de proyección y filtro cualificado bajo `LIMIT 0`; `abs_matches_captured_exec` protege la cobertura previa. Siete respuestas completas `/exec` están en `where_abs_text_oracle.jsonl` y se comparan en vivo por columnas, valores, cuenta y errores.
+
+Verificación: `tools/check.sh` pasó con 391 pruebas SQL, 4 de storage y 3 de types. El runner diferencial cotejó siete casos nuevos, las seis conversiones numéricas STRING y errores, siete casos de casts temporales y 4447 cuentas generales.
+
+## 2026-11-17 — `sqrt` convierte texto y resuelve columnas cualificadas
+
+Se corrigió la extracción de alias en funciones numéricas de filtros y se amplió `sqrt` para convertir literales STRING/CHAR y columnas STRING/VARCHAR/CHAR a DOUBLE por fila. Las conversiones inválidas coinciden con QuestDB: STRING/VARCHAR muestran su tipo y CHAR mantiene el mensaje sin comillas; los errores conservan posición 0. `LIMIT 0` infiere DOUBLE sin evaluar los valores.
+
+`where_sqrt_string_conversion_and_qualified_alias_match_questdb` y `sqrt_matches_captured_exec` cubren siete casos, incluidos NULL de columna con alias; `where_sqrt_text_oracle.jsonl` conserva tres respuestas y cuatro errores completos, cotejados en vivo por columnas, dataset, cuenta, mensaje y posición.
+
+Verificación: `tools/check.sh` pasó con 392 pruebas SQL, 4 de storage y 3 de types. El runner diferencial cotejó los siete casos nuevos y 4447 cuentas generales, además de las capturas completas existentes. Pasaron también formato, sintaxis del runner y `git diff --check`.
+
+## 2026-11-17 — `round` y `sign` convierten texto en proyecciones y `WHERE`
+
+`round` y `sign` ahora infieren DOUBLE para columnas STRING/VARCHAR y convierten sus valores al evaluar; CHAR conserva SHORT. Se cubren literales numéricos y CHAR, alias cualificados, NULL, NaN y `LIMIT 0`. Los valores inválidos producen el error de conversión y la posición 0 de QuestDB. El mismo comportamiento de conversión por fila de STRING se confirmó para `round_down`, `round_up` y `round_half_even`.
+
+`where_round_sign_string_conversions_match_questdb` cubre ocho respuestas y diez errores; las 18 respuestas completas están en `where_round_sign_text_oracle.jsonl` y el runner las coteja por columnas, dataset, cuenta, error y posición.
+
+Verificación: `tools/check.sh` pasó con 393 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales y 8 resultados más 10 errores nuevos coinciden con QuestDB 10.1.0.
+
+## 2026-11-17 — `floor` y `ceil` convierten texto en proyecciones y `WHERE`
+
+`floor` y `ceil` ahora convierten columnas STRING/VARCHAR a DOUBLE y CHAR a FLOAT durante la evaluación; los literales CHAR conservan FLOAT y los STRING usan DOUBLE. Se probaron alias cualificados, NULL, NaN, errores de conversión y filtros con `LIMIT 0`. SYMBOL sigue rechazado como en QuestDB.
+
+`where_floor_ceil_string_conversions_match_questdb` cubre valores y errores, incluidas columnas CHAR y referencias cualificadas. `where_floor_ceil_text_oracle.jsonl` conserva 26 respuestas completas y el runner coteja columnas, dataset, cuenta, mensaje y posición.
+
+Verificación: `tools/check.sh` pasó con 394 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales y 14 resultados más 12 errores nuevos coinciden con QuestDB 10.1.0.
+
+## 2026-11-17 — `sin`, `cos` y `tan` con conversión textual en `WHERE`
+
+Se verificó la conversión de STRING/VARCHAR/CHAR a DOUBLE para las funciones trigonométricas y la evaluación de referencias cualificadas en filtros. NULL se conserva; NaN se representa como NULL en la respuesta. Los textos inválidos mantienen el tipo de origen y la posición 0.
+
+`where_sin_cos_tan_text_conversions_match_questdb` cubre literales, columnas CHAR/STRING/VARCHAR, alias cualificados, NULL y errores en `WHERE`. El manifiesto `where_sin_cos_tan_text_oracle.jsonl` conserva 33 respuestas y el runner coteja las 15 respuestas y 18 errores completos.
+
+Verificación: `tools/check.sh` pasó con 395 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales, 15 resultados y 18 errores nuevos coinciden con QuestDB 10.1.0.
+
+## 2026-11-17 — `asin`, `acos` y `atan` con conversión textual y dominios
+
+Se cotejaron las conversiones STRING/VARCHAR/CHAR a DOUBLE para las funciones inversas. `asin` y `acos` producen NULL fuera de `[-1, 1]`; `atan` admite esos valores. NaN produce NULL en los tres casos. Los alias cualificados, NULL y errores de texto en filtros coinciden con QuestDB.
+
+`where_inverse_trig_text_conversions_match_questdb` comprueba resultados dentro y fuera del dominio, NaN y errores bajo `LIMIT 0`. `where_inverse_trig_text_oracle.jsonl` conserva 27 respuestas completas, cotejadas por el runner.
+
+Verificación: `tools/check.sh` pasó con 396 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales, 15 resultados y 12 errores nuevos coinciden con QuestDB 10.1.0.
 
 ## Próxima tarea
 
-Completar la composición `AND`/`OR` en `WHERE` cuando una rama usa una función de texto casteada a SYMBOL en `IN`/`NOT IN`; QuestDB la acepta, mientras que el port aún devuelve `unsupported: expected comparison after function`. Cotejar precedencia, paréntesis, cursores vacíos y errores con QuestDB 10.1.0.
+## 2026-11-17 — `degrees`, `radians` y `cot` con conversión textual
+
+Se verificó conversión STRING/VARCHAR/CHAR a DOUBLE, alias cualificados, NULL y valores no finitos. Las tres funciones producen NULL para NaN; la respuesta de `Infinity` también se normaliza a NULL. Los textos inválidos conservan el tipo de origen y posición 0, incluso en filtros cualificados con `LIMIT 0`.
+
+`where_degrees_radians_cot_text_conversions_match_questdb` cubre valores, NULL y errores de filtro. `where_angle_trig_text_oracle.jsonl` contiene 36 respuestas completas: 18 resultados y 18 errores cotejados por el runner.
+
+Verificación: `tools/check.sh` pasó con 397 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales, 18 resultados y 18 errores nuevos coinciden con QuestDB 10.1.0.
+
+## Próxima tarea
+
+## 2026-11-17 — `atan2` con coerciones textuales y orden de errores
+
+Se verificaron ambos operandos STRING/VARCHAR/CHAR, conversiones parciales y prioridad cuando fallan los dos operandos. Los errores de conversión de literales y columnas ahora conservan la posición 0 de QuestDB también al proyectar; NULL de columna evita conversiones innecesarias en esa fila, mientras NULL literal no oculta un literal inválido del otro argumento. Se cotejaron alias y filtros con `LIMIT 0`.
+
+`where_atan2_text_coercions_and_error_order_match_questdb` cubre resultados, NULL, errores de ambos operandos y posiciones. `where_atan2_text_oracle.jsonl` conserva 20 respuestas completas (7 resultados y 13 errores) cotejadas por el runner.
+
+Verificación: `tools/check.sh` pasó con 398 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales y 7 resultados más 13 errores nuevos coinciden con QuestDB 10.1.0.
+
+## Próxima tarea
+
+## 2026-11-17 — `power` convierte operandos textuales por fila
+
+`power` ahora acepta literales y columnas STRING/VARCHAR/CHAR en ambos operandos. Los literales inválidos se rechazan incluso con `LIMIT 0`; las columnas se convierten al evaluar y mantienen los errores de QuestDB con posición 0. Se cubren NULL, NaN, Infinity, el exponente cero y columnas cualificadas. La validación respeta el orden base/exponente aunque la potencia evalúe el exponente primero para la regla `NULL ^ 0 = 1`.
+
+`where_power_text_coercions_match_questdb` comprueba resultados, conversiones de ambos operandos y errores. `where_power_text_oracle.jsonl` conserva 20 respuestas completas (7 resultados y 13 errores) cotejadas por el runner.
+
+Verificación: `tools/check.sh` pasó con 399 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales y 7 resultados más 13 errores nuevos coinciden con QuestDB 10.1.0.
+
+## Próxima tarea
+
+## 2026-11-17 — `mid`, `spread`, `spread_bps` y `wmid` convierten texto
+
+Las cuatro operaciones aceptan literales y columnas STRING/VARCHAR/CHAR como operandos numéricos. La conversión ocurre por fila para columnas; los literales inválidos fallan al resolver. Se probaron los errores del segundo y posteriores argumentos, NULL, encabezados bajo `LIMIT 0`, columnas cualificadas y filtros con alias. Se corrigió la resolución de alias cualificados en estas funciones dentro de `WHERE`. El helper compartido también convierte columnas CHAR en `sqrt`; la prueba verifica el error `CHAR -> DOUBLE` de QuestDB.
+
+`market_numeric_functions_convert_text_arguments_like_questdb` cubre las cuatro funciones. `where_market_numeric_text_oracle.jsonl` contiene 42 respuestas completas (16 resultados y 26 errores) cotejadas en vivo.
+
+Verificación: `tools/check.sh` pasó con 400 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales y 16 resultados más 26 errores nuevos coinciden con QuestDB 10.1.0.
+
+## 2026-11-17 — `ln`, `log` y `exp` convierten texto
+
+Las tres funciones aceptan literales y columnas STRING/VARCHAR/CHAR con conversión a DOUBLE. Se cotejaron errores y posición 0, filtros con alias, NULL bajo `LIMIT 0`, valores no finitos y límites de dominio: los resultados no finitos de dominio se normalizan a NULL como en QuestDB.
+
+`logarithmic_functions_convert_text_like_questdb` cubre resultados, errores y filtros cualificados. `where_log_exp_text_oracle.jsonl` contiene 36 respuestas completas (18 resultados y 18 errores), cotejadas en vivo por columnas, valores, cuenta, mensaje y posición.
+
+Verificación: `tools/check.sh` pasó con 401 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales, 18 resultados y 18 errores nuevos coinciden con QuestDB 10.1.0.
+
+## 2026-11-17 — agregados estadísticos omiten texto numérico no finito
+
+El helper compartido por `stddev`, `variance`, `var_pop`, `var_samp`, `stddev_pop`, `stddev_samp`, `ksum` y `nsum` diferenciaba texto inválido de `NaN`/`Infinity` convirtiendo ambos en error. QuestDB omite los no finitos del acumulador (si solo hay valores no finitos, el resultado es NULL) y mantiene `inconvertible value` para texto no numérico. Se corrigió esa distinción; las entradas numéricas finitas siguen convirtiéndose a DOUBLE.
+
+`statistical_aggregates_ignore_text_non_finite_values` comprueba los tres tokens no finitos, un valor finito y el error de conversión para los ocho agregados. El oráculo 10.1.0 se consultó directamente: `stddev`/varianzas devolvieron NULL para NaN e Infinity; `ksum` y `nsum` hicieron lo mismo. Las pruebas existentes `stddev_matches_captured_exec`, `variance_matches_captured_exec`, `ksum_matches_captured_exec` y `nsum_matches_captured_exec` siguen verificando resultados sobre columnas numéricas y errores de texto.
+
+Verificación: `tools/check.sh` pasó con 402 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales y todos los manifests completos existentes coincidieron. La diferencia de valores no finitos se cubre con la regresión unitaria porque el parser actual aún no admite argumentos literales en agregados; la respuesta de referencia fue verificada directamente, no por una ejecución diferencial de esa consulta. Pasaron formato y `git diff --check`.
+
+## 2026-11-17 — covarianza y correlación omiten texto no finito
+
+`covar_pop`, `covar_samp` y `corr` convierten STRING/VARCHAR/CHAR a DOUBLE. `covar_value` confundía NaN e Infinity con texto inválido; ahora el parseo distingue ambos casos y omite los no finitos, de modo que una pareja con un miembro no finito no contribuye al agregado. NULL sigue omitiendo la pareja y textos inválidos conservan su error. La misma función sirve a `regr_slope`, `regr_intercept`, `regr_r2` y `twap`, que heredan el arreglo y quedan pendientes de cotejo propio.
+
+`covariance_inputs_omit_non_finite_text_and_keep_conversion_errors` verifica tokens no finitos, valores finitos y errores para STRING/VARCHAR/CHAR. Las pruebas existentes `covar_pop_matches_captured_exec`, `covar_samp_matches_captured_exec` y `corr_matches_captured_exec` conservan resultados numéricos, NULL y errores de columnas de texto. El oráculo 10.1.0 confirmó NULL para parejas no finitas, omisión de parejas NULL y prioridad del primer argumento cuando ambos textos fallan; en columnas `note` y `tag`, el error y posición 0 coinciden.
+
+Verificación: `tools/check.sh` pasó con 403 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales y todos los manifests completos coinciden. Las entradas de texto finitas/no finitas se validan a nivel helper porque el parser actual no permite literales en agregados; el sondeo SQL al oráculo sí fue directo. Pasaron formato y `git diff --check`.
+
+## 2026-11-17 — regresiones estadísticas y TWAP usan la conversión textual de parejas
+
+Se cotejó que `regr_slope`, `regr_intercept`, `regr_r2` y `twap` comparten `covar_value` con covarianza/correlación. QuestDB 10.1.0 omite parejas con NULL o NaN/Infinity; los textos inválidos mantienen el error de conversión en posición 0, y cuando ambos argumentos son inválidos se reporta el primero. No hizo falta una segunda regla de conversión: el arreglo previo en `covar_value` cubre estas rutas.
+
+Las pruebas `regr_slope_matches_captured_exec`, `regr_intercept_matches_captured_exec`, `regr_r2_matches_captured_exec` y `twap_matches_captured_exec` cubren resultados numéricos, NULL y errores de texto de columnas. `covariance_inputs_omit_non_finite_text_and_keep_conversion_errors` comprueba la conversión compartida de STRING/VARCHAR/CHAR, tokens no finitos, finitos y texto inválido. Los sondeos directos del oráculo verificaron respuestas completas para argumentos literales no finitos, parejas NULL, errores con columnas y orden de argumentos.
+
+Verificación: `tools/check.sh` pasó con 403 pruebas SQL, 4 de storage y 3 de types; `tools/run_differential.sh` terminó con código 0 (4447 cuentas generales y manifests completos existentes coincidentes). El parser local aún no acepta argumentos literales de agregados, así que los casos no finitos de literal se contrastaron directamente con el oráculo y a través del helper, no con SQL ejecutable en el port. Pasaron formato y `git diff --check`.
+
+## 2026-11-17 — agregados ponderados convierten columnas textuales y respetan `LIMIT 0`
+
+Se añadió un fixture de tabla sintético en memoria y se ejecutó por `parse_query` + `execute_on`, lo que permite probar varias filas STRING/VARCHAR sin modificar las bases binarias existentes. Las cinco funciones convierten las columnas por fila; alias cualificados ahora se quitan de los campos de agregados simples. NULL, NaN, Infinity y peso cero se omiten según corresponda; se verificaron resultados de `vwap`/`weighted_avg` (2.0), `weighted_stddev`/`_rel` (√0.5) y `_freq` (√(1/3)). Los pesos negativos en frecuencia producen NULL y el decimal `1.5` se acepta como peso.
+
+Se corrigió `LIMIT 0` para que agregados simples y agrupados resuelvan encabezados y tipos, pero no evalúen filas. Una columna con texto inválido devuelve cursor vacío con `LIMIT 0`; sin límite mantiene `inconvertible value` y posición 0. La prueba `weighted_aggregates_convert_text_columns_per_row_with_alias_and_limit_zero` valida estos recorridos con columnas STRING/VARCHAR y alias. `weighted_numeric_aggregates_convert_text_arguments_in_order` cubre 15 errores SQL; `weighted_numeric_text_oracle.jsonl` contiene 22 respuestas completas (7 resultados, 15 errores) que el runner contrasta en vivo. Los valores por fila se comprueban en el fixture sintético; la referencia directa confirmó los bordes y fórmulas de los pesos.
+
+Verificación: `tools/check.sh` pasó con 405 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales, 7 respuestas y 15 errores del manifest nuevo, más todos los manifests previos. Pasaron formato, sintaxis del runner y `git diff --check`.
+
+## 2026-11-18 — agregados numéricos aceptan argumentos literales
+
+El parser y el evaluador aceptan literales numéricos, de texto, booleanos y NULL en agregados numéricos. Esto cubre `avg` y los agregados estadísticos/de momentos, además de los dos argumentos de `vwap`, agregados ponderados, covarianza, correlación y regresión. Los literales de texto siguen las conversiones QuestDB (incluidos STRING/VARCHAR frente a CHAR), los no finitos se omiten según corresponda y los inválidos conservan mensaje y posición. Los pesos numéricos literales se evalúan igual que los de columna. Las etiquetas conservan la forma de llamada y `LIMIT 0` resuelve el cursor sin evaluar valores inválidos.
+
+`numeric_aggregate_literals_match_captured_exec` cubre resultados, conversiones, errores, argumentos mixtos y `LIMIT 0`. `aggregate_numeric_literals_oracle.jsonl` contiene 26 respuestas completas (20 resultados y 6 errores), comparadas por columnas, datos, cuenta, error y posición. Las pruebas de agregados ponderados ahora también verifican los pesos literales aceptados por QuestDB.
+
+Verificación: `tools/check.sh` y `tools/run_differential.sh` terminaron con código 0; el runner cotejó 4447 cuentas generales y los 26 casos nuevos, además de todos los manifests previos. Formato, sintaxis del runner y `git diff --check` pasaron.
+
+## 2026-11-18 — expresiones escalares dentro de agregados
+
+Los argumentos de `count`, `min`, `max`, `sum`, `avg`, `first`, `last`, `count_distinct`, agregados estadísticos/de momentos, aproximaciones de mediana/percentil y percentiles discretos/continuos aceptan expresiones aritméticas y funciones escalares. Se admiten expresiones en ambos argumentos de `vwap`, ponderadas, covarianza, correlación y regresión; se conserva la normalización de etiquetas, incluidos literales negativos. En columnas, la evaluación y los errores ocurren por fila; `LIMIT 0` devuelve el encabezado sin evaluar conversiones. Las expresiones de agregados que aún no están implementadas se rechazan explícitamente.
+
+`numeric_aggregates_accept_scalar_expression_arguments` cubre aritmética, función escalar, argumentos que empiezan por literal, parejas de expresiones, agregación agrupada, percentiles, NULL/error de conversión, columna ausente y `LIMIT 0`. `aggregate_numeric_expressions_oracle.jsonl` conserva 21 respuestas completas (19 resultados, 2 errores) cotejadas por columnas, datos, cuenta, mensaje y posición.
+
+Verificación: `tools/check.sh` pasó con 407 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` pasó con 4447 cuentas generales y todos los manifests, incluidos los 21 casos de expresiones agregadas. Pasaron `cargo fmt --all -- --check`, `bash -n tools/run_differential.sh` y `git diff --check`.
+
+## 2026-11-18 — expresiones en agregados especializados y de texto
+
+Además de los agregados numéricos/percentiles, se admiten expresiones en `first_not_null`, `last_not_null`, `bit_and`, `bit_or`, `bit_xor`, `mode`, `isOrdered`, `string_agg`, `string_distinct_agg`, `arg_max`, `arg_min` y `twap`. `arg_max`/`arg_min` aceptan una expresión en el valor o en la clave; `string_agg` admite funciones de texto y alias cualificados. `twap` admite una expresión escalar en el precio, pero exige la columna timestamp designada como segundo argumento. Se conserva la validación de tipos upstream y la posición del error en el nombre de la llamada. Los alias de tabla dentro de árboles de expresión se resuelven sin alterar el encabezado SQL.
+
+`specialized_aggregates_accept_scalar_expression_arguments` cubre valores y errores de tipo; `aggregate_special_expressions_oracle.jsonl` contiene 20 respuestas completas (17 resultados, 3 errores), cotejadas por columnas, datos, cuenta, mensaje y posición.
+
+Verificación: `tools/check.sh` pasó con 408 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` pasó con 4447 cuentas generales y los 20 casos especializados, además de todos los manifests existentes. Pasaron `cargo fmt --all -- --check`, `bash -n tools/run_differential.sh` y `git diff --check`.
+
+## 2026-11-18 — expresiones en `sparkline`/`haversine` y aridad especializada
+
+`sparkline` acepta una expresión escalar como serie y expresiones constantes aritméticas o llamadas numéricas como `abs`, `round`, `round_down`, `round_up`, `round_half_even`, `sign`, `sqrt`, `floor`, `ceil`, `power`, `exp`, `ln`, `log`, trigonométricas, `degrees`, `radians`, `cot`, `mid`, `spread`, `spread_bps`, `wmid`, `pi`, `greatest` y `least` en sus parámetros. También se cotejaron división entera, módulo, operadores `&`/`^`, negativos, cast a DOUBLE, NULL, `NaN`, infinito y overflow de LONG. Los límites no finitos son automáticos en QuestDB y ahora también en el port. El ancho 1 produce un carácter; cero, negativo o NULL conserva mensaje y posición `errorPos`, mientras LONG fuera de INT se rechaza en compilación. El ancho `DOUBLE` sigue rechazado. `haversine_dist_deg` evalúa expresiones en latitud, longitud y tercer argumento, incluidos un timestamp calculado y una expresión LONG, fila a fila. Se cotejaron errores por argumentos sobrantes en agregados básicos, estadísticos, percentiles, especializados, ponderados y booleanos, con todos los tipos en la firma, incluyendo aridades largas de `approx_count_distinct`, `approx_percentile`, `sum` y `first_not_null`.
+
+`haversine_accepts_scalar_expressions_for_each_argument`, `sparkline_matches_captured_exec`, `specialized_aggregates_accept_scalar_expression_arguments`, `arg_extrema_nulls_grouping_and_aliases_match_questdb`, `string_aggregates_separator_unicode_null_and_grouping_match_questdb`, `first_last_not_null_char_symbol_and_grouping_match_questdb` y `bit_aggregates_and_mode_ties_nulls_and_grouping_match_questdb` cubren estos recorridos. La matriz de `arg_min`/`arg_max` incluye STRING, SYMBOL y CHAR con claves LONG, DOUBLE y TIMESTAMP; valores NULL, filas filtradas, alias cualificados, `GROUP BY`, y errores de conversión STRING/VARCHAR distintos. `first_not_null`/`last_not_null` conservan CHAR/SYMBOL, consideran la cadena vacía no NULL y devuelven NULL si no hay valores. `string_agg` y `string_distinct_agg` aceptan separadores NULL y vacíos, que generan NUL; separadores suplementarios como `💧` son STRING (dos unidades UTF-16) y se rechazan. Se cubren resultados agrupados. Los agregados de bits omiten NULL y conservan el tipo integral; `mode` devuelve NULL si no hay valores y resuelve empates numéricos con el orden de buckets hash de QuestDB. También se añadieron aridades de cuatro argumentos para `string_distinct_agg` y percentiles, y cinco para `arg_max`. El manifest especializado suma 180 respuestas completas (109 resultados, 71 errores), con etiquetas, datos, tipos, cuenta, mensajes y tanto `position` como `errorPos` comparados con `/exec`. El runner ahora coteja ambos campos; antes solo cotejaba `position` y podía ignorar diferencias en `errorPos`.
+
+Verificación: `tools/check.sh` pasó con 414 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales y 109 resultados más 71 errores del manifest especializado coinciden con QuestDB 10.1.0, junto con los manifests previos. Pasaron formato, sintaxis del runner y `git diff --check`.
+
+## 2026-11-19 — alias, expresiones y aridades de agregados distintos
+
+Se amplió la aceptación de expresiones escalares de `approx_count_distinct`, que antes solo aceptaba una columna. `count_distinct` y `approx_count_distinct` coinciden con QuestDB usando alias cualificados y `abs(...)`; se comprueban los resultados LONG y los errores para cero argumentos, `*`, argumentos sobrantes, precisión inválida y entrada DOUBLE, incluyendo la posición del error. Las firmas de errores preservan `NULL` para la precisión NULL cuando hay argumentos sobrantes. `distinct_aggregate_arities_aliases_and_expressions_match_questdb` cubre estos casos y `aggregate_special_expressions_oracle.jsonl` contiene 194 respuestas completas (113 resultados, 81 errores), cotejadas con `/exec`.
+
+Verificación: `tools/check.sh` pasó con 415 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales y 194 consultas especializadas coinciden con QuestDB 10.1.0. Pasaron `cargo fmt --all -- --check`, `bash -n tools/run_differential.sh` y `git diff --check`.
+
+## 2026-11-19 — claves `GROUP BY` con alias en agregados distintos
+
+Se resolvieron alias de `GROUP BY` contra expresiones y columnas elegidas, y se habilitaron `day_of_week` y `week_of_year` como claves de proyección al combinarse con agregados. En `days` se cotejan `id % 2 AS bucket`, agrupación por símbolo aliased, claves temporales calculadas, alias cualificados, NULL/filtrado, `count_distinct` y `approx_count_distinct`. Se conservan tipos/encabezados y posiciones para precisión inválida y conversión STRING. `distinct_aggregates_grouped_h2_aliases_match_questdb` y `aggregate_distinct_grouping_oracle.jsonl` cubren cinco consultas con resultado y dos errores del oráculo (8 capturas totales, seis con resultado).
+
+Verificación: la prueba dirigida pasó. `tools/check.sh` pasó con 416 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales y las 8 capturas H2 (6 resultados y 2 errores) coinciden con QuestDB 10.1.0. También pasaron formato, sintaxis del runner y `git diff --check`.
+
+## 2026-11-19 — proyecciones escalares con agregados en `GROUP BY`
+
+Se extrajo una conversión compartida de `SelectPiece` a `Proj` y ahora se usa tanto en SELECT proyectado sin agregados como en SELECT agrupado con funciones escalares y agregados. Las claves seleccionadas conservan su expresión fuente y alias, y se comparan con el árbol de expresión de `GROUP BY`. Se extendió el saneamiento de alias de tabla para proyecciones temporales. H2 comprueba `abs`, `lower`, `coalesce`, `day`, `year`, `day_of_week`, `week_of_year`, clave aritmética, alias de tabla, NULL y combinaciones de agregados distintos. `distinct_aggregates_grouped_h2_aliases_match_questdb` y `aggregate_distinct_grouping_oracle.jsonl` cotejan 14 respuestas completas (12 resultados, 2 errores).
+
+Verificación: `tools/check.sh` pasó con 416 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` pasó: 4447 cuentas generales y las 14 respuestas H2 coinciden con QuestDB 10.1.0. Pasaron `cargo fmt --all -- --check`, `bash -n tools/run_differential.sh` y `git diff --check`.
+
+## 2026-11-19 — matriz de proyecciones escalares agrupadas
+
+Se amplió el manifest H2 y se añadieron pruebas de texto, regex, funciones numéricas, comparaciones booleanas, cast, JSON, contexto y geoespacial junto a agregados. Incluye llamadas aliasadas y sin alias, `GROUP BY` con alias de tabla, NULL, y errores de tipo/aridad con posición. `grouped_scalar_projection_matrix_matches_questdb` y `grouped_scalar_projections_oracle.jsonl` cotejan 24 respuestas completas (22 resultados, 2 errores), incluyendo `geo_distance_meters`, `within_radius`, `within_box`, `geo_within_radius_latlon` y `make_geohash`. Se corrigió la posición de errores de validación de proyecciones agrupadas para que apunte al elemento del `SELECT`, como hace QuestDB.
+
+Verificación: la prueba dirigida pasó. `tools/check.sh` pasó con 417 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales, 14 capturas del manifest de agregados distintos agrupados y 24 capturas escalares agrupadas coinciden con QuestDB 10.1.0. Pasaron formato, sintaxis del runner y `git diff --check`.
+
+## Próxima tarea
+
+Continuar la matriz con las proyecciones `switch`, `bar`, `to_uuid`, `to_timestamp`/`to_date`, `lpad`/`rpad` y funciones de `pg_catalog`; comprobar además errores de columna y valores fuera de rango, NULL y alias cualificados contra el oráculo.
+
+
+## 2026-11-19 — matriz escalar agrupada extendida
+
+Se completó la matriz pendiente para `switch`, `bar`, `to_uuid`, `to_timestamp`, `to_date`, `lpad`, `rpad` y `pg_catalog.version`, `pg_get_userbyid`, `pg_table_is_visible`. El manifest H2 contiene 15 respuestas completas del oráculo (14 resultados y 1 error de columna con posición); incluye valores NULL, fecha inválida que convierte a NULL y extremos UUID. `grouped_scalar_projection_extended_matrix_matches_questdb` comprueba las salidas Rust.
+
+Verificación: la prueba dirigida pasó. `tools/check.sh` pasó con 418 pruebas SQL, 4 de storage y 3 de types. `tools/run_differential.sh` terminó con código 0: 4447 cuentas generales y coinciden en vivo los 14 resultados y el error del manifest extendido, junto con las capturas previas. Pasaron formato, sintaxis del runner y `git diff --check`.
+
+## Próxima tarea
+
+Seguir la auditoría del ejecutor SELECT agrupado: ampliar la matriz H2 a proyecciones escalares anidadas/combinadas con agregados (`CASE`/`switch`, concatenación y operadores), errores de tipos/argumentos y dependencias cualificadas, usando el oráculo y añadiendo regresiones Rust antes de avanzar a otras capas.
+
+
+## 2026-11-19 — cadenas de concatenación en claves escalares agrupadas
+
+El parser de `||` ahora consume cadenas de operandos con columnas, literales y calificadores de tabla, en vez de detenerse tras un único identificador. Se añadieron las formas `note || ':' || location` y `d.note || ':' || d.location` con `count()` a la matriz H2: 17 respuestas completas, 16 resultados y 1 error. Rust contrasta ambas salidas con el oráculo.
+
+Verificación: `grouped_scalar_projection_extended_matrix_matches_questdb` pasó; `tools/check.sh` pasó con 418 pruebas SQL, 4 de storage y 3 de types; `tools/run_differential.sh` terminó con código 0, 4447 cuentas generales y los 16 resultados/1 error de esta matriz coinciden en vivo con QuestDB 10.1.0. Pasaron `cargo fmt --all -- --check`, `bash -n tools/run_differential.sh` y `git diff --check`.
+
+## Próxima tarea
+
+Completar composición de escalares agrupados: admitir funciones escalares anidadas como `lower(concat(...))`, `lpad(lower(...))` y ramas escalares dentro de `switch`; implementar y probar `CASE WHEN` buscado y `CASE valor WHEN` simple. Añadir errores de tipos/aridad y dependencias cualificadas con evidencia del oráculo.
+
+
+## 2026-11-19 — llamada anidada `lower(concat(...))` en GROUP BY
+
+`lower(...)` admite ahora una concatenación anidada como entrada. La resolución reutiliza la proyección CONCAT existente; se conservaron la comparación de clave agrupada y el saneamiento del alias de tabla. H2 comprueba el NULL de origen (que CONCAT convierte a texto vacío), UTF-8, alias cualificado y resultado agregado. Se añadieron dos respuestas del oráculo a `grouped_scalar_projections_extended_oracle.jsonl`.
+
+Verificación: `grouped_scalar_projection_extended_matrix_matches_questdb` pasó; `tools/check.sh` pasó con 418 pruebas SQL, 4 de storage y 3 de types; `tools/run_differential.sh` terminó con código 0, 4447 cuentas generales y coinciden en vivo 18 resultados y 1 error de la matriz extendida con QuestDB 10.1.0. Pasaron formato, sintaxis del runner y `git diff --check`.
+
+## Próxima tarea
+
+Completar la composición escalar pendiente: `lpad(lower(...))`, ramas escalares anidadas en `switch`, y `CASE WHEN` buscado/`CASE valor WHEN` simple agrupados; verificar también errores de tipos/aridad y dependencias cualificadas con QuestDB 10.1.0.
+
+
+## 2026-11-19 — `lpad(lower(...))` como clave agrupada
+
+`lpad` admite ahora `lower(...)` como valor de entrada. Se conserva la resolución del ancho y el relleno existentes, con evaluación anidada para cada fila y comparación exacta de la expresión agrupada. H2 comprueba NULL, texto UTF-8 y alias cualificado; se añadieron dos respuestas completas a `grouped_scalar_projections_extended_oracle.jsonl`.
+
+Verificación: `grouped_scalar_projection_extended_matrix_matches_questdb` pasó; `tools/check.sh` pasó con 418 pruebas SQL, 4 de storage y 3 de types; `tools/run_differential.sh` terminó con código 0, 4447 cuentas generales y 20 resultados más 1 error de la matriz extendida coinciden en vivo con QuestDB 10.1.0. Pasaron formato, sintaxis del runner y `git diff --check`.
+
+## Próxima tarea
+
+Implementar `CASE WHEN` buscado y `CASE valor WHEN` simple como proyecciones escalares agrupadas; cubrir ramas de texto/NULL, resultados de columna, alias cualificados y errores de tipos/aridad. Después extender la misma resolución para resultados escalares anidados dentro de `switch`.
+
+
+## 2026-11-19 — `CASE` simple y buscado en GROUP BY
+
+El parser convierte `CASE WHEN ... THEN ... [ELSE ...] END` y `CASE valor WHEN ... THEN ... END` a ramas condicionales reutilizadas por la proyección `switch`. Se evalúan condiciones por fila antes de agregar y se admiten resultados de texto literal, columna o NULL. Los alias cualificados se eliminan de condiciones y resultados al preparar la clave. H2 añade diez capturas completas: ramas de texto y columna, CASE simple sin ELSE, alias cualificado, columna inválida, condición no booleana y mezcla INT/CHAR con posiciones exactas. Se fija además el tipo de salida CHAR para literales de un carácter/NULL y INT para ramas numéricas enteras.
+
+Verificación: `grouped_scalar_projection_extended_matrix_matches_questdb` pasó; `tools/check.sh` pasó con 418 pruebas SQL, 4 de storage y 3 de types; `tools/run_differential.sh` terminó con código 0, 4447 cuentas generales y 27 resultados más 4 errores de la matriz extendida coinciden en vivo con QuestDB 10.1.0. Pasaron formato, sintaxis del runner y `git diff --check`.
+
+## Próxima tarea
+
+Completar evaluación condicional: admitir resultados escalares anidados dentro de `switch` (incluidos NULL, alias cualificados y coerciones), cotejando tipos y errores con QuestDB 10.1.0.
+
+
+## 2026-11-19 — resultados escalares anidados en `CASE`
+
+Las ramas de `CASE` ahora usan el mismo operando escalar del ejecutor SELECT, por lo que pueden evaluar `lower(note)`, `concat(note, '!')`, combinaciones `lpad(lower(note), ...)`/`concat(...)` y resultados NULL. La comparación de expresiones de CASE recorre operandos anidados, lo que permite agrupar por alias con referencias cualificadas (`d.note`). Se mantienen las reglas de inferencia CHAR/INT y se ajusta a la posición del nombre de columna el error de una rama `lower(missing)`. El manifest H2 suma cinco capturas completas (cuatro resultados, un error) a la matriz: ahora contiene 36 (31 resultados, 5 errores), cotejadas con QuestDB 10.1.0.
+
+Verificación: `grouped_scalar_projection_extended_matrix_matches_questdb` pasó; `tools/check.sh` pasó con 418 pruebas SQL, 4 de storage y 3 de types; `tools/run_differential.sh` terminó con código 0: 4447 consultas generales y 31 resultados más 5 errores de la matriz extendida coinciden en vivo. Pasaron `cargo fmt --all -- --check` y `git diff --check`.
+
+## Próxima tarea
+
+Añadir cobertura de una clave FLOAT real a `switch` con resultados escalares. Los fixtures H1/H2 disponibles solo aportan DOUBLE, no FLOAT; buscar una tabla fijada que tenga FLOAT o generar una captura aislada verificable antes de declarar esa rama cubierta.
+
+
+## 2026-11-19 — resultados escalares anidados en `switch`
+
+`switch(key, case, result, ..., else)` acepta ahora resultados anidados de proyección (por ejemplo `lower(note)` y `concat(note, '!')`). Las llamadas con resultados escalares se convierten a condiciones por igualdad y reutilizan la resolución/evaluación por fila de `CASE`; los argumentos clave y casos conservan validación de tipos, clave soportada y ramas duplicadas. Se prueban alias cualificados (`d.id`, `d.note`), resultado NULL, incompatibilidad INT/STRING, columna ausente y rama duplicada, con posiciones cotejadas. Se capturaron seis respuestas completas adicionales del oráculo; la matriz extendida suma 42 (34 resultados, 8 errores).
+
+Verificación: `grouped_scalar_projection_extended_matrix_matches_questdb` pasó; `tools/check.sh` pasó con 418 pruebas SQL, 4 de storage y 3 de types; `tools/run_differential.sh` terminó con código 0: 4447 consultas generales y 34 resultados más 8 errores de la matriz extendida coinciden en vivo con QuestDB 10.1.0. Pasaron `cargo fmt --all -- --check`, `bash -n tools/run_differential.sh` y `git diff --check`.
+
+## Próxima tarea
+
+Añadir cobertura de una clave FLOAT real a `switch` con resultados escalares. Los fixtures H1/H2 disponibles solo aportan DOUBLE, no FLOAT; buscar una tabla fijada que tenga FLOAT o generar una captura aislada verificable antes de declarar esa rama cubierta.
+
+
+## 2026-11-19 — coerciones y claves de `switch` con ramas anidadas
+
+La matriz de ramas escalares de `switch` confirma que las claves BOOLEAN son válidas, que un caso STRING numérico puede convertirse a LONG, y que una cadena no convertible falla con el mensaje y posición de QuestDB. Las ramas numéricas mixtas INT/LONG ahora promueven el tipo común a LONG; se conserva la validación de tipos incluso con `LIMIT 0`. Se añadió una captura H1 de clave BOOLEAN y seis respuestas H2 (cuatro resultados y dos errores); el manifest H2 tiene 48 respuestas completas (38 resultados, 10 errores).
+
+Verificación: `grouped_scalar_projection_extended_matrix_matches_questdb` y `switch_nested_scalar_boolean_key_matches_questdb` pasaron; `tools/check.sh` pasó con 419 pruebas SQL, 4 de storage y 3 de types; `tools/run_differential.sh` terminó con código 0: 4447 consultas generales, 38 resultados/10 errores H2 y un resultado H1 de `switch` coinciden en vivo con QuestDB 10.1.0. Pasaron formato, sintaxis del runner y `git diff --check`.
+
+## Próxima tarea
+
+Añadir cobertura de una clave FLOAT real a `switch` con resultados escalares. Los fixtures H1/H2 disponibles solo aportan DOUBLE, no FLOAT; buscar una tabla fijada que tenga FLOAT o generar una captura aislada verificable antes de declarar esa rama cubierta.
+
+
+## 2026-11-19 — claves tipadas de `switch` con ramas escalares
+
+La comparación completa de `/exec` confirma resultados para claves BOOLEAN, SYMBOL, CHAR, FLOAT, DOUBLE, DATE y TIMESTAMP en `switch` con `lower(note)` como rama. `sensors.score` aporta una clave FLOAT real: se cotejaron casos FLOAT y STRING numérico, además del error FLOAT para texto inválido. Las ramas temporales convierten números a sus unidades nativas (DATE ms, TIMESTAMP µs) y aceptan fechas ISO; las fechas inválidas y los textos no numéricos conservan errores y posición 0. Los errores INT en claves SYMBOL/CHAR conservan mensaje y posición. `switch_nested_oracle.jsonl` contiene 17 respuestas H1 (11 resultados, 6 errores); la matriz H2 conserva 48 respuestas completas (38 resultados, 10 errores).
+
+Verificación: `switch_nested_scalar_key_types_match_questdb` pasó; `tools/check.sh` pasó con 419 pruebas SQL, 4 de storage y 3 de types; `TMPDIR="$PWD/target/oracle-tmp" tools/run_differential.sh` terminó con código 0: 4447 consultas generales, 38 resultados/10 errores H2 y 11 resultados/6 errores H1 cotejados en vivo con QuestDB 10.1.0. Pasaron formato, sintaxis del runner y `git diff --check`.
+
+## Próxima tarea
+
+Extender la matriz condicional a resultados BOOLEAN y SYMBOL/CHAR, incluidos NULL y mezclas de tipos; cotejar encabezados, valores y errores con QuestDB 10.1.0.
+
+## 2026-11-19 — coerciones FLOAT/DOUBLE y temporales en `CASE`
+
+`CASE` simple y buscado ahora convierten los valores de rama al tipo común inferido: una rama INT con FLOAT produce FLOAT (`1.0`) y FLOAT con DOUBLE produce DOUBLE. Las ramas NULL conservan el tipo concreto FLOAT, DATE o TIMESTAMP. Las combinaciones incompatibles DATE/TIMESTAMP y TIMESTAMP/LONG reproducen mensaje y posición del oráculo; la resolución conserva sus errores con `LIMIT 0`. `case_scalar_coercions_oracle.jsonl` contiene diez respuestas H1 completas (ocho resultados y dos errores).
+
+Verificación: `case_numeric_and_temporal_result_coercions_match_questdb` pasó; `tools/check.sh` pasó con 420 pruebas SQL, 4 de storage y 3 de types; `TMPDIR="$PWD/target/oracle-tmp" tools/run_differential.sh` terminó con código 0: 4447 consultas generales y coinciden en vivo las matrices H2 existentes, 11 resultados/6 errores de `switch` H1 y 8 resultados/2 errores de `CASE` H1. Pasaron formato, sintaxis del runner y `git diff --check`.
+
+## Próxima tarea
+
+Extender la matriz condicional a resultados BOOLEAN y SYMBOL/CHAR, incluidos NULL y mezclas de tipos; cotejar encabezados, valores y errores con QuestDB 10.1.0.

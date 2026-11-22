@@ -10,7 +10,7 @@ pub enum CmpOp {
     GtEq,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OrderBy {
     pub column: String,
     pub descending: bool,
@@ -149,7 +149,91 @@ pub enum AggFunc {
     Haversine,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn numeric_literal_aggregate(func: AggFunc) -> bool {
+    matches!(
+        func,
+        AggFunc::Avg
+            | AggFunc::StdDev
+            | AggFunc::Variance
+            | AggFunc::VarSamp
+            | AggFunc::VarPop
+            | AggFunc::StdDevPop
+            | AggFunc::StdDevSamp
+            | AggFunc::KSum
+            | AggFunc::NSum
+            | AggFunc::GeoMean
+            | AggFunc::Skewness
+            | AggFunc::SkewnessPop
+            | AggFunc::SkewnessSamp
+            | AggFunc::KurtosisPop
+            | AggFunc::KurtosisSamp
+            | AggFunc::Kurtosis
+            | AggFunc::CovarPop
+            | AggFunc::CovarSamp
+            | AggFunc::Corr
+            | AggFunc::RegrSlope
+            | AggFunc::RegrIntercept
+            | AggFunc::RegrR2
+            | AggFunc::Vwap
+            | AggFunc::WeightedAvg
+            | AggFunc::WeightedStdDev
+            | AggFunc::WeightedStdDevRel
+            | AggFunc::WeightedStdDevFreq
+    )
+}
+
+fn numeric_pair_literal_aggregate(func: AggFunc) -> bool {
+    matches!(
+        func,
+        AggFunc::CovarPop
+            | AggFunc::CovarSamp
+            | AggFunc::Corr
+            | AggFunc::RegrSlope
+            | AggFunc::RegrIntercept
+            | AggFunc::RegrR2
+            | AggFunc::Vwap
+            | AggFunc::WeightedAvg
+            | AggFunc::WeightedStdDev
+            | AggFunc::WeightedStdDevRel
+            | AggFunc::WeightedStdDevFreq
+    )
+}
+
+fn scalar_expression_aggregate(func: AggFunc) -> bool {
+    numeric_literal_aggregate(func)
+        || matches!(
+            func,
+            AggFunc::Count
+                | AggFunc::Min
+                | AggFunc::Max
+                | AggFunc::Sum
+                | AggFunc::First
+                | AggFunc::Last
+                | AggFunc::CountDistinct
+                | AggFunc::ApproxCountDistinct
+                | AggFunc::ApproxMedian
+                | AggFunc::ApproxPercentile
+                | AggFunc::PercentileDisc
+                | AggFunc::QuantileDisc
+                | AggFunc::PercentileCont
+                | AggFunc::QuantileCont
+                | AggFunc::FirstNotNull
+                | AggFunc::LastNotNull
+                | AggFunc::BitAnd
+                | AggFunc::BitOr
+                | AggFunc::BitXor
+                | AggFunc::Mode
+                | AggFunc::IsOrdered
+                | AggFunc::StringAgg
+                | AggFunc::StringDistinctAgg
+                | AggFunc::ArgMax
+                | AggFunc::ArgMin
+                | AggFunc::Twap
+                | AggFunc::Sparkline
+        )
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct AggregateExpr {
     pub func: AggFunc,
     /// Byte position of the aggregate call in the SELECT or ORDER BY expression.
@@ -158,6 +242,12 @@ pub struct AggregateExpr {
     pub label: String,
     /// `None` for `count()` and `count(*)`. Every other aggregate names a column.
     pub column: Option<String>,
+    /// Literal first argument for numeric aggregate overloads.
+    pub column_literal: Option<Scalar>,
+    /// Scalar expression as the first aggregate argument.
+    pub column_expression: Option<Box<FilterOperand>>,
+    pub column_expression_source: Option<String>,
+    pub column_expression_position: Option<usize>,
     /// Optional precision of `approx_count_distinct(col, precision)`.
     pub precision: Option<Scalar>,
     /// A third argument was present.
@@ -170,14 +260,25 @@ pub struct AggregateExpr {
     pub separator_more: Option<Scalar>,
     /// Second column of `covar_pop(y, x)`.
     pub pair: Option<String>,
+    /// Literal second argument for numeric pair aggregate overloads.
+    pub pair_literal: Option<Scalar>,
+    /// Scalar expression as the second numeric pair argument.
+    pub pair_expression: Option<Box<FilterOperand>>,
+    pub pair_expression_source: Option<String>,
+    pub pair_expression_position: Option<usize>,
     /// Extra argument of `first_not_null`. QuestDB 10.1.0 has no two-argument form.
     pub extra: Option<AggregateExtra>,
+    /// Further arguments retained for upstream overload diagnostics.
+    pub extra_more: Vec<AggregateExtra>,
     /// Type name of a third `approx_median` argument, when present.
     pub third_type: Option<String>,
     /// Literal in the third argument of `approx_percentile`, when it is a number.
     pub third_value: Option<Scalar>,
     /// Type name of a fourth `approx_percentile` argument, when present.
     pub fourth_type: Option<String>,
+    /// Source offsets of `sparkline`'s constant min and width arguments.
+    pub spark_width_position: Option<usize>,
+    pub spark_function_position: Option<usize>,
 }
 
 /// Constant `min`, `max` and `width` of `sparkline`. `None` means the SQL NULL.
@@ -186,6 +287,8 @@ pub struct SparkParams {
     pub min_bits: Option<u64>,
     pub max_bits: Option<u64>,
     pub width: Option<i32>,
+    pub function_position: usize,
+    pub width_position: usize,
 }
 
 struct ParsedSpark {
@@ -193,6 +296,7 @@ struct ParsedSpark {
     min_bits: Option<u64>,
     max_bits: Option<u64>,
     width: Option<i32>,
+    width_position: usize,
     suffix: String,
     mismatch: Option<String>,
 }
@@ -208,7 +312,8 @@ fn spark_bound(value: &Scalar, kind: &str) -> Result<Option<SparkBound>, Error> 
     }
     match value {
         Scalar::Null => Ok(Some(SparkBound::Auto)),
-        Scalar::Double(number) => Ok(Some(SparkBound::Number(*number))),
+        Scalar::Double(number) if number.is_finite() => Ok(Some(SparkBound::Number(*number))),
+        Scalar::Double(_) => Ok(Some(SparkBound::Auto)),
         Scalar::Long(number) => Ok(Some(SparkBound::Number(*number as f64))),
         Scalar::Text(text) => {
             let parsed = text.parse::<f64>().ok().filter(|number| number.is_finite());
@@ -237,11 +342,309 @@ fn median_literal_type(number: &Scalar) -> &'static str {
     }
 }
 
+fn spark_constant_operand(expression: &FilterOperand) -> Option<Scalar> {
+    match expression {
+        FilterOperand::Literal(value @ (Scalar::Long(_) | Scalar::Double(_) | Scalar::Null)) => {
+            Some(value.clone())
+        }
+        FilterOperand::Arithmetic(arithmetic) => {
+            let left = spark_constant_operand(&arithmetic.left)?;
+            let right = spark_constant_operand(&arithmetic.right)?;
+            match (left, right) {
+                (Scalar::Null, _) | (_, Scalar::Null) => Some(Scalar::Null),
+                (Scalar::Long(left), Scalar::Long(right)) => match arithmetic.op {
+                    ArithOp::Add => Some(Scalar::Long(left.checked_add(right)?)),
+                    ArithOp::Sub => Some(Scalar::Long(left.checked_sub(right)?)),
+                    ArithOp::Mul => Some(Scalar::Long(left.checked_mul(right)?)),
+                    ArithOp::Div => Some(Scalar::Long(left.checked_div(right)?)),
+                    ArithOp::Mod => Some(Scalar::Long(left.checked_rem(right)?)),
+                    ArithOp::BitAnd => Some(Scalar::Long(left & right)),
+                    ArithOp::BitOr => Some(Scalar::Long(left | right)),
+                    ArithOp::BitXor => Some(Scalar::Long(left ^ right)),
+                },
+                (left, right) => {
+                    let number = |value: Scalar| match value {
+                        Scalar::Long(value) => Some(value as f64),
+                        Scalar::Double(value) => Some(value),
+                        _ => None,
+                    };
+                    let left = number(left)?;
+                    let right = number(right)?;
+                    Some(Scalar::Double(match arithmetic.op {
+                        ArithOp::Add => left + right,
+                        ArithOp::Sub => left - right,
+                        ArithOp::Mul => left * right,
+                        ArithOp::Div => left / right,
+                        ArithOp::Mod => left % right,
+                        ArithOp::BitAnd | ArithOp::BitOr | ArithOp::BitXor => return None,
+                    }))
+                }
+            }
+        }
+        FilterOperand::Projection(projection) => {
+            let (args, operation) = match projection.as_ref() {
+                Proj::Abs(expression) => (&expression.args, "abs"),
+                Proj::Sqrt(expression) => (&expression.args, "sqrt"),
+                Proj::Floor(expression) => (&expression.args, "floor"),
+                Proj::Ceil(expression) => (&expression.args, "ceil"),
+                Proj::Power(expression) => (&expression.args, "power"),
+                Proj::Greatest(expression) => (&expression.args, "greatest"),
+                Proj::Least(expression) => (&expression.args, "least"),
+                Proj::Round(expression) => (&expression.args, "round"),
+                Proj::RoundDown(expression) => (&expression.args, "round_down"),
+                Proj::RoundUp(expression) => (&expression.args, "round_up"),
+                Proj::RoundHalfEven(expression) => (&expression.args, "round_half_even"),
+                Proj::Sign(expression) => (&expression.args, "sign"),
+                Proj::Exp(expression) => (&expression.args, "exp"),
+                Proj::Ln(expression) => (&expression.args, "ln"),
+                Proj::Log(expression) => (&expression.args, "log"),
+                Proj::Sin(expression) => (&expression.args, "sin"),
+                Proj::Cos(expression) => (&expression.args, "cos"),
+                Proj::Tan(expression) => (&expression.args, "tan"),
+                Proj::Asin(expression) => (&expression.args, "asin"),
+                Proj::Acos(expression) => (&expression.args, "acos"),
+                Proj::Atan(expression) => (&expression.args, "atan"),
+                Proj::Atan2(expression) => (&expression.args, "atan2"),
+                Proj::Degrees(expression) => (&expression.args, "degrees"),
+                Proj::Radians(expression) => (&expression.args, "radians"),
+                Proj::Cot(expression) => (&expression.args, "cot"),
+                Proj::Mid(expression) => (&expression.args, "mid"),
+                Proj::Spread(expression) => (&expression.args, "spread"),
+                Proj::SpreadBps(expression) => (&expression.args, "spread_bps"),
+                Proj::Wmid(expression) => (&expression.args, "wmid"),
+                Proj::Pi(expression) => (&expression.args, "pi"),
+                Proj::Cast(expression) => {
+                    if let Ok(number) = expression.column.parse::<i64>() {
+                        return match expression.type_name.to_ascii_lowercase().as_str() {
+                            "double" | "float" => Some(Scalar::Double(number as f64)),
+                            "int" | "long" | "short" | "byte" => Some(Scalar::Long(number)),
+                            _ => None,
+                        };
+                    }
+                    return None;
+                }
+                _ => return None,
+            };
+            let values = args
+                .iter()
+                .map(|arg| match arg {
+                    ConcatArg::Literal(value @ (Scalar::Long(_) | Scalar::Double(_))) => {
+                        Some(value.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let number = |value: &Scalar| match value {
+                Scalar::Long(value) => Some(*value as f64),
+                Scalar::Double(value) => Some(*value),
+                _ => None,
+            };
+            match (operation, values.as_slice()) {
+                ("abs", [Scalar::Long(value)]) => Some(Scalar::Long(value.checked_abs()?)),
+                ("abs", [Scalar::Double(value)]) => Some(Scalar::Double(value.abs())),
+                ("sqrt", [value]) => Some(Scalar::Double(number(value)?.sqrt())),
+                ("floor", [value]) => Some(Scalar::Double(number(value)?.floor())),
+                ("ceil", [value]) => Some(Scalar::Double(number(value)?.ceil())),
+                ("power", [left, right]) => {
+                    Some(Scalar::Double(number(left)?.powf(number(right)?)))
+                }
+                ("greatest", [_, ..])
+                    if values.iter().all(|value| matches!(value, Scalar::Long(_))) =>
+                {
+                    values.into_iter().max_by_key(|value| match value {
+                        Scalar::Long(value) => *value,
+                        _ => unreachable!(),
+                    })
+                }
+                ("least", [_, ..])
+                    if values.iter().all(|value| matches!(value, Scalar::Long(_))) =>
+                {
+                    values.into_iter().min_by_key(|value| match value {
+                        Scalar::Long(value) => *value,
+                        _ => unreachable!(),
+                    })
+                }
+                ("greatest", [_, ..]) => values
+                    .iter()
+                    .filter_map(number)
+                    .reduce(f64::max)
+                    .map(Scalar::Double),
+                ("least", [_, ..]) => values
+                    .iter()
+                    .filter_map(number)
+                    .reduce(f64::min)
+                    .map(Scalar::Double),
+                ("round" | "round_down" | "round_up" | "round_half_even", [value]) => {
+                    let scale = 1.0;
+                    let scaled = number(value)? * scale;
+                    let rounded = match operation {
+                        "round" => scaled.round(),
+                        "round_down" => scaled.floor(),
+                        "round_up" => scaled.ceil(),
+                        _ => {
+                            let floor = scaled.floor();
+                            let fraction = scaled - floor;
+                            if fraction < 0.5 {
+                                floor
+                            } else if fraction > 0.5 {
+                                floor + 1.0
+                            } else if floor % 2.0 == 0.0 {
+                                floor
+                            } else {
+                                floor + 1.0
+                            }
+                        }
+                    };
+                    Some(Scalar::Double(rounded / scale))
+                }
+                ("round" | "round_down" | "round_up" | "round_half_even", [value, digits]) => {
+                    let digits = i32::try_from(number(digits)? as i64).ok()?;
+                    let scale = 10_f64.powi(digits);
+                    let scaled = number(value)? * scale;
+                    let rounded = match operation {
+                        "round" => scaled.round(),
+                        "round_down" => scaled.floor(),
+                        "round_up" => scaled.ceil(),
+                        _ => {
+                            let floor = scaled.floor();
+                            let fraction = scaled - floor;
+                            if fraction < 0.5 {
+                                floor
+                            } else if fraction > 0.5 {
+                                floor + 1.0
+                            } else if floor % 2.0 == 0.0 {
+                                floor
+                            } else {
+                                floor + 1.0
+                            }
+                        }
+                    };
+                    Some(Scalar::Double(rounded / scale))
+                }
+                ("sign", [value]) => Some(Scalar::Long(number(value)?.signum() as i64)),
+                ("exp", [value]) => Some(Scalar::Double(number(value)?.exp())),
+                ("ln", [value]) => Some(Scalar::Double(number(value)?.ln())),
+                ("log", [value]) => Some(Scalar::Double(number(value)?.log10())),
+                ("sin", [value]) => Some(Scalar::Double(number(value)?.sin())),
+                ("cos", [value]) => Some(Scalar::Double(number(value)?.cos())),
+                ("tan", [value]) => Some(Scalar::Double(number(value)?.tan())),
+                ("asin", [value]) => Some(Scalar::Double(number(value)?.asin())),
+                ("acos", [value]) => Some(Scalar::Double(number(value)?.acos())),
+                ("atan", [value]) => Some(Scalar::Double(number(value)?.atan())),
+                ("atan2", [left, right]) => {
+                    Some(Scalar::Double(number(left)?.atan2(number(right)?)))
+                }
+                ("degrees", [value]) => Some(Scalar::Double(number(value)?.to_degrees())),
+                ("radians", [value]) => Some(Scalar::Double(number(value)?.to_radians())),
+                ("cot", [value]) => Some(Scalar::Double(1.0 / number(value)?.tan())),
+                ("mid", [left, right]) => {
+                    Some(Scalar::Double((number(left)? + number(right)?) / 2.0))
+                }
+                ("spread", [left, right]) => {
+                    Some(Scalar::Double((number(right)? - number(left)?).abs()))
+                }
+                ("spread_bps", [left, right]) => {
+                    let mid = (number(left)? + number(right)?) / 2.0;
+                    if mid == 0.0 {
+                        Some(Scalar::Null)
+                    } else {
+                        Some(Scalar::Double(
+                            (number(right)? - number(left)?) / mid * 10_000.0,
+                        ))
+                    }
+                }
+                ("wmid", [bid, ask, bid_size, ask_size]) => {
+                    let bid = number(bid)?;
+                    let ask = number(ask)?;
+                    let bid_size = number(bid_size)?;
+                    let ask_size = number(ask_size)?;
+                    let size = bid_size + ask_size;
+                    if size == 0.0 {
+                        Some(Scalar::Null)
+                    } else {
+                        Some(Scalar::Double((bid * ask_size + ask * bid_size) / size))
+                    }
+                }
+                ("pi", []) => Some(Scalar::Double(std::f64::consts::PI)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn spark_cast_constant(source: &str) -> Option<(Scalar, String)> {
+    let (value_source, type_name) = source.split_once("::")?;
+    let type_name = type_name.trim().to_ascii_lowercase();
+    let mut parser = Parser {
+        src: value_source.trim().as_bytes(),
+        pos: 0,
+    };
+    let value = parser.parse_literal().ok()?;
+    parser.skip();
+    if parser.pos != parser.src.len() {
+        return None;
+    }
+    match (value, type_name.as_str()) {
+        (Scalar::Long(value), "double" | "float") => {
+            Some((Scalar::Double(value as f64), type_name.to_ascii_uppercase()))
+        }
+        (Scalar::Double(value), "double" | "float") => {
+            Some((Scalar::Double(value), type_name.to_ascii_uppercase()))
+        }
+        (Scalar::Long(value), "long") => Some((Scalar::Long(value), "LONG".to_string())),
+        (Scalar::Long(value), "int" | "short" | "byte") => {
+            Some((Scalar::Long(value), type_name.to_ascii_uppercase()))
+        }
+        (Scalar::Null, _) => Some((Scalar::Null, type_name.to_ascii_uppercase())),
+        _ => None,
+    }
+}
+
+fn aggregate_extra_from_source(source: &str, position: usize) -> Result<AggregateExtra, Error> {
+    let source = source.trim();
+    let mut literal_parser = Parser {
+        src: source.as_bytes(),
+        pos: 0,
+    };
+    if let Ok(value) = literal_parser.parse_literal() {
+        literal_parser.skip();
+        if literal_parser.pos == source.len() {
+            let kind = match value {
+                Scalar::Null => "NULL".to_string(),
+                Scalar::Boolean(_) => "BOOLEAN".to_string(),
+                Scalar::Long(value) => median_literal_type(&Scalar::Long(value)).to_string(),
+                Scalar::Double(_) => "DOUBLE".to_string(),
+                Scalar::Text(ref value) if value.chars().count() <= 1 => "CHAR".to_string(),
+                Scalar::Text(_) => "STRING".to_string(),
+                _ => "UNKNOWN".to_string(),
+            };
+            return Ok(AggregateExtra::Type(kind));
+        }
+    }
+    let mut column_parser = Parser {
+        src: source.as_bytes(),
+        pos: 0,
+    };
+    if let Ok(column) = column_parser.qualified_ident_spelling() {
+        column_parser.skip();
+        if column_parser.pos == source.len() {
+            return Ok(AggregateExtra::Column(column));
+        }
+    }
+    Ok(AggregateExtra::Expression(
+        Box::new(parse_filter_operand(source, position)?),
+        source.to_string(),
+        position,
+    ))
+}
+
 /// A second argument that `first_not_null` rejects with the QuestDB type list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AggregateExtra {
     Column(String),
     Type(String),
+    Expression(Box<FilterOperand>, String, usize),
 }
 
 /// One grouping column plus one aggregate, in select-list order.
@@ -263,6 +666,7 @@ pub struct GroupByExpr {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupedSelectKey {
     pub label: String,
+    pub source: String,
     pub operand: FilterOperand,
     pub position: usize,
 }
@@ -436,6 +840,7 @@ pub struct LowerExpr {
     pub args: Vec<ConcatArg>,
     pub nested_trim: Option<Box<TrimExpr>>,
     pub nested_replace: Option<Box<ReplaceExpr>>,
+    pub nested_concat: Option<Box<ConcatExpr>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,10 +948,26 @@ pub struct LikeExpr {
 }
 
 /// `switch(key, case, result, ..., [else])` picks a result by key equality.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SwitchExpr {
     pub label: String,
     pub args: Vec<ConcatArg>,
+    pub arg_positions: Vec<usize>,
+    pub case_expr: Option<Box<CaseExpr>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaseExpr {
+    pub arms: Vec<CaseArm>,
+    pub else_result: Option<(FilterOperand, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaseArm {
+    pub condition: Filter,
+    pub condition_position: usize,
+    pub result: FilterOperand,
+    pub result_position: usize,
 }
 
 /// `bar(value, min, max, width)` renders a block bar as text.
@@ -583,6 +1004,7 @@ pub struct PadExpr {
     pub label: String,
     pub args: Vec<ConcatArg>,
     pub from_right: bool,
+    pub nested_value: Option<Box<LowerExpr>>,
 }
 
 /// `quote_ident(text)`.
@@ -2227,6 +2649,15 @@ fn strip_alias_refs(
                             *name = strip_table_alias(name, alias);
                         }
                     }
+                    if let Some(case_expr) = &mut expr.case_expr {
+                        for arm in &mut case_expr.arms {
+                            strip_filter_alias(&mut arm.condition, alias);
+                            strip_filter_operand_alias(&mut arm.result, alias);
+                        }
+                        if let Some((result, _)) = &mut case_expr.else_result {
+                            strip_filter_operand_alias(result, alias);
+                        }
+                    }
                 }
                 if let Proj::Bar(expr) = item {
                     for arg in &mut expr.args {
@@ -2604,6 +3035,7 @@ fn strip_alias_refs(
         SelectList::Grouped(grouped) => {
             for key in &mut grouped.keys {
                 key.label = strip_table_alias(&key.label, alias);
+                key.source = strip_alias_from_expression(&key.source, alias);
                 strip_filter_operand_alias(&mut key.operand, alias);
             }
             for aggregate in &mut grouped.aggregates {
@@ -2620,9 +3052,36 @@ fn strip_alias_refs(
                 if let Some(AggregateExtra::Column(column)) = &mut aggregate.extra {
                     *column = strip_table_alias(column, alias);
                 }
+                if let Some(expression) = &mut aggregate.column_expression {
+                    strip_filter_operand_alias(expression, alias);
+                }
+                if let Some(expression) = &mut aggregate.pair_expression {
+                    strip_filter_operand_alias(expression, alias);
+                }
             }
         }
-        SelectList::Star | SelectList::Aggregate(_) => {}
+        SelectList::Aggregate(aggregate) => {
+            for column in [
+                &mut aggregate.column,
+                &mut aggregate.separator_column,
+                &mut aggregate.pair,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                *column = strip_table_alias(column, alias);
+            }
+            if let Some(AggregateExtra::Column(column)) = &mut aggregate.extra {
+                *column = strip_table_alias(column, alias);
+            }
+            if let Some(expression) = &mut aggregate.column_expression {
+                strip_filter_operand_alias(expression, alias);
+            }
+            if let Some(expression) = &mut aggregate.pair_expression {
+                strip_filter_operand_alias(expression, alias);
+            }
+        }
+        SelectList::Star => {}
     }
     if let Some(filter) = filter {
         strip_filter_alias(filter, alias);
@@ -2754,6 +3213,24 @@ fn strip_filter_expr_alias(expr: &mut Proj, alias: &str) {
             if let Some(trim) = &mut expr.nested_trim {
                 strip_trim_aliases(trim, alias);
             }
+            if let Some(replace) = &mut expr.nested_replace {
+                strip_replace_aliases(replace, alias);
+            }
+            if let Some(concat) = &mut expr.nested_concat {
+                strip_concat_aliases(&mut concat.args, alias);
+            }
+        }
+        Proj::Switch(expr) => {
+            strip_concat_aliases(&mut expr.args, alias);
+            if let Some(case_expr) = &mut expr.case_expr {
+                for arm in &mut case_expr.arms {
+                    strip_filter_alias(&mut arm.condition, alias);
+                    strip_filter_operand_alias(&mut arm.result, alias);
+                }
+                if let Some((result, _)) = &mut case_expr.else_result {
+                    strip_filter_operand_alias(result, alias);
+                }
+            }
         }
         Proj::Upper(expr) => {
             strip_concat_aliases(&mut expr.args, alias);
@@ -2768,15 +3245,75 @@ fn strip_filter_expr_alias(expr: &mut Proj, alias: &str) {
         Proj::Concat(expr) => strip_concat_aliases(&mut expr.args, alias),
         Proj::Replace(expr) => strip_replace_aliases(expr, alias),
         Proj::Substr(expr) => strip_concat_aliases(&mut expr.args, alias),
-        Proj::Pad(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Pad(expr) => {
+            strip_concat_aliases(&mut expr.args, alias);
+            if let Some(value) = &mut expr.nested_value {
+                strip_concat_aliases(&mut value.args, alias);
+                if let Some(concat) = &mut value.nested_concat {
+                    strip_concat_aliases(&mut concat.args, alias);
+                }
+            }
+        }
         Proj::RegexpReplace(expr) => strip_concat_aliases(&mut expr.args, alias),
         Proj::QuoteIdent(expr) => strip_concat_aliases(&mut expr.args, alias),
         Proj::Md5(expr) => strip_concat_aliases(&mut expr.args, alias),
         Proj::Sha1(expr) => strip_concat_aliases(&mut expr.args, alias),
         Proj::Sha256(expr) => strip_concat_aliases(&mut expr.args, alias),
         Proj::Side(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Round(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::RoundDown(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::RoundUp(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::RoundHalfEven(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Floor(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Ceil(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Sign(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Sqrt(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Sin(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Cos(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Tan(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Asin(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Acos(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Atan(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Atan2(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Degrees(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Radians(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Cot(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Power(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Ln(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Log(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Exp(expr) => strip_concat_aliases(&mut expr.args, alias),
         Proj::SplitPart(expr) => strip_concat_aliases(&mut expr.args, alias),
         Proj::ToStr(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::DateAdd(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::DateDiff(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Year(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Month(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Day(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Hour(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Minute(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Second(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Millis(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Micros(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Nanos(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::ToUtc(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::ToTimezone(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::ToPgDate(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::DateTrunc(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::TimestampFloor(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::TimestampCeil(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::IsLeapYear(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::DaysInMonth(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::IsEndOfMonth(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::DayOfWeekSundayFirst(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::ToTimestamp(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::ToDate(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Extract(expr) => {
+            if let ConcatArg::Column(name) = &mut expr.arg {
+                *name = strip_table_alias(name, alias);
+            }
+        }
+        Proj::DayOfWeek(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::WeekOfYear(expr) => strip_concat_aliases(&mut expr.args, alias),
         Proj::FormatType(expr) => strip_concat_aliases(&mut expr.args, alias),
         Proj::JsonExtract(expr) => strip_concat_aliases(&mut expr.args, alias),
         Proj::ToUuid(expr) => strip_concat_aliases(&mut expr.args, alias),
@@ -2792,6 +3329,12 @@ fn strip_filter_expr_alias(expr: &mut Proj, alias: &str) {
                 strip_concat_aliases(&mut base64.args, alias);
             }
         }
+        Proj::GeoDistance(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::GeoWithin(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::WithinRadius(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::WithinBox(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Greatest(expr) => strip_concat_aliases(&mut expr.args, alias),
+        Proj::Least(expr) => strip_concat_aliases(&mut expr.args, alias),
         _ => {}
     }
 }
@@ -3277,6 +3820,27 @@ pub fn parse_query(sql: &str) -> Result<Query, Error> {
     } else if let Some(alias) = table_alias {
         join[0].left_alias = alias;
     }
+    if let (SelectList::Grouped(grouped), Some(group_by)) = (&columns, &mut group_by) {
+        for group_expr in group_by {
+            let alias = group_expr.source.trim();
+            if alias.is_empty()
+                || alias.contains('.')
+                || !alias.bytes().enumerate().all(|(index, byte)| {
+                    byte == b'_'
+                        || byte.is_ascii_alphanumeric() && (index > 0 || !byte.is_ascii_digit())
+                })
+            {
+                continue;
+            }
+            if let Some(key) = grouped
+                .keys
+                .iter()
+                .find(|key| key.label.eq_ignore_ascii_case(alias))
+            {
+                group_expr.source.clone_from(&key.source);
+            }
+        }
+    }
     if let Some(group_expr) = group_by.as_ref().and_then(|items| {
         items.iter().find_map(|item| {
             let source = item.source.to_ascii_lowercase();
@@ -3335,6 +3899,164 @@ fn parse_boolean_projection(source: &str, position: usize) -> Result<NotExpr, Er
         position,
         args: Vec::new(),
         filter: Some(Box::new(filter)),
+    })
+}
+
+fn starts_case_expression(source: &str) -> bool {
+    let source = source.trim_start();
+    source
+        .get(..4)
+        .is_some_and(|word| word.eq_ignore_ascii_case("case"))
+        && source
+            .as_bytes()
+            .get(4)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+}
+
+fn case_keyword(source: &str, from: usize, keyword: &str) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let needle = keyword.as_bytes();
+    let mut pos = from;
+    let mut depth = 0usize;
+    let mut quoted = false;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\'' if quoted && bytes.get(pos + 1) == Some(&b'\'') => pos += 2,
+            b'\'' => {
+                quoted = !quoted;
+                pos += 1;
+            }
+            b'(' if !quoted => {
+                depth += 1;
+                pos += 1;
+            }
+            b')' if !quoted => {
+                depth = depth.saturating_sub(1);
+                pos += 1;
+            }
+            _ if !quoted && depth == 0 && pos + needle.len() <= bytes.len() => {
+                let before_ok =
+                    pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_';
+                let after = pos + needle.len();
+                let after_ok = after == bytes.len()
+                    || !bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_';
+                if before_ok && after_ok && bytes[pos..after].eq_ignore_ascii_case(needle) {
+                    return Some(pos);
+                }
+                pos += 1;
+            }
+            _ => pos += 1,
+        }
+    }
+    None
+}
+
+fn parse_case_value(source: &str, position: usize) -> Result<FilterOperand, Error> {
+    parse_filter_operand(source, position)
+}
+
+fn parse_case_filter(source: &str) -> Result<Filter, Error> {
+    let mut parser = Parser {
+        src: source.as_bytes(),
+        pos: 0,
+    };
+    let filter = parser.parse_filter()?;
+    parser.skip();
+    if parser.pos != parser.src.len() {
+        return Err(Error::new("unsupported CASE condition"));
+    }
+    Ok(filter)
+}
+
+fn parse_case_projection(source: &str, position: usize) -> Result<SwitchExpr, Error> {
+    let Some(case_end) = case_keyword(source, 0, "case").map(|offset| offset + 4) else {
+        return Err(Error::new("unsupported CASE expression"));
+    };
+    let Some(first_when) = case_keyword(source, case_end, "when") else {
+        return Err(Error::new("unsupported CASE expression: expected WHEN"));
+    };
+    let operand = source[case_end..first_when].trim();
+    let simple = !operand.is_empty();
+    let mut cursor = first_when;
+    let mut arms = Vec::new();
+    let mut else_result = None;
+    loop {
+        if case_keyword(source, cursor, "when") != Some(cursor) {
+            return Err(Error::new("unsupported CASE expression: expected WHEN"));
+        }
+        let condition_start = cursor + 4;
+        let Some(then_pos) = case_keyword(source, condition_start, "then") else {
+            return Err(Error::new("unsupported CASE expression: expected THEN"));
+        };
+        let condition_text = source[condition_start..then_pos].trim();
+        let condition_source = if simple {
+            format!("{operand} = {condition_text}")
+        } else {
+            condition_text.to_string()
+        };
+        let condition_leading = source[condition_start..then_pos].len()
+            - source[condition_start..then_pos].trim_start().len();
+        let condition_position = position + condition_start + condition_leading;
+        let condition = parse_case_filter(&condition_source).map_err(|error| {
+            error.position.map_or_else(
+                || Error::new(error.message.clone()),
+                |offset| Error::at(error.message.clone(), condition_position + offset),
+            )
+        })?;
+        let result_start = then_pos + 4;
+        let next_when = case_keyword(source, result_start, "when");
+        let next_else = case_keyword(source, result_start, "else");
+        let next_end = case_keyword(source, result_start, "end");
+        let next = [next_when, next_else, next_end]
+            .into_iter()
+            .flatten()
+            .min()
+            .ok_or_else(|| Error::new("unsupported CASE expression: expected END"))?;
+        let result_source = source[result_start..next].trim();
+        let result_leading =
+            source[result_start..next].len() - source[result_start..next].trim_start().len();
+        let result_position = position + result_start + result_leading;
+        let result = parse_case_value(result_source, result_position)?;
+        arms.push(CaseArm {
+            condition,
+            condition_position,
+            result,
+            result_position,
+        });
+        if Some(next) == next_when {
+            cursor = next;
+            continue;
+        }
+        if Some(next) == next_else {
+            let else_start = next + 4;
+            let end = case_keyword(source, else_start, "end")
+                .ok_or_else(|| Error::new("unsupported CASE expression: expected END"))?;
+            let result_source = source[else_start..end].trim();
+            let leading =
+                source[else_start..end].len() - source[else_start..end].trim_start().len();
+            else_result = Some((
+                parse_case_value(result_source, position + else_start + leading)?,
+                position + else_start + leading,
+            ));
+            cursor = end;
+        } else {
+            cursor = next;
+        }
+        if case_keyword(source, cursor, "end") != Some(cursor)
+            || !source[cursor + 3..].trim().is_empty()
+        {
+            return Err(Error::new("unsupported CASE expression after END"));
+        }
+        break;
+    }
+    if arms.is_empty() {
+        return Err(Error::new("CASE requires at least one WHEN branch"));
+    }
+    Ok(SwitchExpr {
+        label: source.trim().to_string(),
+        args: Vec::new(),
+        arg_positions: Vec::new(),
+        case_expr: Some(Box::new(CaseExpr { arms, else_result })),
     })
 }
 
@@ -3698,6 +4420,34 @@ fn filter_expr_end(src: &[u8], start: usize) -> usize {
     pos
 }
 
+fn aggregate_argument_end(source: &[u8], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut index = start;
+    while index < source.len() {
+        match source[index] {
+            b'\'' => {
+                if quoted && source.get(index + 1) == Some(&b'\'') {
+                    index += 2;
+                    continue;
+                }
+                quoted = !quoted;
+            }
+            b'(' if !quoted => depth += 1,
+            b')' if !quoted => {
+                if depth == 0 {
+                    return index;
+                }
+                depth -= 1;
+            }
+            b',' if !quoted && depth == 0 => return index,
+            _ => {}
+        }
+        index += 1;
+    }
+    source.len()
+}
+
 pub(crate) fn parse_filter_operand(source: &str, position: usize) -> Result<FilterOperand, Error> {
     let leading = source.len() - source.trim_start().len();
     let source = source.trim();
@@ -3744,6 +4494,49 @@ pub(crate) fn parse_filter_operand(source: &str, position: usize) -> Result<Filt
     Ok(FilterOperand::Projection(Box::new(
         parse_filter_projection(source)?,
     )))
+}
+
+fn validate_temporal_cast_literal(
+    left: &FilterOperand,
+    right: &FilterOperand,
+    left_position: usize,
+    right_position: usize,
+) -> Result<(), Error> {
+    fn temporal_cast(operand: &FilterOperand) -> Option<&str> {
+        let FilterOperand::Projection(projection) = operand else {
+            return None;
+        };
+        let Proj::Cast(cast) = projection.as_ref() else {
+            return None;
+        };
+        matches!(
+            cast.type_name.to_ascii_lowercase().as_str(),
+            "date" | "timestamp"
+        )
+        .then_some(cast.type_name.as_str())
+    }
+
+    let (type_name, literal, position) = if let (Some(type_name), FilterOperand::Literal(value)) =
+        (temporal_cast(left), right)
+    {
+        (type_name, value, right_position)
+    } else if let (FilterOperand::Literal(value), Some(type_name)) = (left, temporal_cast(right)) {
+        (type_name, value, left_position)
+    } else {
+        return Ok(());
+    };
+    let Scalar::Text(text) = literal else {
+        return Ok(());
+    };
+    match type_name.to_ascii_lowercase().as_str() {
+        "date" if parse_date_millis(text).is_none() => {
+            Err(Error::at(format!("Invalid date [str={text}]"), position))
+        }
+        "timestamp" if parse_timestamp_micros(text).is_none() => {
+            Err(Error::at(format!("Invalid date [str={text}]"), position))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn apply_projection_alias(item: &mut Proj, alias: &str) {
@@ -4137,8 +4930,12 @@ fn normalize_select_arithmetic_label(source: &str) -> String {
                 .rev()
                 .copied()
                 .find(|byte| !byte.is_ascii_whitespace());
-            let unary =
-                previous.is_none_or(|byte| matches!(byte, b'(' | b'+' | b'-' | b'*' | b'/' | b'%'));
+            let unary = previous.is_none_or(|byte| {
+                matches!(
+                    byte,
+                    b'(' | b',' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^'
+                )
+            });
             let mut end = pos + 1;
             while matches!(bytes.get(end), Some(b' ' | b'\t' | b'\n' | b'\r')) {
                 end += 1;
@@ -4156,6 +4953,19 @@ fn normalize_select_arithmetic_label(source: &str) -> String {
                 output.extend_from_slice(&bytes[end..ident_end]);
                 output.push(b')');
                 pos = ident_end;
+                continue;
+            }
+            if unary && bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                let mut number_end = end + 1;
+                while matches!(bytes.get(number_end), Some(byte) if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_'))
+                {
+                    number_end += 1;
+                }
+                output.push(bytes[pos]);
+                output.push(b'(');
+                output.extend_from_slice(&bytes[end..number_end]);
+                output.push(b')');
+                pos = number_end;
                 continue;
             }
         }
@@ -4248,7 +5058,16 @@ fn top_level_arithmetic(src: &[u8]) -> Option<(usize, ArithOp)> {
             }
             b'(' if !quoted => depth += 1,
             b')' if !quoted => depth = depth.saturating_sub(1),
-            op @ (b'+' | b'-' | b'*' | b'/' | b'%') if !quoted && depth == 0 => {
+            op @ (b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^')
+                if !quoted && depth == 0 =>
+            {
+                if op == b'|'
+                    && (src.get(pos.wrapping_sub(1)) == Some(&b'|')
+                        || src.get(pos + 1) == Some(&b'|'))
+                {
+                    pos += 1;
+                    continue;
+                }
                 if matches!(op, b'+' | b'-')
                     && pos > 0
                     && matches!(src[pos - 1], b'e' | b'E')
@@ -4266,9 +5085,12 @@ fn top_level_arithmetic(src: &[u8]) -> Option<(usize, ArithOp)> {
                     .iter()
                     .position(|byte| !byte.is_ascii_whitespace())
                     .map(|offset| src[pos + 1 + offset]);
-                let unary = previous
-                    .is_none_or(|byte| matches!(byte, b'(' | b'+' | b'-' | b'*' | b'/' | b'%'))
-                    || next.is_none();
+                let unary = previous.is_none_or(|byte| {
+                    matches!(
+                        byte,
+                        b'(' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^'
+                    )
+                }) || next.is_none();
                 if !unary {
                     let (priority, arith) = match op {
                         b'+' => (1, ArithOp::Add),
@@ -4276,6 +5098,9 @@ fn top_level_arithmetic(src: &[u8]) -> Option<(usize, ArithOp)> {
                         b'*' => (2, ArithOp::Mul),
                         b'/' => (2, ArithOp::Div),
                         b'%' => (2, ArithOp::Mod),
+                        b'&' => (0, ArithOp::BitAnd),
+                        b'|' => (0, ArithOp::BitOr),
+                        b'^' => (0, ArithOp::BitXor),
                         _ => unreachable!(),
                     };
                     if best.is_none_or(|(best_pos, best_priority, _)| {
@@ -4669,7 +5494,7 @@ fn series_f64(arg: &ConcatArg, place: &str) -> Result<f64, Error> {
 enum SelectPiece {
     Column(String),
     Arithmetic(ArithmeticExpr),
-    Aggregate(AggregateExpr),
+    Aggregate(Box<AggregateExpr>),
     Concat(ConcatExpr),
     Length(LengthExpr),
     Lower(LowerExpr),
@@ -4788,6 +5613,130 @@ enum SelectPiece {
     Least(LeastExpr),
 }
 
+fn select_piece_projection(piece: SelectPiece) -> Option<Proj> {
+    match piece {
+        SelectPiece::Column(name) => Some(Proj::Column(name.to_ascii_lowercase())),
+        SelectPiece::Arithmetic(expr) => Some(Proj::Arithmetic(expr)),
+        SelectPiece::Concat(expr) => Some(Proj::Concat(expr)),
+        SelectPiece::Length(expr) => Some(Proj::Length(expr)),
+        SelectPiece::Lower(expr) => Some(Proj::Lower(expr)),
+        SelectPiece::Upper(expr) => Some(Proj::Upper(expr)),
+        SelectPiece::Side(expr) => Some(Proj::Side(expr)),
+        SelectPiece::Substr(expr) => Some(Proj::Substr(expr)),
+        SelectPiece::Trim(expr) => Some(Proj::Trim(expr)),
+        SelectPiece::Replace(expr) => Some(Proj::Replace(expr)),
+        SelectPiece::RegexpReplace(expr) => Some(Proj::RegexpReplace(expr)),
+        SelectPiece::StartsWith(expr) => Some(Proj::StartsWith(expr)),
+        SelectPiece::Glob(expr) => Some(Proj::Glob(expr)),
+        SelectPiece::Ilike(expr) => Some(Proj::Ilike(expr)),
+        SelectPiece::Like(expr) => Some(Proj::Like(expr)),
+        SelectPiece::Switch(expr) => Some(Proj::Switch(expr)),
+        SelectPiece::Bar(expr) => Some(Proj::Bar(expr)),
+        SelectPiece::StrPos(expr) => Some(Proj::StrPos(expr)),
+        SelectPiece::SplitPart(expr) => Some(Proj::SplitPart(expr)),
+        SelectPiece::Pad(expr) => Some(Proj::Pad(expr)),
+        SelectPiece::QuoteIdent(expr) => Some(Proj::QuoteIdent(expr)),
+        SelectPiece::SizePretty(expr) => Some(Proj::SizePretty(expr)),
+        SelectPiece::Abs(expr) => Some(Proj::Abs(expr)),
+        SelectPiece::Round(expr) => Some(Proj::Round(expr)),
+        SelectPiece::RoundDown(expr) => Some(Proj::RoundDown(expr)),
+        SelectPiece::RoundUp(expr) => Some(Proj::RoundUp(expr)),
+        SelectPiece::RoundHalfEven(expr) => Some(Proj::RoundHalfEven(expr)),
+        SelectPiece::Coalesce(expr) => Some(Proj::Coalesce(expr)),
+        SelectPiece::NullIf(expr) => Some(Proj::NullIf(expr)),
+        SelectPiece::Cast(expr) => Some(Proj::Cast(expr)),
+        SelectPiece::DateAdd(expr) => Some(Proj::DateAdd(expr)),
+        SelectPiece::DateDiff(expr) => Some(Proj::DateDiff(expr)),
+        SelectPiece::Year(expr) => Some(Proj::Year(expr)),
+        SelectPiece::Month(expr) => Some(Proj::Month(expr)),
+        SelectPiece::Day(expr) => Some(Proj::Day(expr)),
+        SelectPiece::Hour(expr) => Some(Proj::Hour(expr)),
+        SelectPiece::Minute(expr) => Some(Proj::Minute(expr)),
+        SelectPiece::Second(expr) => Some(Proj::Second(expr)),
+        SelectPiece::Millis(expr) => Some(Proj::Millis(expr)),
+        SelectPiece::Micros(expr) => Some(Proj::Micros(expr)),
+        SelectPiece::Nanos(expr) => Some(Proj::Nanos(expr)),
+        SelectPiece::ToUtc(expr) => Some(Proj::ToUtc(expr)),
+        SelectPiece::ToTimezone(expr) => Some(Proj::ToTimezone(expr)),
+        SelectPiece::ToPgDate(expr) => Some(Proj::ToPgDate(expr)),
+        SelectPiece::DayOfWeek(expr) => Some(Proj::DayOfWeek(expr)),
+        SelectPiece::WeekOfYear(expr) => Some(Proj::WeekOfYear(expr)),
+        SelectPiece::DateTrunc(expr) => Some(Proj::DateTrunc(expr)),
+        SelectPiece::TimestampFloor(expr) => Some(Proj::TimestampFloor(expr)),
+        SelectPiece::TimestampCeil(expr) => Some(Proj::TimestampCeil(expr)),
+        SelectPiece::IsLeapYear(expr) => Some(Proj::IsLeapYear(expr)),
+        SelectPiece::DaysInMonth(expr) => Some(Proj::DaysInMonth(expr)),
+        SelectPiece::ToStr(expr) => Some(Proj::ToStr(expr)),
+        SelectPiece::IsEndOfMonth(expr) => Some(Proj::IsEndOfMonth(expr)),
+        SelectPiece::ToTimestamp(expr) => Some(Proj::ToTimestamp(expr)),
+        SelectPiece::ToDate(expr) => Some(Proj::ToDate(expr)),
+        SelectPiece::Md5(expr) => Some(Proj::Md5(expr)),
+        SelectPiece::Sha1(expr) => Some(Proj::Sha1(expr)),
+        SelectPiece::Sha256(expr) => Some(Proj::Sha256(expr)),
+        SelectPiece::Extract(expr) => Some(Proj::Extract(expr)),
+        SelectPiece::Floor(expr) => Some(Proj::Floor(expr)),
+        SelectPiece::Ceil(expr) => Some(Proj::Ceil(expr)),
+        SelectPiece::Sign(expr) => Some(Proj::Sign(expr)),
+        SelectPiece::Sqrt(expr) => Some(Proj::Sqrt(expr)),
+        SelectPiece::Sin(expr) => Some(Proj::Sin(expr)),
+        SelectPiece::Cos(expr) => Some(Proj::Cos(expr)),
+        SelectPiece::Tan(expr) => Some(Proj::Tan(expr)),
+        SelectPiece::Asin(expr) => Some(Proj::Asin(expr)),
+        SelectPiece::Acos(expr) => Some(Proj::Acos(expr)),
+        SelectPiece::Atan(expr) => Some(Proj::Atan(expr)),
+        SelectPiece::Atan2(expr) => Some(Proj::Atan2(expr)),
+        SelectPiece::Degrees(expr) => Some(Proj::Degrees(expr)),
+        SelectPiece::Radians(expr) => Some(Proj::Radians(expr)),
+        SelectPiece::Cot(expr) => Some(Proj::Cot(expr)),
+        SelectPiece::Typeof(expr) => Some(Proj::Typeof(expr)),
+        SelectPiece::Not(expr) => Some(Proj::Not(expr)),
+        SelectPiece::Power(expr) => Some(Proj::Power(expr)),
+        SelectPiece::Mid(expr) => Some(Proj::Mid(expr)),
+        SelectPiece::Spread(expr) => Some(Proj::Spread(expr)),
+        SelectPiece::SpreadBps(expr) => Some(Proj::SpreadBps(expr)),
+        SelectPiece::Wmid(expr) => Some(Proj::Wmid(expr)),
+        SelectPiece::Between(expr) => Some(Proj::Between(expr)),
+        SelectPiece::InList(expr) => Some(Proj::InList(expr)),
+        SelectPiece::Eq(expr) => Some(Proj::Eq(expr)),
+        SelectPiece::Add(expr) => Some(Proj::Add(expr)),
+        SelectPiece::Neg(expr) => Some(Proj::Neg(expr)),
+        SelectPiece::BitNot(expr) => Some(Proj::BitNot(expr)),
+        SelectPiece::And(expr) => Some(Proj::And(expr)),
+        SelectPiece::Ln(expr) => Some(Proj::Ln(expr)),
+        SelectPiece::Log(expr) => Some(Proj::Log(expr)),
+        SelectPiece::Exp(expr) => Some(Proj::Exp(expr)),
+        SelectPiece::Pi(expr) => Some(Proj::Pi(expr)),
+        SelectPiece::CurrentSchema(expr) => Some(Proj::CurrentSchema(expr)),
+        SelectPiece::CurrentDatabase(expr) => Some(Proj::CurrentDatabase(expr)),
+        SelectPiece::CurrentUser(expr) => Some(Proj::CurrentUser(expr)),
+        SelectPiece::SessionUser(expr) => Some(Proj::SessionUser(expr)),
+        SelectPiece::CurrentCatalog(expr) => Some(Proj::CurrentCatalog(expr)),
+        SelectPiece::Version(expr) => Some(Proj::Version(expr)),
+        SelectPiece::PgIsInRecovery(expr) => Some(Proj::PgIsInRecovery(expr)),
+        SelectPiece::FormatType(expr) => Some(Proj::FormatType(expr)),
+        SelectPiece::CurrentSetting(expr) => Some(Proj::CurrentSetting(expr)),
+        SelectPiece::PgGetPartKeyDef(expr) => Some(Proj::PgGetPartKeyDef(expr)),
+        SelectPiece::PgGetUserById(expr) => Some(Proj::PgGetUserById(expr)),
+        SelectPiece::PgTableIsVisible(expr) => Some(Proj::PgTableIsVisible(expr)),
+        SelectPiece::PgAge(expr) => Some(Proj::PgAge(expr)),
+        SelectPiece::PgGetExpr(expr) => Some(Proj::PgGetExpr(expr)),
+        SelectPiece::Netmask(expr) => Some(Proj::Netmask(expr)),
+        SelectPiece::GeoDistance(expr) => Some(Proj::GeoDistance(expr)),
+        SelectPiece::GeoWithin(expr) => Some(Proj::GeoWithin(expr)),
+        SelectPiece::WithinRadius(expr) => Some(Proj::WithinRadius(expr)),
+        SelectPiece::WithinBox(expr) => Some(Proj::WithinBox(expr)),
+        SelectPiece::MakeGeohash(expr) => Some(Proj::MakeGeohash(expr)),
+        SelectPiece::ToUuid(expr) => Some(Proj::ToUuid(expr)),
+        SelectPiece::JsonExtract(expr) => Some(Proj::JsonExtract(expr)),
+        SelectPiece::ToChar(expr) => Some(Proj::ToChar(expr)),
+        SelectPiece::Greatest(expr) => Some(Proj::Greatest(expr)),
+        SelectPiece::Least(expr) => Some(Proj::Least(expr)),
+        SelectPiece::TimestampSequence(expr) => Some(Proj::TimestampSequence(expr)),
+        SelectPiece::DayOfWeekSundayFirst(expr) => Some(Proj::DayOfWeekSundayFirst(expr)),
+        SelectPiece::Aggregate(_) => None,
+    }
+}
+
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
@@ -4809,6 +5758,39 @@ fn qualified_ident_len(bytes: &[u8]) -> Option<usize> {
 }
 
 impl<'a> Parser<'a> {
+    fn aggregate_literal_ahead(&self) -> bool {
+        let mut pos = self.pos;
+        while matches!(self.src.get(pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            pos += 1;
+        }
+        match self.src.get(pos).copied() {
+            Some(b'\'') => true,
+            Some(byte) if byte.is_ascii_digit() => true,
+            Some(b'-') => self
+                .src
+                .get(pos + 1)
+                .is_some_and(|byte| byte.is_ascii_digit()),
+            Some(byte) if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = pos;
+                pos += 1;
+                while self
+                    .src
+                    .get(pos)
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                {
+                    pos += 1;
+                }
+                std::str::from_utf8(&self.src[start..pos]).is_ok_and(|token| {
+                    matches!(
+                        token.to_ascii_lowercase().as_str(),
+                        "null" | "true" | "false"
+                    )
+                })
+            }
+            _ => false,
+        }
+    }
+
     fn rest(&self) -> &str {
         std::str::from_utf8(&self.src[self.pos..]).unwrap_or("")
     }
@@ -5021,6 +6003,7 @@ impl<'a> Parser<'a> {
         let mut pieces = Vec::new();
         let mut piece_positions = Vec::new();
         let mut piece_aliases = Vec::new();
+        let mut piece_sources = Vec::new();
         loop {
             self.skip();
             let item_position = self.pos;
@@ -5029,7 +6012,14 @@ impl<'a> Parser<'a> {
                 .unwrap_or("")
                 .trim();
             let (expression, alias) = split_select_alias(item);
-            if is_boolean_projection(expression) || is_symbol_cast_in_projection(expression) {
+            if starts_case_expression(expression) {
+                pieces.push(SelectPiece::Switch(parse_case_projection(
+                    expression,
+                    item_position,
+                )?));
+                self.pos = item_end;
+            } else if is_boolean_projection(expression) || is_symbol_cast_in_projection(expression)
+            {
                 pieces.push(SelectPiece::Not(parse_boolean_projection(
                     expression, self.pos,
                 )?));
@@ -5059,7 +6049,7 @@ impl<'a> Parser<'a> {
                     "cursor function cannot be used as a column [column={label}]"
                 )));
             } else if self.starts_aggregate_call() {
-                pieces.push(SelectPiece::Aggregate(self.parse_aggregate()?));
+                pieces.push(SelectPiece::Aggregate(Box::new(self.parse_aggregate()?)));
             } else if self.starts_concat_call() {
                 pieces.push(SelectPiece::Concat(self.parse_concat()?));
             } else if self.starts_length_call() {
@@ -5373,6 +6363,7 @@ impl<'a> Parser<'a> {
             self.pos = item_end;
             piece_positions.push(item_position);
             piece_aliases.push(alias.map(str::to_string));
+            piece_sources.push(expression.to_string());
             self.skip();
             if !self.eat(b',') {
                 break;
@@ -5504,151 +6495,13 @@ impl<'a> Parser<'a> {
                     | SelectPiece::Least(_)
             )
         });
-        if counts > 0
-            && projected
-            && pieces.iter().any(|piece| {
-                !matches!(
-                    piece,
-                    SelectPiece::Column(_) | SelectPiece::Arithmetic(_) | SelectPiece::Aggregate(_)
-                )
-            })
-        {
-            return Err(Error::new(
-                "unsupported: aggregate mixed with other select expressions",
-            ));
-        }
         if counts == 0 && projected {
             let mut items = Vec::with_capacity(pieces.len());
             for piece in pieces {
-                match piece {
-                    SelectPiece::Column(name) => {
-                        items.push(Proj::Column(name.to_ascii_lowercase()))
-                    }
-                    SelectPiece::Concat(expr) => items.push(Proj::Concat(expr)),
-                    SelectPiece::Length(expr) => items.push(Proj::Length(expr)),
-                    SelectPiece::Lower(expr) => items.push(Proj::Lower(expr)),
-                    SelectPiece::Upper(expr) => items.push(Proj::Upper(expr)),
-                    SelectPiece::Side(expr) => items.push(Proj::Side(expr)),
-                    SelectPiece::Substr(expr) => items.push(Proj::Substr(expr)),
-                    SelectPiece::Trim(expr) => items.push(Proj::Trim(expr)),
-                    SelectPiece::Replace(expr) => items.push(Proj::Replace(expr)),
-                    SelectPiece::RegexpReplace(expr) => items.push(Proj::RegexpReplace(expr)),
-                    SelectPiece::StartsWith(expr) => items.push(Proj::StartsWith(expr)),
-                    SelectPiece::Glob(expr) => items.push(Proj::Glob(expr)),
-                    SelectPiece::Ilike(expr) => items.push(Proj::Ilike(expr)),
-                    SelectPiece::Like(expr) => items.push(Proj::Like(expr)),
-                    SelectPiece::Switch(expr) => items.push(Proj::Switch(expr)),
-                    SelectPiece::Bar(expr) => items.push(Proj::Bar(expr)),
-                    SelectPiece::TimestampSequence(expr) => {
-                        items.push(Proj::TimestampSequence(expr))
-                    }
-                    SelectPiece::StrPos(expr) => items.push(Proj::StrPos(expr)),
-                    SelectPiece::SplitPart(expr) => items.push(Proj::SplitPart(expr)),
-                    SelectPiece::Pad(expr) => items.push(Proj::Pad(expr)),
-                    SelectPiece::QuoteIdent(expr) => items.push(Proj::QuoteIdent(expr)),
-                    SelectPiece::SizePretty(expr) => items.push(Proj::SizePretty(expr)),
-                    SelectPiece::Abs(expr) => items.push(Proj::Abs(expr)),
-                    SelectPiece::Round(expr) => items.push(Proj::Round(expr)),
-                    SelectPiece::RoundDown(expr) => items.push(Proj::RoundDown(expr)),
-                    SelectPiece::RoundUp(expr) => items.push(Proj::RoundUp(expr)),
-                    SelectPiece::RoundHalfEven(expr) => items.push(Proj::RoundHalfEven(expr)),
-                    SelectPiece::Coalesce(expr) => items.push(Proj::Coalesce(expr)),
-                    SelectPiece::NullIf(expr) => items.push(Proj::NullIf(expr)),
-                    SelectPiece::Cast(expr) => items.push(Proj::Cast(expr)),
-                    SelectPiece::DateAdd(expr) => items.push(Proj::DateAdd(expr)),
-                    SelectPiece::DateDiff(expr) => items.push(Proj::DateDiff(expr)),
-                    SelectPiece::Year(expr) => items.push(Proj::Year(expr)),
-                    SelectPiece::Month(expr) => items.push(Proj::Month(expr)),
-                    SelectPiece::Day(expr) => items.push(Proj::Day(expr)),
-                    SelectPiece::Hour(expr) => items.push(Proj::Hour(expr)),
-                    SelectPiece::Minute(expr) => items.push(Proj::Minute(expr)),
-                    SelectPiece::Second(expr) => items.push(Proj::Second(expr)),
-                    SelectPiece::Millis(expr) => items.push(Proj::Millis(expr)),
-                    SelectPiece::Micros(expr) => items.push(Proj::Micros(expr)),
-                    SelectPiece::Nanos(expr) => items.push(Proj::Nanos(expr)),
-                    SelectPiece::ToUtc(expr) => items.push(Proj::ToUtc(expr)),
-                    SelectPiece::ToTimezone(expr) => items.push(Proj::ToTimezone(expr)),
-                    SelectPiece::ToPgDate(expr) => items.push(Proj::ToPgDate(expr)),
-                    SelectPiece::DayOfWeek(expr) => items.push(Proj::DayOfWeek(expr)),
-                    SelectPiece::WeekOfYear(expr) => items.push(Proj::WeekOfYear(expr)),
-                    SelectPiece::DateTrunc(expr) => items.push(Proj::DateTrunc(expr)),
-                    SelectPiece::TimestampFloor(expr) => items.push(Proj::TimestampFloor(expr)),
-                    SelectPiece::TimestampCeil(expr) => items.push(Proj::TimestampCeil(expr)),
-                    SelectPiece::IsLeapYear(expr) => items.push(Proj::IsLeapYear(expr)),
-                    SelectPiece::DaysInMonth(expr) => items.push(Proj::DaysInMonth(expr)),
-                    SelectPiece::ToStr(expr) => items.push(Proj::ToStr(expr)),
-                    SelectPiece::IsEndOfMonth(expr) => items.push(Proj::IsEndOfMonth(expr)),
-                    SelectPiece::DayOfWeekSundayFirst(expr) => {
-                        items.push(Proj::DayOfWeekSundayFirst(expr))
-                    }
-                    SelectPiece::ToTimestamp(expr) => items.push(Proj::ToTimestamp(expr)),
-                    SelectPiece::ToDate(expr) => items.push(Proj::ToDate(expr)),
-                    SelectPiece::Md5(expr) => items.push(Proj::Md5(expr)),
-                    SelectPiece::Sha1(expr) => items.push(Proj::Sha1(expr)),
-                    SelectPiece::Sha256(expr) => items.push(Proj::Sha256(expr)),
-                    SelectPiece::Extract(expr) => items.push(Proj::Extract(expr)),
-                    SelectPiece::Floor(expr) => items.push(Proj::Floor(expr)),
-                    SelectPiece::Ceil(expr) => items.push(Proj::Ceil(expr)),
-                    SelectPiece::Sign(expr) => items.push(Proj::Sign(expr)),
-                    SelectPiece::Sqrt(expr) => items.push(Proj::Sqrt(expr)),
-                    SelectPiece::Sin(expr) => items.push(Proj::Sin(expr)),
-                    SelectPiece::Cos(expr) => items.push(Proj::Cos(expr)),
-                    SelectPiece::Tan(expr) => items.push(Proj::Tan(expr)),
-                    SelectPiece::Asin(expr) => items.push(Proj::Asin(expr)),
-                    SelectPiece::Acos(expr) => items.push(Proj::Acos(expr)),
-                    SelectPiece::Atan(expr) => items.push(Proj::Atan(expr)),
-                    SelectPiece::Atan2(expr) => items.push(Proj::Atan2(expr)),
-                    SelectPiece::Degrees(expr) => items.push(Proj::Degrees(expr)),
-                    SelectPiece::Radians(expr) => items.push(Proj::Radians(expr)),
-                    SelectPiece::Cot(expr) => items.push(Proj::Cot(expr)),
-                    SelectPiece::Typeof(expr) => items.push(Proj::Typeof(expr)),
-                    SelectPiece::Not(expr) => items.push(Proj::Not(expr)),
-                    SelectPiece::Power(expr) => items.push(Proj::Power(expr)),
-                    SelectPiece::Mid(expr) => items.push(Proj::Mid(expr)),
-                    SelectPiece::Spread(expr) => items.push(Proj::Spread(expr)),
-                    SelectPiece::SpreadBps(expr) => items.push(Proj::SpreadBps(expr)),
-                    SelectPiece::Wmid(expr) => items.push(Proj::Wmid(expr)),
-                    SelectPiece::Between(expr) => items.push(Proj::Between(expr)),
-                    SelectPiece::InList(expr) => items.push(Proj::InList(expr)),
-                    SelectPiece::Eq(expr) => items.push(Proj::Eq(expr)),
-                    SelectPiece::Add(expr) => items.push(Proj::Add(expr)),
-                    SelectPiece::Arithmetic(expr) => items.push(Proj::Arithmetic(expr)),
-                    SelectPiece::Neg(expr) => items.push(Proj::Neg(expr)),
-                    SelectPiece::BitNot(expr) => items.push(Proj::BitNot(expr)),
-                    SelectPiece::And(expr) => items.push(Proj::And(expr)),
-                    SelectPiece::Ln(expr) => items.push(Proj::Ln(expr)),
-                    SelectPiece::Log(expr) => items.push(Proj::Log(expr)),
-                    SelectPiece::Exp(expr) => items.push(Proj::Exp(expr)),
-                    SelectPiece::Pi(expr) => items.push(Proj::Pi(expr)),
-                    SelectPiece::CurrentSchema(expr) => items.push(Proj::CurrentSchema(expr)),
-                    SelectPiece::CurrentDatabase(expr) => items.push(Proj::CurrentDatabase(expr)),
-                    SelectPiece::CurrentUser(expr) => items.push(Proj::CurrentUser(expr)),
-                    SelectPiece::SessionUser(expr) => items.push(Proj::SessionUser(expr)),
-                    SelectPiece::CurrentCatalog(expr) => items.push(Proj::CurrentCatalog(expr)),
-                    SelectPiece::Version(expr) => items.push(Proj::Version(expr)),
-                    SelectPiece::PgIsInRecovery(expr) => items.push(Proj::PgIsInRecovery(expr)),
-                    SelectPiece::FormatType(expr) => items.push(Proj::FormatType(expr)),
-                    SelectPiece::CurrentSetting(expr) => items.push(Proj::CurrentSetting(expr)),
-                    SelectPiece::PgGetPartKeyDef(expr) => items.push(Proj::PgGetPartKeyDef(expr)),
-                    SelectPiece::PgGetUserById(expr) => items.push(Proj::PgGetUserById(expr)),
-                    SelectPiece::PgTableIsVisible(expr) => items.push(Proj::PgTableIsVisible(expr)),
-                    SelectPiece::PgAge(expr) => items.push(Proj::PgAge(expr)),
-                    SelectPiece::PgGetExpr(expr) => items.push(Proj::PgGetExpr(expr)),
-                    SelectPiece::Netmask(expr) => items.push(Proj::Netmask(expr)),
-                    SelectPiece::GeoDistance(expr) => items.push(Proj::GeoDistance(expr)),
-                    SelectPiece::GeoWithin(expr) => items.push(Proj::GeoWithin(expr)),
-                    SelectPiece::WithinRadius(expr) => items.push(Proj::WithinRadius(expr)),
-                    SelectPiece::WithinBox(expr) => items.push(Proj::WithinBox(expr)),
-                    SelectPiece::MakeGeohash(expr) => items.push(Proj::MakeGeohash(expr)),
-                    SelectPiece::ToUuid(expr) => items.push(Proj::ToUuid(expr)),
-                    SelectPiece::JsonExtract(expr) => items.push(Proj::JsonExtract(expr)),
-                    SelectPiece::ToChar(expr) => items.push(Proj::ToChar(expr)),
-                    SelectPiece::Greatest(expr) => items.push(Proj::Greatest(expr)),
-                    SelectPiece::Least(expr) => items.push(Proj::Least(expr)),
-                    SelectPiece::Aggregate(_) => {
-                        return Err(Error::new("internal: aggregate piece"));
-                    }
-                }
+                let Some(item) = select_piece_projection(piece) else {
+                    return Err(Error::new("internal: aggregate piece"));
+                };
+                items.push(item);
             }
             for (item, alias) in items.iter_mut().zip(&piece_aliases) {
                 if let Some(alias) = alias {
@@ -5683,7 +6536,7 @@ impl<'a> Parser<'a> {
             let Some(SelectPiece::Aggregate(aggregate)) = pieces.pop() else {
                 return Err(Error::new("internal: aggregate piece"));
             };
-            let mut aggregate = aggregate;
+            let mut aggregate = *aggregate;
             if let Some(alias) = piece_aliases.first().and_then(Option::as_ref) {
                 aggregate.label.clone_from(alias);
             }
@@ -5700,7 +6553,10 @@ impl<'a> Parser<'a> {
                         name.to_ascii_lowercase(),
                     )));
                     keys.push(GroupedSelectKey {
-                        label: piece_aliases[select_index].clone().unwrap_or(name),
+                        label: piece_aliases[select_index]
+                            .clone()
+                            .unwrap_or_else(|| name.clone()),
+                        source: name.clone(),
                         operand,
                         position: piece_positions[select_index],
                     });
@@ -5709,7 +6565,10 @@ impl<'a> Parser<'a> {
                 SelectPiece::Arithmetic(expr) => {
                     let key_index = keys.len();
                     keys.push(GroupedSelectKey {
-                        label: expr.label,
+                        label: piece_aliases[select_index]
+                            .clone()
+                            .unwrap_or_else(|| expr.label.clone()),
+                        source: expr.source,
                         operand: expr.operand,
                         position: expr.position,
                     });
@@ -5720,126 +6579,23 @@ impl<'a> Parser<'a> {
                         expr.label.clone_from(alias);
                     }
                     let aggregate_index = aggregates.len();
-                    aggregates.push(expr);
+                    aggregates.push(*expr);
                     select_order.push(GroupedSelectItem::Aggregate(aggregate_index));
                 }
-                SelectPiece::Concat(_)
-                | SelectPiece::Length(_)
-                | SelectPiece::Lower(_)
-                | SelectPiece::Upper(_)
-                | SelectPiece::Side(_)
-                | SelectPiece::Substr(_)
-                | SelectPiece::Trim(_)
-                | SelectPiece::Replace(_)
-                | SelectPiece::RegexpReplace(_)
-                | SelectPiece::StartsWith(_)
-                | SelectPiece::Glob(_)
-                | SelectPiece::Ilike(_)
-                | SelectPiece::Like(_)
-                | SelectPiece::Switch(_)
-                | SelectPiece::Bar(_)
-                | SelectPiece::TimestampSequence(_)
-                | SelectPiece::StrPos(_)
-                | SelectPiece::SplitPart(_)
-                | SelectPiece::Pad(_)
-                | SelectPiece::QuoteIdent(_)
-                | SelectPiece::SizePretty(_)
-                | SelectPiece::Abs(_)
-                | SelectPiece::Round(_)
-                | SelectPiece::RoundDown(_)
-                | SelectPiece::RoundUp(_)
-                | SelectPiece::RoundHalfEven(_)
-                | SelectPiece::Coalesce(_)
-                | SelectPiece::NullIf(_)
-                | SelectPiece::Cast(_)
-                | SelectPiece::DateAdd(_)
-                | SelectPiece::DateDiff(_)
-                | SelectPiece::Year(_)
-                | SelectPiece::Month(_)
-                | SelectPiece::Day(_)
-                | SelectPiece::Hour(_)
-                | SelectPiece::Minute(_)
-                | SelectPiece::Second(_)
-                | SelectPiece::Millis(_)
-                | SelectPiece::Micros(_)
-                | SelectPiece::Nanos(_)
-                | SelectPiece::ToUtc(_)
-                | SelectPiece::ToTimezone(_)
-                | SelectPiece::ToPgDate(_)
-                | SelectPiece::DayOfWeek(_)
-                | SelectPiece::WeekOfYear(_)
-                | SelectPiece::DateTrunc(_)
-                | SelectPiece::TimestampFloor(_)
-                | SelectPiece::TimestampCeil(_)
-                | SelectPiece::IsLeapYear(_)
-                | SelectPiece::DaysInMonth(_)
-                | SelectPiece::ToStr(_)
-                | SelectPiece::IsEndOfMonth(_)
-                | SelectPiece::DayOfWeekSundayFirst(_)
-                | SelectPiece::ToTimestamp(_)
-                | SelectPiece::ToDate(_)
-                | SelectPiece::Md5(_)
-                | SelectPiece::Sha1(_)
-                | SelectPiece::Sha256(_)
-                | SelectPiece::Extract(_)
-                | SelectPiece::Floor(_)
-                | SelectPiece::Ceil(_)
-                | SelectPiece::Sign(_)
-                | SelectPiece::Sqrt(_)
-                | SelectPiece::Sin(_)
-                | SelectPiece::Cos(_)
-                | SelectPiece::Tan(_)
-                | SelectPiece::Asin(_)
-                | SelectPiece::Acos(_)
-                | SelectPiece::Atan(_)
-                | SelectPiece::Atan2(_)
-                | SelectPiece::Degrees(_)
-                | SelectPiece::Radians(_)
-                | SelectPiece::Cot(_)
-                | SelectPiece::Typeof(_)
-                | SelectPiece::Not(_)
-                | SelectPiece::Power(_)
-                | SelectPiece::Mid(_)
-                | SelectPiece::Spread(_)
-                | SelectPiece::SpreadBps(_)
-                | SelectPiece::Wmid(_)
-                | SelectPiece::Between(_)
-                | SelectPiece::InList(_)
-                | SelectPiece::Eq(_)
-                | SelectPiece::Add(_)
-                | SelectPiece::Neg(_)
-                | SelectPiece::BitNot(_)
-                | SelectPiece::And(_)
-                | SelectPiece::Ln(_)
-                | SelectPiece::Log(_)
-                | SelectPiece::Exp(_)
-                | SelectPiece::Pi(_)
-                | SelectPiece::CurrentSchema(_)
-                | SelectPiece::CurrentDatabase(_)
-                | SelectPiece::CurrentUser(_)
-                | SelectPiece::SessionUser(_)
-                | SelectPiece::CurrentCatalog(_)
-                | SelectPiece::Version(_)
-                | SelectPiece::PgIsInRecovery(_)
-                | SelectPiece::FormatType(_)
-                | SelectPiece::CurrentSetting(_)
-                | SelectPiece::PgGetPartKeyDef(_)
-                | SelectPiece::PgGetUserById(_)
-                | SelectPiece::PgTableIsVisible(_)
-                | SelectPiece::PgAge(_)
-                | SelectPiece::PgGetExpr(_)
-                | SelectPiece::Netmask(_)
-                | SelectPiece::GeoDistance(_)
-                | SelectPiece::GeoWithin(_)
-                | SelectPiece::WithinRadius(_)
-                | SelectPiece::WithinBox(_)
-                | SelectPiece::MakeGeohash(_)
-                | SelectPiece::ToUuid(_)
-                | SelectPiece::JsonExtract(_)
-                | SelectPiece::ToChar(_)
-                | SelectPiece::Greatest(_)
-                | SelectPiece::Least(_) => {
-                    return Err(Error::new("internal: projection piece"));
+                piece => {
+                    let Some(operand) = select_piece_projection(piece) else {
+                        return Err(Error::new("internal: projection piece"));
+                    };
+                    let key_index = keys.len();
+                    keys.push(GroupedSelectKey {
+                        label: piece_aliases[select_index]
+                            .clone()
+                            .unwrap_or_else(|| piece_sources[select_index].trim().to_string()),
+                        source: piece_sources[select_index].clone(),
+                        operand: FilterOperand::Projection(Box::new(operand)),
+                        position: piece_positions[select_index],
+                    });
+                    select_order.push(GroupedSelectItem::Key(key_index));
                 }
             }
         }
@@ -9270,7 +10026,7 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b')') {
             return Err(Error::new("'as' missing".to_string()));
         }
-        let column = self.ident_spelling()?;
+        let column = self.qualified_ident_spelling()?;
         self.skip();
         if self.peek() == Some(b')') {
             return Err(Error::new("'as' missing".to_string()));
@@ -9503,6 +10259,42 @@ impl<'a> Parser<'a> {
     fn parse_pad(&mut self) -> Result<PadExpr, Error> {
         let name = self.ident_spelling()?;
         let from_right = name.eq_ignore_ascii_case("rpad");
+        self.skip();
+        if self.src[self.pos..].starts_with(b"(") {
+            let call_start = self.pos;
+            self.pos += 1;
+            self.skip();
+            if self.starts_lower_call() {
+                let value = self.parse_lower()?;
+                let mut args = vec![ConcatArg::Literal(Scalar::Null)];
+                let mut labels = vec![value.label.clone()];
+                loop {
+                    self.skip();
+                    if self.eat(b')') {
+                        break;
+                    }
+                    if !self.eat(b',') {
+                        return Err(Error::new(format!(
+                            "unsupported: expected ')' after {name}"
+                        )));
+                    }
+                    self.skip();
+                    let (label, arg) = self.parse_call_arg(true)?;
+                    labels.push(label);
+                    args.push(arg);
+                }
+                if !matches!(args.len(), 2 | 3) {
+                    return Err(Error::new(format!("wrong number of arguments for function `{name}`; expected: 2 or 3, provided: {}", args.len())));
+                }
+                return Ok(PadExpr {
+                    label: format!("{name}({})", labels.join(", ")),
+                    args,
+                    from_right,
+                    nested_value: Some(Box::new(value)),
+                });
+            }
+            self.pos = call_start;
+        }
         let (labels, args) = self.parse_call_args(&name, true)?;
         if args.is_empty() {
             return Err(Error::new(format!(
@@ -9514,6 +10306,7 @@ impl<'a> Parser<'a> {
             label: format!("{name}({})", labels.join(", ")),
             args,
             from_right,
+            nested_value: None,
         })
     }
 
@@ -9613,14 +10406,143 @@ impl<'a> Parser<'a> {
 
     fn parse_switch(&mut self) -> Result<SwitchExpr, Error> {
         let name = self.ident_spelling()?;
-        let (labels, args) = self.parse_call_args(&name, true)?;
+        let (labels, positions) = self.parse_switch_argument_sources(&name)?;
+        let mut args = Vec::with_capacity(labels.len());
+        let mut parsed = Vec::with_capacity(labels.len());
+        for (source, position) in labels.iter().zip(&positions) {
+            let operand = parse_filter_operand(source, *position)?;
+            let arg = match &operand {
+                FilterOperand::Literal(value) => ConcatArg::Literal(value.clone()),
+                FilterOperand::Projection(proj) => match proj.as_ref() {
+                    Proj::Column(column) => ConcatArg::Column(column.clone()),
+                    _ => ConcatArg::Literal(Scalar::Null),
+                },
+                FilterOperand::Arithmetic(_) => ConcatArg::Literal(Scalar::Null),
+            };
+            args.push(arg);
+            parsed.push(operand);
+        }
         if args.is_empty() {
             return Err(Error::new("switch requires a key and a value"));
+        }
+        let nested_result = parsed.iter().enumerate().any(|(index, operand)| {
+            index >= 2
+                && (index % 2 == 0 || index + 1 == parsed.len())
+                && match operand {
+                    FilterOperand::Literal(_) => false,
+                    FilterOperand::Projection(proj) => !matches!(proj.as_ref(), Proj::Column(_)),
+                    FilterOperand::Arithmetic(_) => true,
+                }
+        });
+        if nested_result {
+            if labels.len() < 3 {
+                return Err(Error::new("switch requires a key and a value"));
+            }
+            let has_else = labels.len() % 2 == 0;
+            let case_limit = if has_else {
+                labels.len() - 1
+            } else {
+                labels.len()
+            };
+            let key = labels[0].trim();
+            let mut arms = Vec::new();
+            let mut index = 1;
+            while index < case_limit {
+                let condition_source = format!("{key} = {}", labels[index]);
+                let condition = parse_case_filter(&condition_source)?;
+                arms.push(CaseArm {
+                    condition,
+                    condition_position: positions[index],
+                    result: parsed[index + 1].clone(),
+                    result_position: positions[index + 1],
+                });
+                index += 2;
+            }
+            let else_result = has_else.then(|| {
+                let last = labels.len() - 1;
+                (parsed[last].clone(), positions[last])
+            });
+            return Ok(SwitchExpr {
+                label: format!("{name}({})", labels.join(", ")),
+                args,
+                arg_positions: positions,
+                case_expr: Some(Box::new(CaseExpr { arms, else_result })),
+            });
         }
         Ok(SwitchExpr {
             label: format!("{name}({})", labels.join(", ")),
             args,
+            arg_positions: positions,
+            case_expr: None,
         })
+    }
+
+    fn parse_switch_argument_sources(
+        &mut self,
+        name: &str,
+    ) -> Result<(Vec<String>, Vec<usize>), Error> {
+        self.skip();
+        if !self.eat(b'(') {
+            return Err(Error::new(format!(
+                "unsupported: expected '(' after {name}"
+            )));
+        }
+        let mut sources = Vec::new();
+        let mut positions = Vec::new();
+        loop {
+            self.skip();
+            if self.eat(b')') {
+                break;
+            }
+            let start = self.pos;
+            let mut cursor = start;
+            let mut depth = 0usize;
+            let mut quoted = false;
+            while cursor < self.src.len() {
+                let byte = self.src[cursor];
+                if quoted {
+                    if byte == b'\'' {
+                        if self.src.get(cursor + 1) == Some(&b'\'') {
+                            cursor += 2;
+                            continue;
+                        }
+                        quoted = false;
+                    }
+                    cursor += 1;
+                    continue;
+                }
+                match byte {
+                    b'\'' => quoted = true,
+                    b'(' => depth += 1,
+                    b')' if depth > 0 => depth -= 1,
+                    b')' if depth == 0 => break,
+                    b',' if depth == 0 => break,
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            if cursor >= self.src.len() {
+                return Err(Error::new(format!(
+                    "unsupported: expected ')' after {name}"
+                )));
+            }
+            let raw = std::str::from_utf8(&self.src[start..cursor]).unwrap_or("");
+            let leading = raw.len() - raw.trim_start().len();
+            let source = raw.trim();
+            if source.is_empty() {
+                return Err(Error::new("switch requires a key and a value"));
+            }
+            sources.push(source.to_string());
+            positions.push(start + leading);
+            self.pos = cursor;
+            if self.eat(b',') {
+                continue;
+            }
+            if self.eat(b')') {
+                break;
+            }
+        }
+        Ok((sources, positions))
     }
 
     fn starts_not_like(&self) -> bool {
@@ -10148,6 +11070,22 @@ impl<'a> Parser<'a> {
                     args: Vec::new(),
                     nested_trim: Some(Box::new(trim)),
                     nested_replace: None,
+                    nested_concat: None,
+                });
+            } else if self.starts_concat_call() {
+                let concat = self.parse_concat()?;
+                self.skip();
+                if !self.eat(b')') {
+                    return Err(Error::new("unsupported: expected ')' after lower"));
+                }
+                let label = format!("{name}({})", concat.label);
+                return Ok(LowerExpr {
+                    source_label: label.clone().into(),
+                    label,
+                    args: Vec::new(),
+                    nested_trim: None,
+                    nested_replace: None,
+                    nested_concat: Some(Box::new(concat)),
                 });
             } else if self.starts_named_call("replace") {
                 let replace = self.parse_replace()?;
@@ -10162,6 +11100,7 @@ impl<'a> Parser<'a> {
                     args: Vec::new(),
                     nested_trim: None,
                     nested_replace: Some(Box::new(replace)),
+                    nested_concat: None,
                 });
             }
         }
@@ -10181,6 +11120,7 @@ impl<'a> Parser<'a> {
             args,
             nested_trim: None,
             nested_replace: None,
+            nested_concat: None,
         })
     }
 
@@ -10349,16 +11289,22 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_concat_op(&mut self, name: String) -> Result<ConcatExpr, Error> {
-        self.skip();
-        if !self.eat(b'|') || !self.eat(b'|') {
-            return Err(Error::new(
-                "unsupported: expected '||' after column".to_string(),
-            ));
+        let mut labels = vec![name.clone()];
+        let mut args = vec![ConcatArg::Column(name)];
+        while self.starts_pipes() {
+            self.skip();
+            if !self.eat(b'|') || !self.eat(b'|') {
+                return Err(Error::new(
+                    "unsupported: expected '||' after column".to_string(),
+                ));
+            }
+            let (label, arg) = self.parse_call_arg(false)?;
+            labels.push(label);
+            args.push(arg);
         }
-        let right = self.ident_spelling()?;
         Ok(ConcatExpr {
-            label: format!("concat({name}, {right})"),
-            args: vec![ConcatArg::Column(name), ConcatArg::Column(right)],
+            label: format!("concat({})", labels.join(", ")),
+            args,
         })
     }
 
@@ -10471,11 +11417,70 @@ impl<'a> Parser<'a> {
             )));
         }
         self.skip();
+        let first_argument_position = self.pos;
         let starred = self.eat(b'*');
+        let mut column_literal = None;
+        let mut column_literal_label = None;
+        let mut column_expression = None;
+        let mut column_expression_label = None;
+        let mut column_expression_source = None;
+        let mut column_expression_position = None;
         let column = if starred || self.peek() == Some(b')') {
             None
+        } else if self.aggregate_literal_ahead() {
+            let start = self.pos;
+            let end = aggregate_argument_end(self.src, start);
+            let source = std::str::from_utf8(&self.src[start..end])
+                .unwrap_or("")
+                .trim();
+            let mut literal_probe = Parser {
+                src: source.as_bytes(),
+                pos: 0,
+            };
+            let is_literal = literal_probe.parse_literal().is_ok() && {
+                literal_probe.skip();
+                literal_probe.pos == source.len()
+            };
+            if is_literal {
+                let literal_start = self.pos;
+                column_literal = Some(self.parse_literal()?);
+                column_literal_label = Some(
+                    std::str::from_utf8(&self.src[literal_start..self.pos])
+                        .unwrap_or("")
+                        .to_string(),
+                );
+            } else {
+                column_expression = Some(Box::new(parse_filter_operand(source, start)?));
+                column_expression_label = Some(normalize_select_arithmetic_label(source));
+                column_expression_source = Some(source.to_string());
+                column_expression_position = Some(start);
+                self.pos = end;
+            }
+            None
         } else {
-            Some(self.qualified_ident_spelling()?)
+            let start = self.pos;
+            let end = aggregate_argument_end(self.src, start);
+            let source = std::str::from_utf8(&self.src[start..end])
+                .unwrap_or("")
+                .trim();
+            let mut probe = Parser {
+                src: source.as_bytes(),
+                pos: 0,
+            };
+            let bare_column = probe.qualified_ident_spelling().is_ok() && {
+                probe.skip();
+                probe.pos == source.len()
+            };
+            if bare_column {
+                Some(self.qualified_ident_spelling()?)
+            } else {
+                column_expression = Some(Box::new(parse_filter_operand(source, start)?));
+                column_expression_label = Some(normalize_select_arithmetic_label(source));
+                column_expression_source = Some(source.to_string());
+                column_expression_position = Some(start);
+                self.pos = end;
+                None
+            }
         };
         let func = match name.to_ascii_lowercase().as_str() {
             "count" => AggFunc::Count,
@@ -10538,10 +11543,32 @@ impl<'a> Parser<'a> {
             _ => return Err(Error::new(format!("internal: aggregate `{name}`"))),
         };
         if func == AggFunc::Haversine {
-            return self.finish_haversine(name, column, position);
+            return self.finish_haversine(
+                name,
+                column,
+                column_expression,
+                column_expression_source,
+                column_expression_position,
+                position,
+            );
+        }
+        if column_expression.is_some() && !scalar_expression_aggregate(func) {
+            return Err(Error::new(format!(
+                "unsupported: {} expects a column",
+                name.to_ascii_lowercase()
+            )));
+        }
+        if column_literal.is_some() && !numeric_literal_aggregate(func) {
+            return Err(Error::new(format!(
+                "unsupported: {} expects a column",
+                name.to_ascii_lowercase()
+            )));
         }
         if func != AggFunc::Count && starred {
-            return Err(Error::new("too few arguments for '*' [found=0,expected=2]"));
+            return Err(Error::at(
+                "too few arguments for '*' [found=0,expected=2]",
+                position + name.len() + 1,
+            ));
         }
         self.skip();
         if matches!(
@@ -10565,7 +11592,11 @@ impl<'a> Parser<'a> {
                 | AggFunc::BoolOr
         ) && self.peek() != Some(b')')
         {
-            let mut provided = if column.is_some() { 1 } else { 0 };
+            let mut provided = if column.is_some() || column_expression.is_some() {
+                1
+            } else {
+                0
+            };
             while self.peek().is_some() && self.peek() != Some(b')') {
                 if self.eat(b',') {
                     provided += 1;
@@ -10579,9 +11610,12 @@ impl<'a> Parser<'a> {
                 )));
             }
             let fname = name.to_ascii_lowercase();
-            return Err(Error::new(format!(
-                "wrong number of arguments for function `{fname}`; expected: 1, provided: {provided}"
-            )));
+            return Err(Error::at(
+                format!(
+                    "wrong number of arguments for function `{fname}`; expected: 1, provided: {provided}"
+                ),
+                position,
+            ));
         }
         let mut third_type = None;
         let mut third_value = None;
@@ -10595,8 +11629,17 @@ impl<'a> Parser<'a> {
         let mut separator_more = None;
         let mut separator_label = None;
         let mut pair = None;
+        let mut pair_literal = None;
+        let mut pair_literal_label = None;
+        let mut pair_expression = None;
+        let mut pair_expression_label = None;
+        let mut pair_expression_source = None;
+        let mut pair_expression_position = None;
         let mut extra = None;
+        let mut extra_more = Vec::new();
         let mut spark_label = None;
+        let mut spark_width_position = None;
+        let mut spark_function_position = None;
         if matches!(func, AggFunc::StringAgg | AggFunc::StringDistinctAgg)
             && self.peek() == Some(b',')
         {
@@ -10632,8 +11675,10 @@ impl<'a> Parser<'a> {
                 } else if self.peek().is_some_and(|byte| byte.is_ascii_alphabetic()) {
                     let word = self.ident_spelling()?;
                     separator_more = if word.eq_ignore_ascii_case("null") {
+                        extra = Some(AggregateExtra::Type("NULL".to_string()));
                         Some(Scalar::Null)
                     } else {
+                        extra = Some(AggregateExtra::Column(word.clone()));
                         Some(Scalar::Text(word))
                     };
                 }
@@ -10790,6 +11835,35 @@ impl<'a> Parser<'a> {
                             "unsupported: approx_percentile precision must be a literal",
                         ));
                     }
+                    let mut more_types = vec![fourth_type.take().unwrap_or_default()];
+                    while self.peek() == Some(b',') {
+                        self.pos += 1;
+                        self.skip();
+                        let extra_start = self.pos;
+                        if self
+                            .peek()
+                            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                        {
+                            let word = self.ident_spelling()?;
+                            more_types.push(if word.eq_ignore_ascii_case("null") {
+                                "NULL".to_string()
+                            } else {
+                                word
+                            });
+                        } else if self.starts_limit_int()
+                            || self.peek() == Some(b'.')
+                            || self.peek() == Some(b'-')
+                        {
+                            more_types.push(median_literal_type(&self.parse_number()?).to_string());
+                        }
+                        if self.pos == extra_start {
+                            return Err(Error::new(
+                                "unsupported: approx_percentile precision must be a literal",
+                            ));
+                        }
+                        self.skip();
+                    }
+                    fourth_type = Some(more_types.join(", "));
                 }
             }
         }
@@ -10843,62 +11917,123 @@ impl<'a> Parser<'a> {
         {
             self.pos += 1;
             self.skip();
-            if !self
-                .peek()
-                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-            {
-                let message = if func == AggFunc::Vwap {
-                    "unsupported: vwap expects a column"
-                } else if func == AggFunc::Twap {
-                    "unsupported: twap expects a column"
-                } else if func == AggFunc::WeightedAvg {
-                    "unsupported: weighted_avg expects a column"
-                } else if func == AggFunc::WeightedStdDev {
-                    "unsupported: weighted_stddev expects a column"
-                } else if func == AggFunc::WeightedStdDevRel {
-                    "unsupported: weighted_stddev_rel expects a column"
-                } else if func == AggFunc::WeightedStdDevFreq {
-                    "unsupported: weighted_stddev_freq expects a column"
-                } else {
-                    "unsupported: covariance expects a column"
+            if self.aggregate_literal_ahead() && numeric_pair_literal_aggregate(func) {
+                let start = self.pos;
+                let end = aggregate_argument_end(self.src, start);
+                let source = std::str::from_utf8(&self.src[start..end])
+                    .unwrap_or("")
+                    .trim();
+                let mut literal_probe = Parser {
+                    src: source.as_bytes(),
+                    pos: 0,
                 };
-                return Err(Error::new(message));
-            }
-            pair = Some(self.qualified_ident_spelling()?);
-            self.skip();
-            if self.peek() == Some(b',') {
-                let mut provided = 2;
-                while self.peek().is_some() && self.peek() != Some(b')') {
-                    if self.eat(b',') {
-                        provided += 1;
-                    } else {
-                        self.pos += 1;
+                let is_literal = literal_probe.parse_literal().is_ok() && {
+                    literal_probe.skip();
+                    literal_probe.pos == source.len()
+                };
+                if is_literal {
+                    pair_literal = Some(self.parse_literal()?);
+                    pair_literal_label = Some(source.to_string());
+                } else {
+                    pair_expression = Some(Box::new(parse_filter_operand(source, start)?));
+                    pair_expression_label = Some(normalize_select_arithmetic_label(source));
+                    pair_expression_source = Some(source.to_string());
+                    pair_expression_position = Some(start);
+                    self.pos = end;
+                }
+            } else {
+                let start = self.pos;
+                let end = aggregate_argument_end(self.src, start);
+                let source = std::str::from_utf8(&self.src[start..end])
+                    .unwrap_or("")
+                    .trim();
+                let mut probe = Parser {
+                    src: source.as_bytes(),
+                    pos: 0,
+                };
+                let bare_column = probe.qualified_ident_spelling().is_ok() && {
+                    probe.skip();
+                    probe.pos == source.len()
+                };
+                if (numeric_pair_literal_aggregate(func) || func == AggFunc::Twap) && !bare_column {
+                    pair_expression = Some(Box::new(parse_filter_operand(source, start)?));
+                    pair_expression_label = Some(normalize_select_arithmetic_label(source));
+                    pair_expression_source = Some(source.to_string());
+                    pair_expression_position = Some(start);
+                    self.pos = end;
+                } else {
+                    if !self
+                        .peek()
+                        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                    {
+                        let message = if func == AggFunc::Vwap {
+                            "unsupported: vwap expects a column"
+                        } else if func == AggFunc::Twap {
+                            "unsupported: twap expects a column"
+                        } else if func == AggFunc::WeightedAvg {
+                            "unsupported: weighted_avg expects a column"
+                        } else if func == AggFunc::WeightedStdDev {
+                            "unsupported: weighted_stddev expects a column"
+                        } else if func == AggFunc::WeightedStdDevRel {
+                            "unsupported: weighted_stddev_rel expects a column"
+                        } else if func == AggFunc::WeightedStdDevFreq {
+                            "unsupported: weighted_stddev_freq expects a column"
+                        } else {
+                            "unsupported: covariance expects a column"
+                        };
+                        return Err(Error::new(message));
                     }
+                    pair = Some(self.qualified_ident_spelling()?);
                 }
-                if !self.eat(b')') {
-                    return Err(Error::new(format!(
-                        "unsupported: expected ')' after {name}"
-                    )));
+                self.skip();
+                if self.peek() == Some(b',') {
+                    let mut provided = 2;
+                    while self.peek().is_some() && self.peek() != Some(b')') {
+                        if self.eat(b',') {
+                            provided += 1;
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                    if !self.eat(b')') {
+                        return Err(Error::new(format!(
+                            "unsupported: expected ')' after {name}"
+                        )));
+                    }
+                    return Err(Error::at(
+                        format!(
+                            "wrong number of arguments for function `{}`; expected: 2, provided: {provided}",
+                            name.to_ascii_lowercase()
+                        ),
+                        position,
+                    ));
                 }
-                return Err(Error::new(format!(
-                    "wrong number of arguments for function `{}`; expected: 2, provided: {provided}",
-                    name.to_ascii_lowercase()
-                )));
             }
         }
         if matches!(func, AggFunc::ArgMax | AggFunc::ArgMin) && self.peek() == Some(b',') {
             self.pos += 1;
             self.skip();
-            if self
-                .peek()
-                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-            {
+            let start = self.pos;
+            let end = aggregate_argument_end(self.src, start);
+            let source = std::str::from_utf8(&self.src[start..end])
+                .unwrap_or("")
+                .trim();
+            let mut probe = Parser {
+                src: source.as_bytes(),
+                pos: 0,
+            };
+            let bare_column = probe.qualified_ident_spelling().is_ok() && {
+                probe.skip();
+                probe.pos == source.len()
+            };
+            if bare_column {
                 pair = Some(self.qualified_ident_spelling()?);
             } else {
-                return Err(Error::new(format!(
-                    "unsupported: {} expects a column",
-                    name.to_ascii_lowercase()
-                )));
+                pair_expression = Some(Box::new(parse_filter_operand(source, start)?));
+                pair_expression_label = Some(normalize_select_arithmetic_label(source));
+                pair_expression_source = Some(source.to_string());
+                pair_expression_position = Some(start);
+                self.pos = end;
             }
             self.skip();
             if self.peek() == Some(b',') {
@@ -10977,10 +12112,17 @@ impl<'a> Parser<'a> {
             self.skip();
         }
         if func == AggFunc::Sparkline && self.peek() == Some(b',') {
-            let column_name = column.clone().unwrap_or_default();
+            let column_name = column
+                .as_ref()
+                .or(column_expression_label.as_ref())
+                .or(column_literal_label.as_ref())
+                .cloned()
+                .unwrap_or_default();
             let parsed = self.parse_spark_args()?;
             if parsed.matched {
                 precision_more = true;
+                spark_function_position = Some(first_argument_position);
+                spark_width_position = Some(parsed.width_position);
                 precision = parsed.width.map(|width| Scalar::Long(i64::from(width)));
                 third_value = parsed
                     .min_bits
@@ -11063,6 +12205,65 @@ impl<'a> Parser<'a> {
                 fourth_type = Some(extras.join(", "));
             }
         }
+        if matches!(
+            func,
+            AggFunc::Count
+                | AggFunc::Min
+                | AggFunc::Max
+                | AggFunc::Sum
+                | AggFunc::Avg
+                | AggFunc::First
+                | AggFunc::Last
+                | AggFunc::CountDistinct
+        ) && self.peek() == Some(b',')
+        {
+            self.pos += 1;
+            self.skip();
+            let start = self.pos;
+            let end = aggregate_argument_end(self.src, start);
+            let source = std::str::from_utf8(&self.src[start..end])
+                .unwrap_or("")
+                .trim();
+            extra = Some(aggregate_extra_from_source(source, start)?);
+            self.pos = end;
+            self.skip();
+        }
+        if matches!(
+            func,
+            AggFunc::FirstNotNull
+                | AggFunc::LastNotNull
+                | AggFunc::BitAnd
+                | AggFunc::BitOr
+                | AggFunc::BitXor
+                | AggFunc::Mode
+                | AggFunc::IsOrdered
+                | AggFunc::StringAgg
+                | AggFunc::StringDistinctAgg
+                | AggFunc::ArgMax
+                | AggFunc::ArgMin
+                | AggFunc::Count
+                | AggFunc::Min
+                | AggFunc::Max
+                | AggFunc::Sum
+                | AggFunc::Avg
+                | AggFunc::First
+                | AggFunc::Last
+                | AggFunc::CountDistinct
+                | AggFunc::ApproxCountDistinct
+        ) {
+            while self.peek() == Some(b',') {
+                self.pos += 1;
+                self.skip();
+                let start = self.pos;
+                let end = aggregate_argument_end(self.src, start);
+                let source = std::str::from_utf8(&self.src[start..end])
+                    .unwrap_or("")
+                    .trim();
+                extra_more.push(aggregate_extra_from_source(source, start)?);
+                self.pos = end;
+                self.skip();
+            }
+        }
         if !self.eat(b')') {
             return Err(Error::new(format!(
                 "unsupported: expected ')' after {name}"
@@ -11086,13 +12287,19 @@ impl<'a> Parser<'a> {
                 | AggFunc::KurtosisSamp
                 | AggFunc::Kurtosis
         ) && column.is_none()
+            && column_literal.is_none()
+            && column_expression.is_none()
         {
             let fname = name.to_ascii_lowercase();
             return Err(Error::new(format!(
                 "function `{fname}` requires arguments: {fname}(DOUBLE)"
             )));
         }
-        if func == AggFunc::Twap && column.is_none() {
+        if func == AggFunc::Twap
+            && column.is_none()
+            && column_literal.is_none()
+            && column_expression.is_none()
+        {
             return Err(Error::new(
                 "function `twap` requires arguments: twap(DOUBLE, TIMESTAMP)",
             ));
@@ -11111,6 +12318,8 @@ impl<'a> Parser<'a> {
                 | AggFunc::WeightedStdDevRel
                 | AggFunc::WeightedStdDevFreq
         ) && column.is_none()
+            && column_literal.is_none()
+            && column_expression.is_none()
         {
             let fname = name.to_ascii_lowercase();
             return Err(Error::new(format!(
@@ -11132,26 +12341,43 @@ impl<'a> Parser<'a> {
                 | AggFunc::WeightedStdDevRel
                 | AggFunc::WeightedStdDevFreq
         ) && pair.is_none()
+            && pair_literal.is_none()
+            && pair_expression.is_none()
         {
             return Err(Error::new(format!(
                 "wrong number of arguments for function `{}`; expected: 2, provided: 1",
                 name.to_ascii_lowercase()
             )));
         }
-        if func == AggFunc::IsOrdered && column.is_none() {
+        if func == AggFunc::IsOrdered
+            && column.is_none()
+            && column_literal.is_none()
+            && column_expression.is_none()
+        {
             return Err(Error::new("function `isOrdered` requires arguments"));
         }
-        if matches!(func, AggFunc::BoolAnd | AggFunc::BoolOr) && column.is_none() {
+        if matches!(func, AggFunc::BoolAnd | AggFunc::BoolOr)
+            && column.is_none()
+            && column_literal.is_none()
+            && column_expression.is_none()
+        {
             let fname = name.to_ascii_lowercase();
             return Err(Error::new(format!(
                 "function `{fname}` requires arguments: {fname}(BOOLEAN)"
             )));
         }
-        if func != AggFunc::Count && column.is_none() {
-            return Err(Error::new(format!(
-                "function `{}` requires arguments",
-                name.to_ascii_lowercase()
-            )));
+        if func != AggFunc::Count
+            && column.is_none()
+            && column_literal.is_none()
+            && column_expression.is_none()
+        {
+            return Err(Error::at(
+                format!(
+                    "function `{}` requires arguments",
+                    name.to_ascii_lowercase()
+                ),
+                position,
+            ));
         }
         let label = if let Some(suffix) = spark_label {
             format!("{name}({suffix})")
@@ -11160,7 +12386,13 @@ impl<'a> Parser<'a> {
         {
             format!("{name}({column}, {second}, {third})")
         } else {
-            match (&column, &precision_label, &separator_label, &pair) {
+            let first_label = column
+                .as_ref()
+                .or(column_literal_label.as_ref())
+                .or(column_expression_label.as_ref());
+            let pair_label = pair.as_ref().or(pair_literal_label.as_ref());
+            let pair_label = pair_label.or(pair_expression_label.as_ref());
+            match (first_label, &precision_label, &separator_label, pair_label) {
                 (Some(column), Some(precision), _, _) => format!("{name}({column}, {precision})"),
                 (Some(column), None, Some(separator), _) => {
                     format!("{name}({column}, {separator})")
@@ -11175,16 +12407,27 @@ impl<'a> Parser<'a> {
             position,
             label,
             column,
+            column_literal,
+            column_expression,
+            column_expression_source,
+            column_expression_position,
             precision,
             precision_more,
             separator,
             separator_column,
             separator_more,
             pair,
+            pair_literal,
+            pair_expression,
+            pair_expression_source,
+            pair_expression_position,
             extra,
+            extra_more,
             third_type,
             third_value,
             fourth_type,
+            spark_width_position,
+            spark_function_position,
         })
     }
 
@@ -11192,11 +12435,14 @@ impl<'a> Parser<'a> {
         &mut self,
         name: String,
         lat: Option<String>,
+        lat_expression: Option<Box<FilterOperand>>,
+        lat_expression_source: Option<String>,
+        lat_expression_position: Option<usize>,
         position: usize,
     ) -> Result<AggregateExpr, Error> {
         let fname = "haversine_dist_deg";
         self.skip();
-        if lat.is_none() {
+        if lat.is_none() && lat_expression.is_none() {
             if self.eat(b')') {
                 return Err(Error::new(format!(
                     "function `{fname}` requires arguments: {fname}(DOUBLE, DOUBLE, TIMESTAMP)"
@@ -11207,20 +12453,57 @@ impl<'a> Parser<'a> {
                 self.rest()
             )));
         }
-        let mut names = vec![lat.expect("lat")];
+        let lat_label = lat
+            .as_ref()
+            .or(lat_expression_source.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        let mut labels = vec![lat_label];
+        let mut pair = None;
+        let mut pair_expression = None;
+        let mut pair_expression_source = None;
+        let mut pair_expression_position = None;
+        let mut clock = None;
+        let mut clock_expression = None;
         while self.peek() == Some(b',') {
             self.pos += 1;
             self.skip();
-            if self
-                .peek()
-                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-            {
-                names.push(self.ident_spelling()?);
+            let start = self.pos;
+            let end = aggregate_argument_end(self.src, start);
+            let source = std::str::from_utf8(&self.src[start..end])
+                .unwrap_or("")
+                .trim();
+            let mut probe = Parser {
+                src: source.as_bytes(),
+                pos: 0,
+            };
+            let bare_column = probe.qualified_ident_spelling().is_ok() && {
+                probe.skip();
+                probe.pos == source.len()
+            };
+            if bare_column {
+                let column = self.qualified_ident_spelling()?;
+                labels.push(column.clone());
+                if pair.is_none() && pair_expression.is_none() {
+                    pair = Some(column);
+                } else if clock.is_none() {
+                    clock = Some(column);
+                }
             } else {
-                return Err(Error::new(format!(
-                    "unsupported: {fname} argument near `{}`",
-                    self.rest()
-                )));
+                let expression = Box::new(parse_filter_operand(source, start)?);
+                self.pos = end;
+                labels.push(normalize_select_arithmetic_label(source));
+                if pair.is_none() && pair_expression.is_none() {
+                    pair_expression = Some(expression);
+                    pair_expression_source = Some(source.to_string());
+                    pair_expression_position = Some(start);
+                } else if clock.is_none() {
+                    clock_expression = Some(AggregateExtra::Expression(
+                        expression,
+                        source.to_string(),
+                        start,
+                    ));
+                }
             }
             self.skip();
         }
@@ -11229,27 +12512,44 @@ impl<'a> Parser<'a> {
                 "unsupported: expected ')' after {name}"
             )));
         }
-        if names.len() != 3 {
-            return Err(Error::new(format!(
-                "wrong number of arguments for function `{fname}`; expected: 3, provided: {}",
-                names.len()
-            )));
+        if labels.len() != 3
+            || pair.is_none() && pair_expression.is_none()
+            || clock.is_none() && clock_expression.is_none()
+        {
+            return Err(Error::at(
+                format!(
+                    "wrong number of arguments for function `{fname}`; expected: 3, provided: {}",
+                    labels.len()
+                ),
+                position,
+            ));
         }
         Ok(AggregateExpr {
             func: AggFunc::Haversine,
             position,
-            label: format!("{name}({}, {}, {})", names[0], names[1], names[2]),
-            column: Some(names[0].clone()),
+            label: format!("{name}({}, {}, {})", labels[0], labels[1], labels[2]),
+            column: lat,
+            column_literal: None,
+            column_expression: lat_expression,
+            column_expression_source: lat_expression_source,
+            column_expression_position: lat_expression_position,
             precision: None,
             precision_more: false,
             separator: None,
             separator_column: None,
             separator_more: None,
-            pair: Some(names[1].clone()),
-            extra: Some(AggregateExtra::Column(names[2].clone())),
+            pair,
+            pair_literal: None,
+            pair_expression,
+            pair_expression_source,
+            pair_expression_position,
+            extra: clock_expression.or_else(|| clock.map(AggregateExtra::Column)),
+            extra_more: Vec::new(),
             third_type: None,
             third_value: None,
             fourth_type: None,
+            spark_width_position: None,
+            spark_function_position: None,
         })
     }
 
@@ -11257,15 +12557,17 @@ impl<'a> Parser<'a> {
         let mut values = Vec::new();
         let mut types = Vec::new();
         let mut labels = Vec::new();
+        let mut positions = Vec::new();
         while self.peek() == Some(b',') {
             self.pos += 1;
             self.skip();
             let start = self.pos;
+            positions.push(start);
             let (value, kind) = self.parse_spark_arg()?;
             let spelling = std::str::from_utf8(&self.src[start..self.pos])
                 .unwrap_or("")
                 .to_string();
-            labels.push(spelling);
+            labels.push(normalize_select_arithmetic_label(&spelling));
             types.push(kind);
             values.push(value);
             self.skip();
@@ -11277,10 +12579,11 @@ impl<'a> Parser<'a> {
             min_bits: None,
             max_bits: None,
             width: None,
+            width_position: positions.get(2).copied().unwrap_or_default(),
             suffix: suffix.clone(),
             mismatch: mismatch.clone(),
         };
-        if values.len() != 3 || types[2].starts_with("col:") {
+        if values.len() != 3 || types[2].starts_with("col:") || types[2].starts_with("expr:") {
             return Ok(reject);
         }
         let width = match &values[2] {
@@ -11306,12 +12609,45 @@ impl<'a> Parser<'a> {
             min_bits,
             max_bits,
             width,
+            width_position: top_level_arithmetic(labels[2].as_bytes())
+                .map(|(position, _)| positions[2] + position)
+                .unwrap_or(positions[2]),
             suffix,
             mismatch: None,
         })
     }
 
     fn parse_spark_arg(&mut self) -> Result<(Scalar, String), Error> {
+        let start = self.pos;
+        let end = aggregate_argument_end(self.src, start);
+        let source = std::str::from_utf8(&self.src[start..end])
+            .unwrap_or("")
+            .trim();
+        if let Some((value, kind)) = spark_cast_constant(source) {
+            self.pos = end;
+            return Ok((value, kind));
+        }
+        if source.chars().any(|ch| {
+            matches!(
+                ch,
+                '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | ':' | '('
+            )
+        }) {
+            if let Ok(expression) = parse_filter_operand(source, start) {
+                if let Some(value) = spark_constant_operand(&expression) {
+                    self.pos = end;
+                    let kind = match value {
+                        Scalar::Long(value) => median_literal_type(&Scalar::Long(value)),
+                        Scalar::Double(_) => "DOUBLE",
+                        Scalar::Null => "NULL",
+                        _ => "DOUBLE",
+                    };
+                    return Ok((value, kind.to_string()));
+                }
+                self.pos = end;
+                return Ok((Scalar::Null, format!("expr:{source}")));
+            }
+        }
         if self.peek() == Some(b'\'') {
             let text = self.parse_string()?;
             let kind = if text.chars().count() <= 1 {
@@ -11775,7 +13111,10 @@ impl<'a> Parser<'a> {
             let left_text = std::str::from_utf8(&self.src[start..operator_start])
                 .map_err(|_| Error::new("unsupported expression in WHERE IN"))?
                 .trim();
-            if needs_extended_filter_expr(left_text) || unwrapped_filter_expr(left_text).is_some() {
+            if !has_top_level_boolean_operator(left_text.as_bytes())
+                && (needs_extended_filter_expr(left_text)
+                    || unwrapped_filter_expr(left_text).is_some())
+            {
                 let left_leading = self.src[start..operator_start]
                     .iter()
                     .take_while(|byte| byte.is_ascii_whitespace())
@@ -11871,6 +13210,12 @@ impl<'a> Parser<'a> {
             .count();
         let left = parse_filter_operand(left_text, start + left_leading)?;
         let right = parse_filter_operand(right_text, right_start + right_leading)?;
+        validate_temporal_cast_literal(
+            &left,
+            &right,
+            start + left_leading,
+            right_start + right_leading,
+        )?;
         self.pos = cmp_pos;
         let op = self.parse_op()?;
         self.pos = right_end;
@@ -12172,6 +13517,14 @@ pub fn date_from_literal(value: &Scalar) -> Result<Option<i64>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_boolean_composition_with_symbol_cast_function_in() {
+        let query = parse_query(
+            "SELECT ts FROM sensors WHERE location IS NOT NULL AND lower(location)::SYMBOL IN ('madrid') ORDER BY ts",
+        );
+        assert!(query.is_ok(), "{query:?}");
+    }
 
     #[test]
     fn parses_filter_and_rejects_select_constant() {

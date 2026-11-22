@@ -9780,6 +9780,294 @@ for expected in remaining_outer_subquery_errors:
         if payload.get(field) != expected.get(field):
             raise SystemExit(f"live remaining outer IN subquery mismatch for {expected['case']} field {field}")
 print(f"live-reference-errors: {len(remaining_outer_subquery_errors)} remaining outer IN subquery types match message and position")
+scalar_cursor_errors = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_in_cursor_scalar_errors_oracle.jsonl"), encoding="utf-8")]
+for expected in scalar_cursor_errors:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"live scalar IN cursor error mismatch for {expected['case']} field {field}")
+print(f"live-reference-errors: {len(scalar_cursor_errors)} scalar IN cursor errors match message and position")
+projection_cursor_errors = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_in_cursor_projection_errors_oracle.jsonl"), encoding="utf-8")]
+for expected in projection_cursor_errors:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"live scalar SELECT cursor error mismatch for {expected['case']} field {field}")
+print(f"live-reference-errors: {len(projection_cursor_errors)} SELECT scalar cursor errors match message and position")
+temporal_cast_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_temporal_cast_comparison_oracle.jsonl"), encoding="utf-8")]
+for expected in temporal_cast_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["sql"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected["response"].get(field):
+            raise SystemExit(f"live temporal cast comparison mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x['response'] for x in temporal_cast_captures)} temporal cast queries and {sum('error' in x['response'] for x in temporal_cast_captures)} errors match captured columns, values, count, and errors")
+numeric_string_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_numeric_string_comparison_oracle.jsonl"), encoding="utf-8")]
+for expected in numeric_string_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"live numeric/string comparison mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in numeric_string_captures)} numeric/string comparison queries and {sum('error' in x for x in numeric_string_captures)} errors match captured columns, values, count, and errors")
+abs_text_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_abs_text_oracle.jsonl"), encoding="utf-8")]
+for expected in abs_text_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"live ABS text conversion mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in abs_text_captures)} ABS text queries and {sum('error' in x for x in abs_text_captures)} errors match captured columns, values, count, and errors")
+sqrt_text_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_sqrt_text_oracle.jsonl"), encoding="utf-8")]
+for expected in sqrt_text_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"live SQRT text conversion mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in sqrt_text_captures)} SQRT text queries and {sum('error' in x for x in sqrt_text_captures)} errors match captured columns, values, count, and errors")
+round_sign_text_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_round_sign_text_oracle.jsonl"), encoding="utf-8")]
+for expected in round_sign_text_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"live ROUND/SIGN text conversion mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in round_sign_text_captures)} ROUND/SIGN text queries and {sum('error' in x for x in round_sign_text_captures)} errors match captured columns, values, count, and errors")
+floor_ceil_text_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_floor_ceil_text_oracle.jsonl"), encoding="utf-8")]
+for expected in floor_ceil_text_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"live FLOOR/CEIL text conversion mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in floor_ceil_text_captures)} FLOOR/CEIL text queries and {sum('error' in x for x in floor_ceil_text_captures)} errors match captured columns, values, count, and errors")
+sin_cos_tan_text_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_sin_cos_tan_text_oracle.jsonl"), encoding="utf-8")]
+for expected in sin_cos_tan_text_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"live SIN/COS/TAN text conversion mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in sin_cos_tan_text_captures)} SIN/COS/TAN text queries and {sum('error' in x for x in sin_cos_tan_text_captures)} errors match captured columns, values, count, and errors")
+inverse_trig_text_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_inverse_trig_text_oracle.jsonl"), encoding="utf-8")]
+for expected in inverse_trig_text_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"live inverse trig text conversion mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in inverse_trig_text_captures)} inverse trig text queries and {sum('error' in x for x in inverse_trig_text_captures)} errors match captured columns, values, count, and errors")
+angle_trig_text_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_angle_trig_text_oracle.jsonl"), encoding="utf-8")]
+for expected in angle_trig_text_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"DEGREES/RADIANS/COT text conversion mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in angle_trig_text_captures)} DEGREES/RADIANS/COT text queries and {sum('error' in x for x in angle_trig_text_captures)} errors match captured columns, values, count, and errors")
+atan2_text_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_atan2_text_oracle.jsonl"), encoding="utf-8")]
+for expected in atan2_text_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"ATAN2 text conversion mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in atan2_text_captures)} ATAN2 text queries and {sum('error' in x for x in atan2_text_captures)} errors match captured columns, values, count, and errors")
+power_text_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_power_text_oracle.jsonl"), encoding="utf-8")]
+for expected in power_text_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"POWER text conversion mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in power_text_captures)} POWER text queries and {sum('error' in x for x in power_text_captures)} errors match captured columns, values, count, and errors")
+market_numeric_text_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_market_numeric_text_oracle.jsonl"), encoding="utf-8")]
+for expected in market_numeric_text_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"market numeric text conversion mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in market_numeric_text_captures)} market numeric text queries and {sum('error' in x for x in market_numeric_text_captures)} errors match captured columns, values, count, and errors")
+weighted_numeric_text_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "weighted_numeric_text_oracle.jsonl"), encoding="utf-8")]
+for expected in weighted_numeric_text_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"weighted numeric text mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in weighted_numeric_text_captures)} VWAP/weighted aggregate text queries and {sum('error' in x for x in weighted_numeric_text_captures)} errors match captured columns, values, count, and errors")
+aggregate_literal_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "aggregate_numeric_literals_oracle.jsonl"), encoding="utf-8")]
+for expected in aggregate_literal_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"numeric aggregate literal mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in aggregate_literal_captures)} numeric aggregate literal queries and {sum('error' in x for x in aggregate_literal_captures)} errors match captured columns, values, count, and errors")
+aggregate_expression_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "aggregate_numeric_expressions_oracle.jsonl"), encoding="utf-8")]
+for expected in aggregate_expression_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"numeric aggregate expression mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in aggregate_expression_captures)} numeric aggregate expression queries and {sum('error' in x for x in aggregate_expression_captures)} errors match captured columns, values, count, and errors")
+aggregate_special_expression_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "aggregate_special_expressions_oracle.jsonl"), encoding="utf-8")]
+for expected in aggregate_special_expression_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position", "errorPos"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"special aggregate expression mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in aggregate_special_expression_captures)} specialized aggregate expression queries and {sum('error' in x for x in aggregate_special_expression_captures)} errors match captured columns, values, count, and errors")
+aggregate_distinct_h2_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H2"], "aggregate_distinct_grouping_oracle.jsonl"), encoding="utf-8")]
+for expected in aggregate_distinct_h2_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position", "errorPos"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"H2 distinct aggregate grouping mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in aggregate_distinct_h2_captures)} H2 distinct aggregate grouping queries and {sum('error' in x for x in aggregate_distinct_h2_captures)} errors match captured columns, values, count, and errors")
+grouped_scalar_projection_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H2"], "grouped_scalar_projections_oracle.jsonl"), encoding="utf-8")]
+for expected in grouped_scalar_projection_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position", "errorPos"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"grouped scalar projection mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in grouped_scalar_projection_captures)} grouped scalar projections and {sum('error' in x for x in grouped_scalar_projection_captures)} errors match captured columns, values, count, and errors")
+extended_grouped_scalar_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H2"], "grouped_scalar_projections_extended_oracle.jsonl"), encoding="utf-8")]
+for expected in extended_grouped_scalar_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position", "errorPos"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"extended grouped scalar projection mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in extended_grouped_scalar_captures)} extended grouped scalar projections and {sum('error' in x for x in extended_grouped_scalar_captures)} errors match captured columns, values, count, and errors")
+switch_nested_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "switch_nested_oracle.jsonl"), encoding="utf-8")]
+for expected in switch_nested_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position", "errorPos"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"nested switch mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in switch_nested_captures)} nested switch results and {sum('error' in x for x in switch_nested_captures)} errors match captured columns, values, count, and errors")
+case_scalar_coercion_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "case_scalar_coercions_oracle.jsonl"), encoding="utf-8")]
+for expected in case_scalar_coercion_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position", "errorPos"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"CASE scalar coercion mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in case_scalar_coercion_captures)} CASE scalar coercion results and {sum('error' in x for x in case_scalar_coercion_captures)} errors match captured columns, values, count, and errors")
+log_exp_text_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_log_exp_text_oracle.jsonl"), encoding="utf-8")]
+for expected in log_exp_text_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"LN/LOG/EXP text conversion mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in log_exp_text_captures)} LN/LOG/EXP text queries and {sum('error' in x for x in log_exp_text_captures)} errors match captured columns, values, count, and errors")
 limit0_subquery_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_in_subquery_limit0_oracle.jsonl"), encoding="utf-8")]
 for expected in limit0_subquery_captures:
     url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})

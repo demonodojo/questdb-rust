@@ -1,0 +1,22 @@
+{"case":"vwap_first_text_error","query":"SELECT vwap(note, tag) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"vwap_second_text_error","query":"SELECT vwap(reading, tag) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"vwap_first_varchar_error","query":"SELECT vwap(tag, reading) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"weighted_avg_first_text_error","query":"SELECT weighted_avg(note, tag) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"weighted_avg_second_text_error","query":"SELECT weighted_avg(reading, tag) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"weighted_avg_first_varchar_error","query":"SELECT weighted_avg(tag, reading) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"weighted_stddev_first_text_error","query":"SELECT weighted_stddev(note, tag) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"weighted_stddev_second_text_error","query":"SELECT weighted_stddev(reading, tag) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"weighted_stddev_first_varchar_error","query":"SELECT weighted_stddev(tag, reading) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"weighted_stddev_rel_first_text_error","query":"SELECT weighted_stddev_rel(note, tag) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"weighted_stddev_rel_second_text_error","query":"SELECT weighted_stddev_rel(reading, tag) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"weighted_stddev_rel_first_varchar_error","query":"SELECT weighted_stddev_rel(tag, reading) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"weighted_stddev_freq_first_text_error","query":"SELECT weighted_stddev_freq(note, tag) FROM sensors","error":"inconvertible value: `alpha` [STRING -> DOUBLE]","position":0}
+{"case":"weighted_stddev_freq_second_text_error","query":"SELECT weighted_stddev_freq(reading, tag) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"weighted_stddev_freq_first_varchar_error","query":"SELECT weighted_stddev_freq(tag, reading) FROM sensors","error":"inconvertible value: `v1` [VARCHAR -> DOUBLE]","position":0}
+{"case":"nonfinite_vwap","query":"SELECT vwap('NaN','2') FROM sensors LIMIT 1","columns":[{"name":"vwap('NaN', '2')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[null]],"count":1}
+{"case":"nonfinite_weighted_avg","query":"SELECT weighted_avg('Infinity','2') FROM sensors LIMIT 1","columns":[{"name":"weighted_avg('Infinity', '2')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[null]],"count":1}
+{"case":"nonfinite_weighted_stddev","query":"SELECT weighted_stddev('NaN','2') FROM sensors LIMIT 1","columns":[{"name":"weighted_stddev('NaN', '2')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[null]],"count":1}
+{"case":"nonfinite_weighted_stddev_rel","query":"SELECT weighted_stddev_rel('2','Infinity') FROM sensors LIMIT 1","columns":[{"name":"weighted_stddev_rel('2', 'Infinity')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[null]],"count":1}
+{"case":"nonfinite_weighted_stddev_freq","query":"SELECT weighted_stddev_freq('2','NaN') FROM sensors LIMIT 1","columns":[{"name":"weighted_stddev_freq('2', 'NaN')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[null]],"count":1}
+{"case":"negative_frequency_weight","query":"SELECT weighted_stddev_freq('2','-1') FROM sensors LIMIT 1","columns":[{"name":"weighted_stddev_freq('2', '-1')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[null]],"count":1}
+{"case":"fractional_frequency_weight","query":"SELECT weighted_stddev_freq('2','1.5') FROM sensors LIMIT 1","columns":[{"name":"weighted_stddev_freq('2', '1.5')","type":"DOUBLE"}],"timestamp":-1,"dataset":[[0.0]],"count":1}
