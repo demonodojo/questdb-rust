@@ -35,6 +35,8 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryResult {
     pub columns: Vec<String>,
+    pub column_types: Vec<i32>,
+    pub timestamp_index: i32,
     pub rows: Vec<Vec<Scalar>>,
 }
 
@@ -1860,7 +1862,20 @@ pub fn execute_on(table: &Table, query: &Query) -> Result<QueryResult, Error> {
             .collect();
         rows.push(values);
     }
-    Ok(QueryResult { columns, rows })
+    let column_types = projection
+        .iter()
+        .map(|index| table.meta.columns[*index].tag)
+        .collect();
+    let timestamp_index = projection
+        .iter()
+        .position(|index| *index as i32 == table.meta.timestamp_index)
+        .map_or(-1, |index| index as i32);
+    Ok(QueryResult {
+        columns,
+        column_types,
+        timestamp_index,
+        rows,
+    })
 }
 
 fn execute_projection(table: &Table, query: &Query, items: &[Proj]) -> Result<QueryResult, Error> {
@@ -2099,7 +2114,22 @@ fn execute_projection(table: &Table, query: &Query, items: &[Proj]) -> Result<Qu
         }
         rows.push(values);
     }
-    Ok(QueryResult { columns, rows })
+    let column_types = resolved.iter().map(ResolvedProj::expr_tag).collect();
+    let timestamp_index = items
+        .iter()
+        .position(|item| match item {
+            Proj::Column(name) => table
+                .column_index(name)
+                .is_some_and(|index| index as i32 == table.meta.timestamp_index),
+            _ => false,
+        })
+        .map_or(-1, |index| index as i32);
+    Ok(QueryResult {
+        columns,
+        column_types,
+        timestamp_index,
+        rows,
+    })
 }
 
 enum OrderKey {
@@ -11157,19 +11187,13 @@ fn coalesce_promote(previous: i32, next: i32) -> Result<i32, Error> {
         return Ok(qdb_types::TAG_STRING);
     }
     if coalesce_numeric(previous) && coalesce_numeric(next) {
-        if previous == qdb_types::TAG_DOUBLE || next == qdb_types::TAG_DOUBLE {
-            return Ok(qdb_types::TAG_DOUBLE);
-        }
-        if previous == qdb_types::TAG_FLOAT || next == qdb_types::TAG_FLOAT {
-            return Ok(qdb_types::TAG_FLOAT);
-        }
-        if previous == qdb_types::TAG_LONG || next == qdb_types::TAG_LONG {
-            return Ok(qdb_types::TAG_LONG);
-        }
-        if previous == qdb_types::TAG_INT || next == qdb_types::TAG_INT {
-            return Ok(qdb_types::TAG_INT);
-        }
-        return Ok(previous);
+        // typeEscalationMap widens to the wider of the two, in either order: BYTE/SHORT/INT/
+        // LONG/FLOAT/DOUBLE. Picking the widest one matters for BYTE + SHORT.
+        return Ok(if numeric_rank(previous) >= numeric_rank(next) {
+            previous
+        } else {
+            next
+        });
     }
     Err(Error::new(format!(
         "inconvertible types: {} -> {} [from={}, to={}]",
@@ -11185,6 +11209,17 @@ fn coalesce_text(tag: i32) -> bool {
         tag,
         qdb_types::TAG_STRING | qdb_types::TAG_SYMBOL | qdb_types::TAG_VARCHAR
     )
+}
+
+fn numeric_rank(tag: i32) -> u8 {
+    match tag {
+        qdb_types::TAG_BYTE => 1,
+        qdb_types::TAG_SHORT => 2,
+        qdb_types::TAG_INT => 3,
+        qdb_types::TAG_LONG => 4,
+        qdb_types::TAG_FLOAT => 5,
+        _ => 6,
+    }
 }
 
 fn coalesce_numeric(tag: i32) -> bool {
@@ -12350,7 +12385,7 @@ fn resolve_case(
     expr: &crate::parse::CaseExpr,
 ) -> Result<ResolvedProj, Error> {
     let mut arms = Vec::with_capacity(expr.arms.len());
-    let mut result_tags = Vec::new();
+    let mut arm_tags = Vec::new();
     for arm in &expr.arms {
         for name in filter_dependencies(&arm.condition) {
             if table.column_index(&name).is_none() {
@@ -12375,39 +12410,45 @@ fn resolve_case(
         validate_case_condition_types(table, &arm.condition, arm.condition_position)?;
         let (result, tag) = resolve_case_value(table, &arm.result, arm.result_position)?;
         if let Some(tag) = tag {
-            result_tags.push((tag, arm.result_position));
+            arm_tags.push((tag, arm.result_position));
         }
         arms.push(ResolvedCaseArm {
             condition: arm.condition.clone(),
             result,
         });
     }
+    let mut else_tag = None;
     let else_result = if let Some((value, position)) = &expr.else_result {
         let (result, tag) = resolve_case_value(table, value, *position)?;
         if let Some(tag) = tag {
-            result_tags.push((tag, *position));
+            else_tag = Some((tag, *position));
         }
         Some(result)
     } else {
         None
     };
+    // QuestDB rewrites `case when <col> = <constant> ...` into `switch(col, ...)` at parse
+    // time, and the switch seeds the common result type with its ELSE branch before walking
+    // the THEN values. A searched case keeps them in source order and folds the ELSE last.
+    let mut ordered = Vec::with_capacity(arm_tags.len() + 1);
+    if case_resolution_uses_switch_order(expr) {
+        ordered.extend(else_tag);
+        ordered.extend(arm_tags);
+    } else {
+        ordered.extend(arm_tags);
+        ordered.extend(else_tag);
+    }
     let mut result_tag = None;
     let mut result_tag_position = None;
-    for (tag, position) in result_tags {
-        let error_position = if result_tag.is_some()
-            && (matches!(tag, qdb_types::TAG_DATE | qdb_types::TAG_TIMESTAMP)
-                || matches!(
-                    result_tag,
-                    Some(qdb_types::TAG_DATE | qdb_types::TAG_TIMESTAMP)
-                )) {
-            result_tag_position.unwrap_or(position)
-        } else {
-            position
-        };
-        result_tag = Some(merge_case_result_tag(result_tag, tag, error_position)?);
+    for (tag, position) in ordered {
+        result_tag = Some(merge_case_result_tag(result_tag, tag, position)?);
         result_tag_position.get_or_insert(position);
     }
-    let result_tag = result_tag.unwrap_or(qdb_types::TAG_STRING);
+    let result_tag = match result_tag.unwrap_or(qdb_types::TAG_STRING) {
+        // QuestDB folds a SYMBOL arm through CaseCommon but never returns SYMBOL from a CASE.
+        qdb_types::TAG_SYMBOL => qdb_types::TAG_STRING,
+        tag => tag,
+    };
     Ok(ResolvedProj::Case {
         label: label.to_string(),
         arms,
@@ -12416,46 +12457,76 @@ fn resolve_case(
     })
 }
 
-fn merge_case_result_tag(current: Option<i32>, next: i32, position: usize) -> Result<i32, Error> {
+/// The text half of QuestDB's `CaseCommon.typeEscalationMap`, which is not symmetric: the
+/// accumulated type is the pair's first element and the value being folded in the second.
+fn merge_case_text_tag(current: i32, next: i32) -> i32 {
+    use qdb_types::{TAG_CHAR, TAG_STRING, TAG_SYMBOL, TAG_VARCHAR};
+    match (current, next) {
+        (TAG_CHAR, TAG_CHAR) => TAG_CHAR,
+        (TAG_CHAR, TAG_SYMBOL) => TAG_SYMBOL,
+        (TAG_CHAR, TAG_VARCHAR) | (TAG_VARCHAR, TAG_CHAR) => TAG_VARCHAR,
+        (TAG_CHAR, TAG_STRING) | (TAG_STRING, TAG_CHAR) => TAG_STRING,
+        (TAG_STRING, TAG_SYMBOL) | (TAG_SYMBOL, TAG_STRING) => TAG_STRING,
+        (TAG_STRING, TAG_VARCHAR) | (TAG_VARCHAR, TAG_STRING) => TAG_VARCHAR,
+        (TAG_SYMBOL, TAG_VARCHAR) | (TAG_VARCHAR, TAG_SYMBOL) => TAG_VARCHAR,
+        (TAG_SYMBOL, TAG_CHAR) => TAG_STRING,
+        (TAG_STRING, TAG_STRING) | (TAG_SYMBOL, TAG_SYMBOL) => current,
+        (TAG_VARCHAR, TAG_VARCHAR) => TAG_VARCHAR,
+        _ => TAG_STRING,
+    }
+}
+
+fn case_resolution_uses_switch_order(expr: &crate::parse::CaseExpr) -> bool {
+    if expr.simple {
+        return true;
+    }
+    let mut column: Option<&str> = None;
+    for arm in &expr.arms {
+        let crate::parse::Filter::Compare {
+            column: arm_column,
+            op: crate::parse::CmpOp::Eq,
+            literal,
+        } = &arm.condition
+        else {
+            return false;
+        };
+        // QuestDB matches the condition to a CONSTANT node, and `-1` parses as a unary minus
+        // operation rather than a constant, so it keeps the searched-case order.
+        if matches!(literal, Scalar::Long(number) if *number < 0)
+            || matches!(literal, Scalar::Double(number) if *number < 0.0)
+        {
+            return false;
+        }
+        match column {
+            None => column = Some(arm_column.as_str()),
+            Some(previous) if previous == arm_column.as_str() => {}
+            Some(_) => return false,
+        }
+    }
+    true
+}
+
+fn merge_case_result_tag(
+    current: Option<i32>,
+    next: i32,
+    next_position: usize,
+) -> Result<i32, Error> {
     let Some(current) = current else {
         return Ok(next);
     };
     if is_text_tag(current) && is_text_tag(next) {
-        return Ok(if current == qdb_types::TAG_CHAR && next == qdb_types::TAG_CHAR {
-            qdb_types::TAG_CHAR
-        } else if matches!(current, qdb_types::TAG_SYMBOL | qdb_types::TAG_VARCHAR)
-            || matches!(next, qdb_types::TAG_SYMBOL | qdb_types::TAG_VARCHAR)
-        {
-            qdb_types::TAG_VARCHAR
-        } else {
-            qdb_types::TAG_STRING
-        });
+        return Ok(merge_case_text_tag(current, next));
     }
     if coalesce_numeric(current) && coalesce_numeric(next) {
-        return coalesce_promote(current, next).map_err(|error| Error::at(error.message, position));
+        return coalesce_promote(current, next)
+            .map_err(|error| Error::at(error.message, next_position));
     }
     if current == next {
         return Ok(current);
     }
-    if matches!(current, qdb_types::TAG_DATE | qdb_types::TAG_TIMESTAMP)
-        || matches!(next, qdb_types::TAG_DATE | qdb_types::TAG_TIMESTAMP)
-    {
-        return Err(Error::at(
-            format!(
-                "inconvertible types: {} -> {} [from={}, to={}]",
-                qdb_types::type_name(current),
-                qdb_types::type_name(next),
-                qdb_types::type_name(current),
-                qdb_types::type_name(next)
-            ),
-            position,
-        ));
-    }
-    let (from, to) = if current == qdb_types::TAG_BOOLEAN || next == qdb_types::TAG_BOOLEAN {
-        (current, next)
-    } else {
-        (next, current)
-    };
+    // CaseCommon.getCommonType reports the value it is folding in first and the type
+    // accumulated so far as the target, always at the value's own position.
+    let (from, to) = (next, current);
     Err(Error::at(
         format!(
             "inconvertible types: {} -> {} [from={}, to={}]",
@@ -12464,7 +12535,7 @@ fn merge_case_result_tag(current: Option<i32>, next: i32, position: usize) -> Re
             qdb_types::type_name(from),
             qdb_types::type_name(to)
         ),
-        position,
+        next_position,
     ))
 }
 
@@ -12529,11 +12600,6 @@ fn resolve_case_value(
                 |offset| Error::at(error.message.clone(), offset),
             )
         })?
-    };
-    let tag = if tag == qdb_types::TAG_SYMBOL {
-        qdb_types::TAG_VARCHAR
-    } else {
-        tag
     };
     Ok((
         ResolvedCaseValue::Operand(value.clone()),
@@ -12698,6 +12764,18 @@ fn switch_scalar_name(value: &Scalar) -> &'static str {
     }
 }
 
+/// The value a CASE yields when no branch matches and there is no ELSE. QuestDB still routes it
+/// through the result type, so the narrow integer types and BOOLEAN print their zero value.
+fn case_missing_branch(result_tag: i32) -> Scalar {
+    match result_tag {
+        qdb_types::TAG_BOOLEAN => Scalar::Boolean(false),
+        qdb_types::TAG_BYTE => Scalar::Byte(0),
+        qdb_types::TAG_SHORT => Scalar::Short(0),
+        qdb_types::TAG_CHAR => Scalar::Char(0),
+        _ => Scalar::Null,
+    }
+}
+
 fn eval_case_value(
     table: &Table,
     row: usize,
@@ -12711,7 +12789,21 @@ fn eval_case_value(
     };
     match (value, result_tag) {
         (Scalar::Null, qdb_types::TAG_BOOLEAN) => Scalar::Boolean(false),
-        (Scalar::Null, qdb_types::TAG_CHAR) => Scalar::Text(String::new()),
+        (Scalar::Null, qdb_types::TAG_CHAR) => Scalar::Char(0),
+        // NullConstant.getByte()/getShort() answer 0 where the wider types answer their own
+        // null sentinel, so a NULL branch prints as 0 in a BYTE or SHORT CASE.
+        (Scalar::Null, qdb_types::TAG_BYTE) => Scalar::Byte(0),
+        (Scalar::Null, qdb_types::TAG_SHORT) => Scalar::Short(0),
+        (
+            Scalar::Char(0),
+            qdb_types::TAG_STRING | qdb_types::TAG_VARCHAR | qdb_types::TAG_SYMBOL,
+        ) => Scalar::Null,
+        (Scalar::Text(text), qdb_types::TAG_CHAR) => {
+            Scalar::Char(text.chars().next().map_or(0, |unit| unit as u16))
+        }
+        (Scalar::Long(value), qdb_types::TAG_INT) => Scalar::Int(value as i32),
+        (Scalar::Long(value), qdb_types::TAG_BYTE) => Scalar::Byte(value as i8),
+        (Scalar::Long(value), qdb_types::TAG_SHORT) => Scalar::Short(value as i16),
         (Scalar::Byte(value), qdb_types::TAG_SHORT) => Scalar::Short(i16::from(value)),
         (Scalar::Byte(value), qdb_types::TAG_INT) => Scalar::Int(i32::from(value)),
         (Scalar::Short(value), qdb_types::TAG_INT) => Scalar::Int(i32::from(value)),
@@ -16414,13 +16506,7 @@ fn eval_resolved(table: &Table, row: usize, item: &ResolvedProj) -> Scalar {
                 }
             }
             else_result.as_ref().map_or_else(
-                || {
-                    if *result_tag == qdb_types::TAG_CHAR {
-                        Scalar::Text(String::new())
-                    } else {
-                        Scalar::Null
-                    }
-                },
+                || case_missing_branch(*result_tag),
                 |value| eval_case_value(table, row, value, *result_tag),
             )
         }
@@ -17889,6 +17975,7 @@ fn execute_aggregate(
         }
         error
     })?;
+    let result_tag = aggregate_order_tag(&input);
     let mut accumulator = start_accumulator(aggregate, &input);
     let mut row_ids = vec![0];
     if let Some(limit) = query.limit {
@@ -17900,6 +17987,8 @@ fn execute_aggregate(
     if row_ids.is_empty() {
         return Ok(QueryResult {
             columns: vec![aggregate.label.clone()],
+            column_types: vec![result_tag],
+            timestamp_index: -1,
             rows: Vec::new(),
         });
     }
@@ -17924,6 +18013,8 @@ fn execute_aggregate(
     };
     Ok(QueryResult {
         columns: vec![aggregate.label.clone()],
+        column_types: vec![result_tag],
+        timestamp_index: -1,
         rows,
     })
 }
@@ -17941,7 +18032,6 @@ fn execute_group(
     let mut group_operands = Vec::with_capacity(group_exprs.len());
     let mut group_tags = Vec::with_capacity(group_exprs.len());
     for expression in group_exprs {
-        let operand = parse_filter_operand(&expression.source, expression.position)?;
         let selected_projection_position = grouped.and_then(|selection| {
             selection
                 .keys
@@ -17949,6 +18039,10 @@ fn execute_group(
                 .find(|key| key.source.eq_ignore_ascii_case(&expression.source))
                 .map(|key| key.position)
         });
+        let operand = parse_filter_operand(
+            &expression.source,
+            selected_projection_position.unwrap_or(expression.position),
+        )?;
         let tag = select_operand_tag(table, &operand).map_err(|error| {
             if let Some(name) = error
                 .message
@@ -18067,6 +18161,13 @@ fn execute_group(
         value_tags.push(aggregate_order_tag(&input));
         inputs.push(input);
     }
+    let output_tags = grouped_output_tags(
+        grouped,
+        &group_tags,
+        &selected_key_groups,
+        &execution_aggregates,
+        &value_tags,
+    );
     if query
         .limit
         .is_some_and(|limit| limit.lo == 0 && limit.hi == 0)
@@ -18084,6 +18185,8 @@ fn execute_group(
         };
         return Ok(QueryResult {
             columns,
+            column_types: output_tags,
+            timestamp_index: -1,
             rows: Vec::new(),
         });
     }
@@ -18214,7 +18317,39 @@ fn execute_group(
             rows.push(vec![accumulator_value(&accumulators[0])?]);
         }
     }
-    Ok(QueryResult { columns, rows })
+    Ok(QueryResult {
+        columns,
+        column_types: output_tags,
+        timestamp_index: -1,
+        rows,
+    })
+}
+
+fn grouped_output_tags(
+    grouped: Option<&GroupedSelect>,
+    group_tags: &[i32],
+    selected_key_groups: &[usize],
+    aggregates: &[AggregateExpr],
+    aggregate_tags: &[i32],
+) -> Vec<i32> {
+    let Some(grouped) = grouped else {
+        return aggregate_tags.first().copied().into_iter().collect();
+    };
+    grouped
+        .select_order
+        .iter()
+        .map(|item| match item {
+            GroupedSelectItem::Key(index) => group_tags[selected_key_groups[*index]],
+            GroupedSelectItem::Aggregate(index) => {
+                let label = &grouped.aggregates[*index].label;
+                let aggregate_index = aggregates
+                    .iter()
+                    .position(|aggregate| aggregate.label.eq_ignore_ascii_case(label))
+                    .expect("selected aggregate exists in execution plan");
+                aggregate_tags[aggregate_index]
+            }
+        })
+        .collect()
 }
 
 fn execute_group_keys(
@@ -18959,8 +19094,14 @@ fn execute_group_key_items(
         .is_some_and(|limit| limit.lo == 0 && limit.hi == 0)
     {
         let columns = selected.iter().map(|column| column.label.clone()).collect();
+        let column_types = selected
+            .iter()
+            .map(|column| select_operand_tag(table, &column.operand))
+            .collect::<Result<Vec<_>, _>>()?;
         return Ok(QueryResult {
             columns,
+            column_types,
+            timestamp_index: -1,
             rows: Vec::new(),
         });
     }
@@ -19054,7 +19195,12 @@ fn execute_group_key_items(
         .into_iter()
         .map(|row| projected_groups[row].clone())
         .collect();
-    Ok(QueryResult { columns, rows })
+    Ok(QueryResult {
+        columns,
+        column_types: projection_tags,
+        timestamp_index: -1,
+        rows,
+    })
 }
 
 fn nested_text_function_error_position(
@@ -54015,72 +54161,530 @@ mod tests {
     }
 
     #[test]
-    fn case_boolean_symbol_char_results_match_questdb() {
+    fn case_result_type_paths_match_captured_exec() {
+        // Full matrix in tests/fixtures/h1/case_result_type_paths_oracle.jsonl. QuestDB rewrites
+        // `case when <col> = <constant> ...` into `switch(...)` while compiling, and the switch
+        // seeds the common result type with its ELSE branch before folding the THEN values. A
+        // searched case with any other condition folds the THEN values in source order and the
+        // ELSE last. Both paths report `<value> -> <accumulated>` at the value's own position.
         let sensors = root();
+        for (sql, message, position) in [
+            ("SELECT CASE WHEN id = 1 THEN id ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> BOOLEAN [from=LONG, to=BOOLEAN]",
+             29),
+            ("SELECT CASE WHEN id = 1 THEN id ELSE ts END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> TIMESTAMP [from=LONG, to=TIMESTAMP]",
+             29),
+            ("SELECT CASE WHEN id = 1 THEN id ELSE day END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> DATE [from=LONG, to=DATE]",
+             29),
+            ("SELECT CASE WHEN id = 1 THEN id ELSE ch END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> CHAR [from=LONG, to=CHAR]",
+             29),
+            ("SELECT CASE WHEN id = 1 THEN id ELSE tag END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> VARCHAR [from=LONG, to=VARCHAR]",
+             29),
+            ("SELECT CASE WHEN id = 1 THEN id ELSE location END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> SYMBOL [from=LONG, to=SYMBOL]",
+             29),
+            ("SELECT CASE WHEN id = 1 THEN id ELSE note END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> STRING [from=LONG, to=STRING]",
+             29),
+            ("SELECT CASE WHEN id = 1 THEN flags ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: INT -> BOOLEAN [from=INT, to=BOOLEAN]",
+             29),
+            ("SELECT CASE WHEN id = 1 THEN flags ELSE ts END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: INT -> TIMESTAMP [from=INT, to=TIMESTAMP]",
+             29),
+            ("SELECT CASE WHEN id = 1 THEN flags ELSE day END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: INT -> DATE [from=INT, to=DATE]",
+             29),
+            ("SELECT CASE WHEN id > 1 THEN id ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> LONG [from=BOOLEAN, to=LONG]",
+             37),
+            ("SELECT CASE WHEN id > 1 THEN id ELSE ts END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: TIMESTAMP -> LONG [from=TIMESTAMP, to=LONG]",
+             37),
+            ("SELECT CASE WHEN id > 1 THEN id ELSE day END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: DATE -> LONG [from=DATE, to=LONG]",
+             37),
+            ("SELECT CASE WHEN id > 1 THEN id ELSE ch END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: CHAR -> LONG [from=CHAR, to=LONG]",
+             37),
+            ("SELECT CASE WHEN id > 1 THEN id ELSE tag END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: VARCHAR -> LONG [from=VARCHAR, to=LONG]",
+             37),
+            ("SELECT CASE WHEN id > 1 THEN id ELSE location END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: SYMBOL -> LONG [from=SYMBOL, to=LONG]",
+             37),
+            ("SELECT CASE WHEN id > 1 THEN id ELSE note END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: STRING -> LONG [from=STRING, to=LONG]",
+             37),
+            ("SELECT CASE WHEN id > 1 THEN flags ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> INT [from=BOOLEAN, to=INT]",
+             40),
+            ("SELECT CASE WHEN id > 1 THEN flags ELSE ts END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: TIMESTAMP -> INT [from=TIMESTAMP, to=INT]",
+             40),
+            ("SELECT CASE WHEN id > 1 THEN flags ELSE day END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: DATE -> INT [from=DATE, to=INT]",
+             40),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN ok ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> LONG [from=BOOLEAN, to=LONG]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN ts ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: TIMESTAMP -> LONG [from=TIMESTAMP, to=LONG]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN day ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: DATE -> LONG [from=DATE, to=LONG]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN ch ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: CHAR -> LONG [from=CHAR, to=LONG]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN tag ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: VARCHAR -> LONG [from=VARCHAR, to=LONG]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN location ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: SYMBOL -> LONG [from=SYMBOL, to=LONG]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN note ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: STRING -> LONG [from=STRING, to=LONG]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN flags WHEN id = 2 THEN ok ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> INT [from=BOOLEAN, to=INT]",
+             52),
+            ("SELECT CASE WHEN id = 1 THEN flags WHEN id = 2 THEN ts ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: TIMESTAMP -> INT [from=TIMESTAMP, to=INT]",
+             52),
+            ("SELECT CASE WHEN id = 1 THEN flags WHEN id = 2 THEN day ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: DATE -> INT [from=DATE, to=INT]",
+             52),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN id ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> LONG [from=BOOLEAN, to=LONG]",
+             57),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN flags ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> LONG [from=BOOLEAN, to=LONG]",
+             60),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN b ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> LONG [from=BOOLEAN, to=LONG]",
+             56),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN 1.5 ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> DOUBLE [from=BOOLEAN, to=DOUBLE]",
+             58),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN null ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> LONG [from=BOOLEAN, to=LONG]",
+             59),
+            ("SELECT CASE WHEN id > 1 THEN flags WHEN id > 2 THEN flags ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> INT [from=BOOLEAN, to=INT]",
+             63),
+            ("SELECT CASE WHEN id > 1 THEN flags WHEN id > 2 THEN b ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> INT [from=BOOLEAN, to=INT]",
+             59),
+            ("SELECT CASE WHEN id > 1 THEN flags WHEN id > 2 THEN ch ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: CHAR -> INT [from=CHAR, to=INT]",
+             52),
+            ("SELECT CASE WHEN id > 1 THEN flags WHEN id > 2 THEN tag ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: VARCHAR -> INT [from=VARCHAR, to=INT]",
+             52),
+            ("SELECT CASE WHEN id > 1 THEN flags WHEN id > 2 THEN location ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: SYMBOL -> INT [from=SYMBOL, to=INT]",
+             52),
+            ("SELECT CASE WHEN id = 1 THEN flags WHEN id = 2 THEN note END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: STRING -> INT [from=STRING, to=INT]",
+             52),
+            ("SELECT CASE WHEN id = 1 THEN b WHEN id = 2 THEN ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> BYTE [from=BOOLEAN, to=BYTE]",
+             48),
+            ("SELECT CASE WHEN id = 1 THEN b WHEN id = 2 THEN ts END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: TIMESTAMP -> BYTE [from=TIMESTAMP, to=BYTE]",
+             48),
+            ("SELECT CASE WHEN id = 1 THEN b WHEN id = 2 THEN day END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: DATE -> BYTE [from=DATE, to=BYTE]",
+             48),
+            ("SELECT CASE WHEN id = 1 THEN b WHEN id = 2 THEN ch END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: CHAR -> BYTE [from=CHAR, to=BYTE]",
+             48),
+            ("SELECT CASE WHEN id = 1 THEN b WHEN id = 2 THEN tag END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: VARCHAR -> BYTE [from=VARCHAR, to=BYTE]",
+             48),
+            ("SELECT CASE WHEN id = 1 THEN b WHEN id = 2 THEN location END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: SYMBOL -> BYTE [from=SYMBOL, to=BYTE]",
+             48),
+            ("SELECT CASE WHEN id = 1 THEN b WHEN id = 2 THEN note END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: STRING -> BYTE [from=STRING, to=BYTE]",
+             48),
+            ("SELECT CASE WHEN id = 1 THEN ok WHEN id = 2 THEN id END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> BOOLEAN [from=LONG, to=BOOLEAN]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN ok WHEN id = 2 THEN flags END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: INT -> BOOLEAN [from=INT, to=BOOLEAN]",
+             49),
+            ("SELECT CASE WHEN id > 1 THEN ok WHEN id > 2 THEN b END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BYTE -> BOOLEAN [from=BYTE, to=BOOLEAN]",
+             49),
+            ("SELECT CASE WHEN id > 1 THEN ok WHEN id > 2 THEN ts END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: TIMESTAMP -> BOOLEAN [from=TIMESTAMP, to=BOOLEAN]",
+             49),
+            ("SELECT CASE WHEN id > 1 THEN ok WHEN id > 2 THEN day END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: DATE -> BOOLEAN [from=DATE, to=BOOLEAN]",
+             49),
+            ("SELECT CASE WHEN id > 1 THEN ok WHEN id > 2 THEN ch END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: CHAR -> BOOLEAN [from=CHAR, to=BOOLEAN]",
+             49),
+            ("SELECT CASE WHEN id > 1 THEN ok WHEN id > 2 THEN tag END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: VARCHAR -> BOOLEAN [from=VARCHAR, to=BOOLEAN]",
+             49),
+            ("SELECT CASE WHEN id > 1 THEN ok WHEN id > 2 THEN location END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: SYMBOL -> BOOLEAN [from=SYMBOL, to=BOOLEAN]",
+             49),
+            ("SELECT CASE WHEN id > 1 THEN ok WHEN id > 2 THEN note END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: STRING -> BOOLEAN [from=STRING, to=BOOLEAN]",
+             49),
+            ("SELECT CASE WHEN id > 1 THEN ok WHEN id > 2 THEN 1.5 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: DOUBLE -> BOOLEAN [from=DOUBLE, to=BOOLEAN]",
+             49),
+            ("SELECT CASE WHEN id > 1 THEN ts WHEN id > 2 THEN id END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> TIMESTAMP [from=LONG, to=TIMESTAMP]",
+             49),
+            ("SELECT CASE WHEN id > 1 THEN ts WHEN id > 2 THEN flags END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: INT -> TIMESTAMP [from=INT, to=TIMESTAMP]",
+             49),
+            ("SELECT CASE id WHEN 1 THEN id ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> BOOLEAN [from=LONG, to=BOOLEAN]",
+             27),
+            ("SELECT CASE id WHEN 1 THEN id ELSE ts END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> TIMESTAMP [from=LONG, to=TIMESTAMP]",
+             27),
+            ("SELECT CASE id WHEN 1 THEN id ELSE day END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> DATE [from=LONG, to=DATE]",
+             27),
+            ("SELECT CASE id WHEN 1 THEN id ELSE ch END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> CHAR [from=LONG, to=CHAR]",
+             27),
+            ("SELECT CASE id WHEN 1 THEN id ELSE tag END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> VARCHAR [from=LONG, to=VARCHAR]",
+             27),
+            ("SELECT CASE id WHEN 1 THEN id ELSE location END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> SYMBOL [from=LONG, to=SYMBOL]",
+             27),
+            ("SELECT CASE id WHEN 1 THEN id ELSE note END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> STRING [from=LONG, to=STRING]",
+             27),
+            ("SELECT CASE id WHEN 1 THEN flags ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: INT -> BOOLEAN [from=INT, to=BOOLEAN]",
+             27),
+            ("SELECT CASE id WHEN 1 THEN flags ELSE ts END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: INT -> TIMESTAMP [from=INT, to=TIMESTAMP]",
+             27),
+            ("SELECT CASE id WHEN 1 THEN flags ELSE day END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: INT -> DATE [from=INT, to=DATE]",
+             27),
+            ("SELECT CASE WHEN id = 1 THEN ok WHEN id > 2 THEN ok ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: INT -> BOOLEAN [from=INT, to=BOOLEAN]",
+             57),
+            ("SELECT CASE WHEN id = 1 THEN ok WHEN id > 2 THEN true ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: INT -> BOOLEAN [from=INT, to=BOOLEAN]",
+             59),
+            ("SELECT CASE WHEN id = 1 THEN ts WHEN id > 2 THEN b ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BYTE -> TIMESTAMP [from=BYTE, to=TIMESTAMP]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN ts WHEN id > 2 THEN ok ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> TIMESTAMP [from=BOOLEAN, to=TIMESTAMP]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN ts WHEN id > 2 THEN ts ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: INT -> TIMESTAMP [from=INT, to=TIMESTAMP]",
+             57),
+            ("SELECT CASE WHEN id = 1 THEN ts WHEN id > 2 THEN day ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: DATE -> TIMESTAMP [from=DATE, to=TIMESTAMP]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN ts WHEN id > 2 THEN ch ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: CHAR -> TIMESTAMP [from=CHAR, to=TIMESTAMP]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN ts WHEN id > 2 THEN tag ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: VARCHAR -> TIMESTAMP [from=VARCHAR, to=TIMESTAMP]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN ts WHEN id > 2 THEN location ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: SYMBOL -> TIMESTAMP [from=SYMBOL, to=TIMESTAMP]",
+             49),
+            ("SELECT CASE WHEN id = 1 THEN ts WHEN id > 2 THEN note ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: STRING -> TIMESTAMP [from=STRING, to=TIMESTAMP]",
+             49),
+            ("SELECT CASE WHEN id IS NULL THEN ok ELSE 'x' END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> CHAR [from=BOOLEAN, to=CHAR]",
+             33),
+            ("SELECT CASE WHEN id IS NULL THEN 'x' ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: CHAR -> BOOLEAN [from=CHAR, to=BOOLEAN]",
+             33),
+            ("SELECT CASE WHEN id IS NULL THEN id ELSE ch END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> CHAR [from=LONG, to=CHAR]",
+             33),
+            ("SELECT CASE WHEN id IS NULL THEN 1 ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: INT -> BOOLEAN [from=INT, to=BOOLEAN]",
+             33),
+            ("SELECT CASE WHEN id = NULL THEN ok ELSE 'x' END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> CHAR [from=BOOLEAN, to=CHAR]",
+             32),
+            ("SELECT CASE WHEN id = NULL THEN 'x' ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: CHAR -> BOOLEAN [from=CHAR, to=BOOLEAN]",
+             32),
+            ("SELECT CASE WHEN id = NULL THEN id ELSE ch END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: LONG -> CHAR [from=LONG, to=CHAR]",
+             32),
+            ("SELECT CASE WHEN id = NULL THEN 1 ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: INT -> BOOLEAN [from=INT, to=BOOLEAN]",
+             32),
+            ("SELECT CASE WHEN id = note THEN ok ELSE 'x' END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: CHAR -> BOOLEAN [from=CHAR, to=BOOLEAN]",
+             40),
+            ("SELECT CASE WHEN id = note THEN 'x' ELSE ok END AS k, count() FROM sensors GROUP BY k",
+             "inconvertible types: BOOLEAN -> CHAR [from=BOOLEAN, to=CHAR]",
+             41),
+        ] {
+            let error = execute(&sensors, sql).unwrap_err();
+            assert_eq!(error.message, message, "{sql}");
+            assert_eq!(error.position, Some(position), "{sql}");
+        }
         for (sql, expected, expected_tag) in [
-            (
-                "SELECT CASE WHEN id = 1 THEN ok ELSE null END AS k, count() FROM sensors GROUP BY k",
-                "k\tcount()\ntrue\t1\nfalse\t3\n",
-                qdb_types::TAG_BOOLEAN,
-            ),
-            (
-                "SELECT CASE WHEN id = 1 THEN null ELSE ok END AS k, count() FROM sensors GROUP BY k",
-                "k\tcount()\nfalse\t3\ntrue\t1\n",
-                qdb_types::TAG_BOOLEAN,
-            ),
-            (
-                "SELECT CASE id WHEN 1 THEN ok ELSE null END AS k, count() FROM sensors GROUP BY k",
-                "k\tcount()\ntrue\t1\nfalse\t3\n",
-                qdb_types::TAG_BOOLEAN,
-            ),
-            (
-                "SELECT CASE WHEN id = 1 THEN tag ELSE null END AS k, count() FROM sensors GROUP BY k",
-                "k\tcount()\nv1\t1\nNULL\t3\n",
-                qdb_types::TAG_VARCHAR,
-            ),
-            (
-                "SELECT CASE WHEN id = 1 THEN ch ELSE null END AS k, count() FROM sensors GROUP BY k",
-                "k\tcount()\nA\t1\n\t3\n",
-                qdb_types::TAG_CHAR,
-            ),
-            (
-                "SELECT CASE WHEN id = 1 THEN ch ELSE 'x' END AS k, count() FROM sensors GROUP BY k",
-                "k\tcount()\nA\t1\nx\t3\n",
-                qdb_types::TAG_CHAR,
-            ),
-            (
-                "SELECT CASE WHEN id = 1 THEN tag ELSE ch END AS k, count() FROM sensors GROUP BY k",
-                "k\tcount()\nv1\t1\n\t1\nβ\t1\n東\t1\n",
-                qdb_types::TAG_VARCHAR,
-            ),
+            ("SELECT CASE WHEN id = 1 THEN id ELSE id END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n-1\t1\n1\t1\n2\t1\nNULL\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id ELSE flags END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n0\t1\n1\t1\n42\t1\nNULL\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id ELSE b END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n-128\t1\n0\t1\n1\t2\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id ELSE code END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n-32768\t1\n0\t1\n1\t2\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id ELSE reading END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n-0.0\t1\n0.0\t1\n1.0\t1\nNULL\t1\n",
+             qdb_types::TAG_DOUBLE),
+            ("SELECT CASE WHEN id = 1 THEN id ELSE score END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n-1.5\t1\n0.0\t1\n1.0\t1\nNULL\t1\n",
+             qdb_types::TAG_FLOAT),
+            ("SELECT CASE WHEN id > 1 THEN id ELSE id END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n-1\t1\n1\t1\n2\t1\nNULL\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id ELSE flags END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n0\t1\n10\t1\n2\t1\n42\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id ELSE b END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n-128\t1\n1\t1\n2\t1\n3\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id ELSE code END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n-32768\t1\n1\t1\n2\t1\n7\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id ELSE reading END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n-0.0\t1\n0.0\t1\n1.5\t1\n2.0\t1\n",
+             qdb_types::TAG_DOUBLE),
+            ("SELECT CASE WHEN id > 1 THEN id ELSE score END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n-1.5\t1\n0.0\t1\n1.25\t1\n2.0\t1\n",
+             qdb_types::TAG_FLOAT),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN id ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t3\n2\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN flags ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t3\nNULL\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN b ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n0\t1\n1\t3\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN 1 ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t4\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN 1.5 ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1.0\t3\n1.5\t1\n",
+             qdb_types::TAG_DOUBLE),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN null ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t3\nNULL\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN id ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t3\n2\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN flags ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t3\n2\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN b ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t3\n2\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN 1 ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t3\n2\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN 1.5 ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1.0\t3\n2.0\t1\n",
+             qdb_types::TAG_DOUBLE),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN null ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t3\n2\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN id END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t1\n2\t1\nNULL\t2\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN id END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t1\n2\t1\nNULL\t2\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN flags END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t1\nNULL\t3\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN flags END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t1\nNULL\t3\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN b END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n0\t1\n1\t1\nNULL\t2\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id = 2 THEN b END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n0\t1\n1\t1\nNULL\t2\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN id END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n2\t1\nNULL\t3\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN id END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n2\t1\nNULL\t3\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN flags END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n2\t1\nNULL\t3\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN flags END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n2\t1\nNULL\t3\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN b END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n2\t1\nNULL\t3\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id > 1 THEN id WHEN id > 2 THEN b END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n2\t1\nNULL\t3\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE id WHEN 1 THEN id ELSE id END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n-1\t1\n1\t1\n2\t1\nNULL\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE id WHEN 1 THEN id ELSE flags END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n0\t1\n1\t1\n42\t1\nNULL\t1\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE id WHEN 1 THEN id ELSE b END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n-128\t1\n0\t1\n1\t2\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE id WHEN 1 THEN id ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t4\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE id WHEN 1 THEN id ELSE 1.5 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1.0\t1\n1.5\t3\n",
+             qdb_types::TAG_DOUBLE),
+            ("SELECT CASE id WHEN 1 THEN id ELSE null END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t1\nNULL\t3\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id > 2 THEN id ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t4\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id > 2 THEN flags ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t4\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id > 2 THEN b ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t4\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id > 2 THEN 1 ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t4\n",
+             qdb_types::TAG_LONG),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id > 2 THEN 1.5 ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1.0\t4\n",
+             qdb_types::TAG_DOUBLE),
+            ("SELECT CASE WHEN id = 1 THEN id WHEN id > 2 THEN null ELSE 1 END AS k, count() FROM sensors GROUP BY k",
+             "k\tcount()\n1\t4\n",
+             qdb_types::TAG_LONG),
         ] {
             let result = execute(&sensors, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-            assert_eq!(render_tsv(&result), expected, "{sql}");
+            let rendered = render_tsv(&result);
+            let mut lines: Vec<&str> = rendered.lines().collect();
+            let header = lines.remove(0);
+            lines.sort_unstable();
+            let mut expected_lines: Vec<&str> = expected.lines().collect();
+            let expected_header = expected_lines.remove(0);
+            expected_lines.sort_unstable();
+            assert_eq!(header, expected_header, "{sql}");
+            assert_eq!(lines, expected_lines, "{sql}");
             let query = parse_query(sql).unwrap();
             let SelectList::Grouped(grouped) = query.columns else {
                 panic!("expected CASE projection: {sql}");
             };
             assert_eq!(
-                select_operand_tag(&open_table(&sensors, "sensors").unwrap(), &grouped.keys[0].operand).unwrap(),
+                select_operand_tag(
+                    &open_table(&sensors, "sensors").unwrap(),
+                    &grouped.keys[0].operand
+                )
+                .unwrap(),
                 expected_tag,
                 "{sql}"
             );
         }
-        for (sql, message, position) in [
+        // A negative literal parses as a unary minus operation, not as a constant, so QuestDB
+        // leaves those conditions in the searched-case order. The parser cannot build that form
+        // yet for a grouped projection, so the rule is pinned here directly.
+        let arm = |literal: Scalar| crate::parse::CaseArm {
+            condition: crate::parse::Filter::Compare {
+                column: "id".to_string(),
+                op: crate::parse::CmpOp::Eq,
+                literal,
+            },
+            condition_position: 17,
+            result: crate::parse::FilterOperand::Literal(Scalar::Long(1)),
+            result_position: 32,
+        };
+        let case = |arms: Vec<crate::parse::CaseArm>| crate::parse::CaseExpr {
+            arms,
+            else_result: None,
+            simple: false,
+        };
+        assert!(case_resolution_uses_switch_order(&case(vec![arm(
+            Scalar::Long(1)
+        )])));
+        assert!(case_resolution_uses_switch_order(&case(vec![arm(
+            Scalar::Null
+        )])));
+        assert!(!case_resolution_uses_switch_order(&case(vec![arm(
+            Scalar::Long(-1)
+        )])));
+        assert!(!case_resolution_uses_switch_order(&case(vec![arm(
+            Scalar::Double(-1.5)
+        )])));
+        let other_column = crate::parse::CaseArm {
+            condition: crate::parse::Filter::Compare {
+                column: "flags".to_string(),
+                op: crate::parse::CmpOp::Eq,
+                literal: Scalar::Long(1),
+            },
+            condition_position: 40,
+            result: crate::parse::FilterOperand::Literal(Scalar::Long(1)),
+            result_position: 55,
+        };
+        assert!(!case_resolution_uses_switch_order(&case(vec![
+            arm(Scalar::Long(1)),
+            other_column
+        ])));
+        let simple = crate::parse::CaseExpr {
+            arms: vec![arm(Scalar::Long(-1))],
+            else_result: None,
+            simple: true,
+        };
+        assert!(case_resolution_uses_switch_order(&simple));
+    }
+
+    #[test]
+    fn grouped_case_conditions_accept_negative_arithmetic_and_cast_operands() {
+        let sensors = root();
+        for (sql, expected) in [
             (
-                "SELECT CASE WHEN id = 1 THEN ok ELSE 'x' END AS k, count() FROM sensors GROUP BY k",
-                "inconvertible types: BOOLEAN -> CHAR [from=BOOLEAN, to=CHAR]",
-                29,
+                "SELECT CASE WHEN id = -1 THEN 1 ELSE 0 END AS k, count() FROM sensors GROUP BY k ORDER BY k",
+                "k\tcount()\n0\t3\n1\t1\n",
             ),
             (
-                "SELECT CASE WHEN id = 1 THEN ok ELSE tag END AS k, count() FROM sensors GROUP BY k",
-                "inconvertible types: BOOLEAN -> VARCHAR [from=BOOLEAN, to=VARCHAR]",
-                29,
+                "SELECT CASE WHEN id = 1 + 0 THEN 1 ELSE 0 END AS k, count() FROM sensors GROUP BY k ORDER BY k",
+                "k\tcount()\n0\t3\n1\t1\n",
+            ),
+            (
+                "SELECT CASE WHEN id::long = 1 THEN 1 ELSE 0 END AS k, count() FROM sensors GROUP BY k ORDER BY k",
+                "k\tcount()\n0\t3\n1\t1\n",
             ),
         ] {
-            let error = execute(&sensors, sql).unwrap_err();
-            assert_eq!(error.message, message, "{sql}");
-            assert_eq!(error.position, Some(position), "{sql}");
+            let result = execute(&sensors, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(render_tsv(&result), expected, "{sql}");
         }
     }
 

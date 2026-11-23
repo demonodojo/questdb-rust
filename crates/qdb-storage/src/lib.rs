@@ -1,4 +1,4 @@
-//! Read-only access to a QuestDB 10.1.0 native table directory.
+//! Access to a narrow subset of QuestDB 10.1.0 native table directories.
 //!
 //! Supported layout, verified against tables written by the 10.1.0 binary
 //! (`e11c837f8a169b533540bd6fa57ef3d520b68ad9`):
@@ -9,14 +9,18 @@
 //! The reader loads every committed row, in partition order, into memory.
 //! The last partition uses `transient_row_count`. It refuses WAL tables, other
 //! partition schemes, parquet or composite partitions, deleted columns and
-//! column types it cannot decode.
+//! column types it cannot decode. The writer appends supported fixed-width,
+//! STRING, VARCHAR, and SYMBOL values to non-WAL `PARTITION BY NONE` tables
+//! and requires exclusive access.
 
 mod bytes;
 mod column;
 mod meta;
 mod table;
 mod txn;
+mod writer;
 
 pub use meta::{ColumnMeta, TableMeta};
 pub use table::{open_table, Table};
 pub use txn::TxnHeader;
+pub use writer::append_fixed_row;

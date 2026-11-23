@@ -4,6 +4,10 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod http;
+mod ilp;
+mod pgwire;
+
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -19,10 +23,43 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<String>) -> Result<(), Error> {
+    if args.first().map(String::as_str) == Some("serve") {
+        let mut data_dir: Option<PathBuf> = None;
+        let mut http_bind = String::from("127.0.0.1:9000");
+        let mut ilp_bind: Option<String> = None;
+        let mut pg_bind: Option<String> = None;
+        let mut index = 1;
+        while index < args.len() {
+            let flag = args[index].as_str();
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| Error::new(format!("missing value for {flag}")))?;
+            match flag {
+                "--data-dir" => data_dir = Some(PathBuf::from(value)),
+                "--http-bind" => http_bind.clone_from(value),
+                "--ilp-bind" => ilp_bind = Some(value.clone()),
+                "--pg-bind" => pg_bind = Some(value.clone()),
+                other => return Err(Error::new(format!("unknown argument `{other}`"))),
+            }
+            index += 2;
+        }
+        let data_dir = data_dir.ok_or_else(|| Error::new("missing --data-dir"))?;
+        if let Some(address) = ilp_bind {
+            let listener = ilp::bind(&address)?;
+            let ilp_data_dir = data_dir.clone();
+            std::thread::spawn(move || ilp::serve(listener, &ilp_data_dir));
+        }
+        if let Some(address) = pg_bind {
+            let listener = pgwire::bind(&address)?;
+            let pg_data_dir = data_dir.clone();
+            std::thread::spawn(move || pgwire::serve(listener, &pg_data_dir));
+        }
+        return http::serve(&data_dir, &http_bind);
+    }
     if args.first().map(String::as_str) != Some("query") {
         return Err(Error::new(
-            "usage: qdb query --data-dir DIR --sql SQL\n\
-             reads a PARTITION BY NONE or DAY table and prints a tab-separated result",
+            "usage: qdb query --data-dir DIR --sql SQL | qdb serve --data-dir DIR [--http-bind HOST:PORT] [--ilp-bind HOST:PORT] [--pg-bind HOST:PORT]\n\
+             query reads a PARTITION BY NONE or DAY table; serve provides HTTP /exec, optional ILP/TCP append, and PostgreSQL Wire simple and extended queries",
         ));
     }
     let mut data_dir: Option<PathBuf> = None;

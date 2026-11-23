@@ -4,8 +4,9 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Read-only QuestDB 10.1.0 table reader for native column files"
+description = "QuestDB 10.1.0 native table reader and narrow fixed-row appender"
 
 [dependencies]
+fs4 = "0.13.1"
 qdb-platform = { path = "../qdb-platform" }
 qdb-types = { path = "../qdb-types" }

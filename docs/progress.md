@@ -1834,3 +1834,139 @@ Verificación: `case_numeric_and_temporal_result_coercions_match_questdb` pasó;
 ## Próxima tarea
 
 Extender la matriz condicional a resultados BOOLEAN y SYMBOL/CHAR, incluidos NULL y mezclas de tipos; cotejar encabezados, valores y errores con QuestDB 10.1.0.
+
+## 2026-11-22 — formato de `exec.rs` y posición del error de `CASE`
+
+`tools/check.sh` fallaba en el paso de formato sobre `merge_case_result_tag` (`exec.rs:12421`): el último commit no estaba formateado, y ese fallo ocultaba una regresión. `case_boolean_symbol_char_results_match_questdb` esperaba posición 29 y el port devolvía 37 en `SELECT CASE WHEN id = 1 THEN ok ELSE 'x' END AS k, count() FROM sensors GROUP BY k`; `/exec` de QuestDB 10.1.0 confirma `inconvertible types: BOOLEAN -> CHAR [from=BOOLEAN, to=CHAR]` en 29.
+
+La matriz de pares THEN/ELSE (10 tipos, 90 sentencias con `=` y `>`) mostró que QuestDB informa la posición del operando nombrado como `from=` en el mensaje, que es la rama previa cuando el par incluye BOOLEAN, DATE o TIMESTAMP y la rama nueva en el resto. `merge_case_result_tag` recibe ahora la posición de ambos lados y aplica esa regla; `resolve_case` solo ordena los tipos y conserva el resto del comportamiento. Ese modelo se superó el mismo día, ver la entrada siguiente: la diferencia real es el orden de plegado de la reescritura a `switch`, no el tipo del par.
+
+Verificación: `cargo test -p qdb-sql --offline` y `tools/check.sh` terminaron con código 0 (421 pruebas SQL, 4 de storage, 2 de servidor, 1 de platform y 3 de types); `cargo fmt --all -- --check` pasa. `TMPDIR="$PWD/target/oracle-tmp" tools/run_differential.sh` terminó con código 0: 27 bloques de capturas y 4447 consultas cotejadas en vivo, incluidas las 38 proyecciones escalares H2, las 11 de `switch` y las 8 de coerciones de `CASE`. `git diff --check` también pasa.
+
+Divergencias descubiertas y no corregidas (sin captura que las cubra): con condiciones distintas de `=`, QuestDB invierte el par y culpa al ELSE; por ejemplo `CASE WHEN id > 1 THEN 1 ELSE ts END` da `TIMESTAMP -> INT` en 36 y el port devuelve `INT -> TIMESTAMP` en 29. Además, en el camino de igualdad la promoción numérica no se refleja en el mensaje: `CASE WHEN id = 1 THEN 1 WHEN id = 2 THEN 10000000000 ELSE ok END` da `INT -> BOOLEAN` en el oráculo y `LONG -> BOOLEAN` en el port.
+
+## Próxima tarea
+
+Cubrir los dos caminos de resolución de `CASE` frente a QuestDB 10.1.0: condiciones de igualdad (incluida la promoción numérica en el mensaje) y condiciones generales (donde el ELSE fija el tipo base y se culpa al ELSE). Añadir capturas completas de `/exec` para ambas familias y ajustar `resolve_case`/`merge_case_result_tag` hasta que coincidan mensaje y posición.
+
+## 2026-11-22 — los dos caminos de resolución de `CASE`
+
+El código del oráculo (`SqlParser.rewriteCase` y `SwitchFunctionFactory`) explica la diferencia: un `CASE WHEN` cuyas condiciones son todas `<columna> = <constante>` sobre la misma columna se reescribe como `switch`, y el switch siembra el tipo común con el ELSE para plegar después los THEN en orden. Cualquier otra condición (`>`, `<>`, `IN`, `AND`, `= <columna>`, `= <expresión>`, un literal negativo) lo deja como `case`, que pliega los THEN y luego el ELSE. Ambos usan `CaseCommon.getCommonType`, que informa `<valor> -> <acumulado>` en la posición del propio valor. La regla anterior —culpar al lado `from` cuando el par incluía BOOLEAN, DATE o TIMESTAMP— era un atajo que solo acertaba en los pares ya capturados y se elimina.
+
+Cambios: `CaseExpr.simple` marca `CASE x WHEN` y `switch(...)`, que QuestDB compila siempre como switch; `case_resolution_uses_switch_order` decide el orden y descarta los literales negativos, que en QuestDB son operaciones unarias; `merge_case_result_tag` informa siempre el valor nuevo contra el acumulado; la promoción numérica elige el tipo más ancho (`BYTE` + `SHORT` da `SHORT`, antes `BYTE`); el texto sigue el `typeEscalationMap` asimétrico (`CHAR`+`SYMBOL` da `SYMBOL`, `SYMBOL`+`CHAR` da `STRING`, `VARCHAR` gana) y un `SYMBOL` nunca sale de un `CASE` (sale `STRING`); la rama sin ELSE y las ramas NULL de `BYTE`, `SHORT`, `BOOLEAN` y `CHAR` rinden `0`/`false`/carácter 0 como el `NullConstant` del oráculo, y un `CHAR` 0 se convierte en NULL al pasar a texto.
+
+Capturas: `case_result_type_paths_oracle.jsonl` (3078 respuestas completas de `/exec`: 875 resultados y 2203 errores) recorre 20 valores × 20 pares en los dos caminos, más dos ramas con y sin ELSE, `CASE x WHEN`, mezcla de `=` y `>`, y las condiciones `IS NULL`, `= NULL`, `= <columna>`, `IN`, `AND`, paréntesis y `= 1.5`. `tools/run_differential.sh` las coteja en vivo.
+
+Verificación: `tools/check.sh` terminó con código 0 (422 pruebas SQL, 4 de storage, 3 de types, 2 de servidor y 1 de platform); `case_result_type_paths_match_captured_exec` cubre 90 errores con mensaje y posición y 48 resultados con filas y tipo declarado; el runner diferencial terminó con código 0. Además, una matriz de 3200 consultas contra el `/exec` en marcha coincidió en mensaje, filas y tipos, sin discrepancias.
+
+Límite encontrado (ajeno a la resolución de tipos): en una proyección agrupada el parser del port no acepta condiciones de `CASE` con literal negativo (`id = -1`), con aritmética (`id = 1 + 0`) ni con `::cast`; QuestDB sí.
+
+## Próxima tarea
+
+Arreglar el troceado de la expresión `CASE` en proyecciones agrupadas para condiciones con literal negativo, aritmética y `::cast`, que hoy responden `unsupported CASE expression: expected THEN` o `unsupported: SELECT list must name columns or *`. Añadir capturas de `/exec` y cotejar mensaje y posición, y entonces cubrir en la matriz de tipos las condiciones con `-1` que QuestDB deja en el camino general.
+
+## 2026-11-23 — condiciones `CASE` agrupadas y primer HTTP de consulta
+
+`parse_filter_operand` ahora reconoce la expresión `CASE` completa antes de trocear operadores aritméticos. `execute_group` conserva la posición de la expresión seleccionada al resolver su clave, de modo que los errores de tipos mantienen las posiciones capturadas. Se añadieron tres capturas completas H1 de `/exec` para condición con literal negativo, aritmética y cast de columna, además de `grouped_case_conditions_accept_negative_arithmetic_and_cast_operands` y comparación viva en el runner.
+
+Se añadió `qdb serve --data-dir DIR [--http-bind HOST:PORT]` con `/health` y `GET /exec?query=...` sobre el lector actual. `QueryResult` conserva el tipo de cada columna aunque no se devuelvan filas y el endpoint expone SYMBOL como VARCHAR; conserva el índice temporal al proyectar directamente la columna designada. POST se cotejó con QuestDB y responde 405 `Method POST not supported`. El endpoint es de solo lectura y no cubre aún todos los errores ni el contrato completo.
+
+Verificación: `tools/check.sh` pasó con 422 pruebas SQL, 4 de storage, 3 unitarias de servidor, 1 integración HTTP, 2 de CLI y 3 de types. El runner diferencial terminó con código 0, incluyendo 4447 recuentos de filas en vivo, 875 resultados/2203 errores de la matriz de tipos `CASE` y 3 respuestas completas nuevas de condición agrupada. Para HTTP, respuestas GET de consulta, resultado vacío tipado, timestamp y rechazo POST se contrastaron manualmente con `/exec` 10.1.0. Pasaron formato y `git diff --check`.
+
+## 2026-11-23 — metadatos HTTP alineados con `/exec`
+
+`QueryResult` conserva tipos declarados y el índice temporal de salida. `GET /exec` usa esos metadatos incluso con `LIMIT 0`, convierte SYMBOL a VARCHAR en el protocolo y etiqueta la columna temporal solo cuando proyecta directamente la designada. El endpoint normaliza `unknown column` a `Invalid column` con su posición. POST reproduce el 405 de QuestDB (`Method POST not supported`), confirmado en el endpoint 10.1.0.
+
+Pruebas: la integración HTTP coteja JSON completo para selección de filas, resultado vacío (tipo SYMBOL/VARCHAR), timestamp y error de columna. Tres pruebas unitarias cubren JSON/UTF-8/POST. `tools/check.sh` pasó con 422 SQL, 4 storage, 3 de servidor, 1 integración HTTP, 2 CLI, 1 platform y 3 types. `cargo fmt --all`, `bash -n tools/run_differential.sh` y `git diff --check` pasaron. El runner diferencial anterior al cambio de metadatos ya había cotejado 4447 cuentas vivas y las matrices CASE; esta modificación no cambia los valores TSV.
+
+## 2026-11-23 — append durable mínimo y apertura cruzada
+
+`qdb-storage::append_fixed_row` añade una fila a tablas no-WAL `PARTITION BY NONE` con timestamp designado y columnas escalares de ancho fijo. Sincroniza los datos de columnas antes de publicar el slot inactivo de `_txn`; serializa escritores Rust con un lock local y rechaza timestamps fuera de orden. La fixture independiente `tests/fixtures/h1_write` se creó con QuestDB 10.1.0 y no altera H1/H2. Se conserva el centinela real de la tabla NONE en la sección de particiones y se copian tamaños A/B al alternar slots.
+
+Verificación: las pruebas cubren append/reapertura desde Rust y rechazo de fila fuera de orden sin cambiar `_txn`. QuestDB 10.1.0 abrió una copia modificada por Rust y devolvió las cuatro filas en orden; en la misma copia el motor hizo su migración normal de versión 426 a 430. `tools/check.sh` pasó con 422 pruebas SQL, 6 storage, 3 unitarias de servidor, 1 integración HTTP, 2 CLI, 1 platform y 3 types. No se anuncia compatibilidad general: este corte no implementa el lock de QuestDB, WAL, tipos variables, particiones, rollback tras fallo a mitad de append ni coordinación con un writer QuestDB concurrente.
+
+## 2026-11-23 — lectura HTTP más robusta
+
+El lector de requests ahora espera el terminador de cabeceras aunque llegue fragmentado, rechaza conexiones cerradas antes de completarlo con 400, limita cada cabecera a 16 KiB (431) y aplica un timeout de lectura de 15 segundos (408). Las pruebas de socket cubren fragmentación, truncado y exceso de tamaño; la integración cubre además `/exec` sin `query` y un escape porcentual inválido. El arranque y ejemplos de consulta están en `README.md`.
+
+Evidencia del oráculo 10.1.0: una solicitud truncada y un target con escape inválido cierran la conexión sin respuesta; QuestDB devolvió 404 para `/health` (no implementa esa ruta). El port emite respuestas 400/431 explícitas para entradas malformadas, por lo que esos casos no se anuncian como paridad HTTP exacta.
+
+## 2026-11-23 — primer ILP/TCP de escritura
+
+`qdb serve` acepta ahora `--ilp-bind HOST:PORT`. El listener procesa líneas con measurement existente, campos numéricos/booleanos y STRING/VARCHAR entrecomillados, timestamp nanosegundo explícito y tags SYMBOL existentes o nuevos; convierte ns a µs y usa el append del storage. Una conexión puede enviar varias líneas. Requiere esquema previo. No implementa autenticación, UDP, batches transaccionales ni confirmación/reintento; los errores cierran la conexión y quedan en stderr.
+
+Verificación: la prueba de integración levanta HTTP e ILP en puertos efímeros, copia la fixture de escritura bajo `target`, divide una línea entre dos escrituras TCP, envía luego una segunda línea por la misma conexión, comprueba datos y timestamp, apaga el servidor y vuelve a leer la tabla desde un proceso CLI nuevo. El oráculo 10.1.0 recibió la línea `append_probe value=30i 1577836802000000000` y PostgreSQL Wire devolvió las tres filas, incluida `2020-01-01 00:00:02.000000 / 30`. `tools/check.sh` pasó con 422 SQL, 6 storage, 4 unitarias de servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types; formato y `git diff --check` pasan.
+
+## 2026-11-23 — tags ILP sobre mapas SYMBOL existentes
+
+El writer admite columnas SYMBOL si el valor ya existe en el mapa y conserva el tamaño de las secciones de símbolos al alternar slots `_txn`. ILP separa tags de fields, exige que cada tag apunte a SYMBOL y rechaza valores de tag desconocidos antes de publicar la fila. No cambia `.c`, `.o` ni `.k`; por eso no inventa claves ni deja desactualizado el índice hash.
+
+Verificación: la fixture `tag_probe` (TIMESTAMP, SYMBOL, LONG) la creó QuestDB 10.1.0. Un test Rust añade una fila con la clave `north`, rechaza `west` sin modificar `_txn` y comprueba que el conteo SYMBOL permanece en dos. La integración HTTP/ILP transmite el tag `site=north`, comprueba el rechazo de `west` y reabre ambas tablas tras detener el servidor. QuestDB 10.1.0 abrió la copia escrita por Rust y PostgreSQL Wire devolvió `north / 30` como tercera fila. `tools/check.sh` pasó con 422 SQL, 7 storage, 4 unitarias de servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types; `cargo fmt --all` y `git diff --check` pasan.
+
+## 2026-11-23 — PostgreSQL Wire para consultas simples
+
+Se añadió `--pg-bind HOST:PORT` al servidor. El listener implementa handshake PostgreSQL v3 sin TLS/autenticación, respuestas de parámetros de sesión y el protocolo simple-query: `SELECT` devuelve `RowDescription`, `DataRow`, `CommandComplete` y `ReadyForQuery`; los errores SQL salen como `ErrorResponse`. El listener usa el mismo ejecutor SQL y las mismas restricciones de lectura que HTTP/CLI. Extended query, prepared statements, cancelación, autenticación, TLS y semántica completa de OID/tipos siguen fuera.
+
+Verificación: `simple_query_returns_rows_over_postgres_wire` cubre handshake y una consulta sobre `tests/fixtures/h1`. Se arrancó el binario con HTTP y PostgreSQL Wire en puertos locales; `psql 'host=127.0.0.1 port=19177 user=qdb dbname=qdb sslmode=disable' -X -A -t -c 'SELECT id FROM sensors ORDER BY id LIMIT 3'` recibió las tres filas esperadas (incluido NULL). `tools/check.sh` pasó: 422 pruebas SQL, 7 de storage, 5 unitarias del servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types; `git diff --check` también pasó.
+
+## 2026-11-23 — escapes ILP para nombres y tags
+
+El receptor separa delimitadores no escapados y decodifica escapes en measurement, nombres y valores de tags antes de resolver el esquema y mapa SYMBOL. `tests/fixtures/h1_write/oracle/ilp_new_symbol_escaped.json` conserva la respuesta de QuestDB 10.1.0 para tags `west` y `west\ bay`. Los campos STRING/VARCHAR entrecomillados se añadieron en la entrada siguiente.
+
+Verificación: pruebas unitarias cubren `\ `, `\,`, `\=`, escapes incompletos y delimitadores; la integración verifica `_txn`/conteo sin cambios para tags desconocidos y escapados.
+
+## 2026-11-23 — append durable STRING/VARCHAR e ILP de texto
+
+El writer añade STRING con offsets `.i` y payload UTF-16 `.d`, y VARCHAR con registros auxiliares de 16 bytes, hasta 9 bytes UTF-8 inline y payload `.d` para valores mayores. Para ambas familias el payload llega a disco antes de su índice auxiliar y `_txn`; NULL y cadena vacía mantienen sus representaciones QuestDB. ILP acepta STRING/VARCHAR existentes con valores entrecomillados, comas y escapes `\"`/`\\`, y la integración confirma lectura tras reiniciar el proceso.
+
+Verificación: pruebas Rust cubren STRING Unicode suplementario, vacío y NULL, más VARCHAR de 9 y 10 bytes, Unicode multibyte, vacío y NULL. QuestDB 10.1.0 abrió copias escritas por Rust y devolvió las mismas filas; respuestas completas están en `tests/fixtures/h1_write/oracle/string_append_crossopen.json` y `varchar_append_crossopen.json`. La integración ILP inserta STRING/VARCHAR con coma y Unicode, detiene el servidor y lee ambos por CLI. `tools/check.sh` pasó con 422 SQL, 9 storage, 8 unitarias del servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types.
+
+## 2026-11-23 — nuevas claves SYMBOL y escritura ILP de texto
+
+El append ahora añade claves SYMBOL a `.c/.o`, al índice hash `.k/.v` y al conteo de `_txn`, incluyendo posting adicional por colisión, overflow a un segundo bloque y crecimiento para un bucket disperso. ILP decodifica tags escapados y acepta fields STRING/VARCHAR entrecomillados con coma, comillas escapadas y Unicode. Las fixtures `string_probe` y `varchar_probe`, junto con las capturas `string_append_crossopen.json`, `varchar_append_crossopen.json` y `symbol_append_crossopen.json`, permiten abrir en QuestDB 10.1.0 los archivos escritos por Rust y leer las filas nuevas.
+
+Verificación: `tools/check.sh` pasó con 422 pruebas SQL, 9 de storage, 8 unitarias de servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types. Las pruebas específicas de append SYMBOL e ILP pasaron; `git diff --check` y la validación JSON de las cuatro capturas de escritura también pasaron. El proceso de QuestDB compartido en 127.0.0.1:19011 se dejó intacto.
+
+El servidor ya ofrece HTTP `/health` y `/exec`, PostgreSQL Wire simple-query e ILP/TCP con append limitado a tablas existentes. En esta fecha el append aún no tenía una marca durable para aislar una interrupción; la entrada siguiente añade ese guardado dentro del port.
+
+## Próxima tarea
+
+Ampliar PostgreSQL Wire con extended-query/prepared statements para que clientes PostgreSQL habituales puedan preparar consultas. Mantener acotado el protocolo y cotejar handshake, Parse/Bind/Describe/Execute/Sync y errores con clientes PostgreSQL.
+
+## 2026-11-23 — intent durable y bloqueo ante append interrumpido
+
+El writer crea y sincroniza `.qdb-rust-append.intent` antes de modificar mapas o columnas, y lo elimina después de publicar `_txn`. El intent guarda la versión base: si el proceso se interrumpe antes de avanzar `_txn`, `open_table` bloquea lecturas y escrituras Rust para que no se expongan filas ni se siga escribiendo sobre índices parciales; si `_txn` avanzó exactamente una versión, la siguiente apertura reconoce el commit y limpia el intent. El lock Rust pasó de un archivo `create_new` susceptible a quedar huérfano a un lock exclusivo del sistema operativo que se libera al morir el proceso.
+
+Los failpoints cubren escrituras de `.c`, `.o`, postings `.v`, entradas `.k`, cabecera del índice, columnas y después del commit `_txn`. Las pruebas verifican que `_txn` permanezca idéntico y el port rechace abrir la tabla para cada corte precommit, y que un corte postcommit permita limpiar y continuar. Esto no repara ficheros para que una instancia externa de QuestDB los abra después de una interrupción; el acceso directo tras un fallo sigue fuera de compatibilidad.
+
+Verificación: `tools/check.sh` pasó con 422 pruebas SQL, 13 de storage, 8 unitarias de servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types; también pasaron `cargo fmt --all` y `git diff --check`.
+
+## Próxima tarea
+
+Ampliar PostgreSQL Wire con extended-query/prepared statements. Empezar por el ciclo Parse/Bind/Describe/Execute/Sync y los tipos textuales; cotejar los mensajes y errores con un cliente PostgreSQL real y QuestDB 10.1.0.
+
+## 2026-11-23 — PostgreSQL Wire extended-query inicial
+
+El listener mantiene statements y portals por conexión y acepta Parse, Bind, Describe, Execute, Sync, Close y Flush. Bind aplica parámetros NULL/textuales con OID de texto, booleano o numérico; escapa comillas y solo sustituye `$n` fuera de cadenas, identificadores y comentarios. Describe devuelve metadatos de parámetro/fila; Execute devuelve filas y `CommandComplete`; los errores extended esperan Sync antes de reanudar. Los formatos binarios y Execute con límite de filas se rechazan explícitamente.
+
+`extended_query_binds_and_executes_a_typed_parameter` recorre Parse/Bind/Describe portal/Execute/Sync sobre socket; dos pruebas unitarias cubren escaping anti-inyección y placeholders dentro de comentarios/cadenas/identificadores. También se compiló un cliente C temporal contra libpq 18.6: `PQprepare` y `PQexecPrepared` ejecutaron `SELECT id FROM sensors WHERE id = $1` y devolvieron `PGRES_TUPLES_OK`, una fila con `1`. El cliente y el binario de prueba quedaron bajo `target/`, no en el source tree.
+
+Verificación: `tools/check.sh` pasó con 422 pruebas SQL, 13 de storage, 11 unitarias de servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types; `cargo fmt --all -- --check` y `git diff --check` pasan. El servidor de prueba en 127.0.0.1:19121 se detuvo; el QuestDB compartido en 127.0.0.1:19011 quedó intacto.
+
+Límites: los formatos de resultado/parámetro binarios y `Execute` con máximo de filas no están implementados; el SQLSTATE es genérico y no se ha cotejado una matriz de errores con QuestDB. El port sigue sin autenticación/TLS.
+
+## Próxima tarea
+
+Completar semántica extendida que esperan drivers: mantener `PortalSuspended` y cursor al limitar filas, formatos binarios para tipos PostgreSQL básicos y pruebas de recuperación tras error hasta Sync; contrastar errores y descripciones con libpq y QuestDB 10.1.0.
+
+## 2026-11-23 — PostgreSQL Wire PortalSuspended
+
+`Execute` ahora conserva el resultado y la siguiente posición de cada portal. Si el cliente pide un máximo de filas, envía ese bloque y `PortalSuspended`; los Execute posteriores continúan desde el cursor y el último termina con `CommandComplete`. Los portales retienen la consulta preparada incluso si se cierra el nombre del statement.
+
+`extended_query_binds_and_executes_a_typed_parameter` prepara `id >= $1`, limita la consulta a tres filas y ejecuta tres bloques de una fila; comprueba dos suspensiones y un cierre completo sin filas repetidas ni perdidas. La prueba anterior de libpq `PQprepare`/`PQexecPrepared` se mantiene para el ciclo sin límite.
+
+Verificación: `tools/check.sh` pasó con 422 pruebas SQL, 13 de storage, 11 unitarias de servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types; `cargo fmt --all -- --check` y `git diff --check` pasan.
+
+## Próxima tarea
+
+Añadir formatos PostgreSQL binarios para parámetros y resultados de BOOLEAN, enteros y FLOAT/DOUBLE; preservar NULL, endianness de red y metadatos OID. Validar con libpq `PQexecParams`/`PQexecPrepared` solicitando formato binario y añadir recuperación de errores hasta Sync.

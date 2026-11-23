@@ -29,6 +29,9 @@ impl Table {
 }
 
 pub fn open_table(data_dir: &Path, table_name: &str) -> Result<Table, Error> {
+    let table_dir = locate_table(&StdFs, data_dir, table_name)?;
+    let txn = parse_txn(&StdFs.read(&table_dir.join("_txn"))?)?;
+    crate::writer::check_append_state(&table_dir, txn.txn)?;
     open_table_with(&StdFs, data_dir, table_name)
 }
 
@@ -187,7 +190,7 @@ fn column_path(dir: &Path, name: &str, suffix: &str) -> PathBuf {
     dir.join(format!("{name}.{suffix}"))
 }
 
-fn locate_table<F: FileSystem>(
+pub(crate) fn locate_table<F: FileSystem>(
     fs: &F,
     data_dir: &Path,
     table_name: &str,

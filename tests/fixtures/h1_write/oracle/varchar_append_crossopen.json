@@ -1,0 +1,32 @@
+{
+  "oracle": {
+    "version": "10.1.0",
+    "commit": "e11c837f8a169b533540bd6fa57ef3d520b68ad9",
+    "root": "target/oracle-varchar-cross-20261123",
+    "http": "127.0.0.1:19113"
+  },
+  "rust_fixture": "tests/fixtures/h1_write/db/varchar_probe",
+  "rust_appended_rows": [
+    ["2020-01-01T00:00:01.000000Z", "123456789"],
+    ["2020-01-01T00:00:02.000000Z", "1234567890"],
+    ["2020-01-01T00:00:03.000000Z", "café 🛰️"],
+    ["2020-01-01T00:00:04.000000Z", ""],
+    ["2020-01-01T00:00:05.000000Z", null]
+  ],
+  "oracle_query": "SELECT ts, text FROM varchar_probe ORDER BY ts",
+  "oracle_response": {
+    "columns": [
+      {"name": "ts", "type": "TIMESTAMP"},
+      {"name": "text", "type": "VARCHAR"}
+    ],
+    "dataset": [
+      ["2020-01-01T00:00:00.000000Z", "seed"],
+      ["2020-01-01T00:00:01.000000Z", "123456789"],
+      ["2020-01-01T00:00:02.000000Z", "1234567890"],
+      ["2020-01-01T00:00:03.000000Z", "café 🛰️"],
+      ["2020-01-01T00:00:04.000000Z", ""],
+      ["2020-01-01T00:00:05.000000Z", null]
+    ],
+    "count": 6
+  }
+}

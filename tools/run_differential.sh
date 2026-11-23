@@ -10056,6 +10056,30 @@ for expected in case_scalar_coercion_captures:
         if payload.get(field) != expected.get(field):
             raise SystemExit(f"CASE scalar coercion mismatch for {expected['case']} field {field}")
 print(f"live-reference: {sum('error' not in x for x in case_scalar_coercion_captures)} CASE scalar coercion results and {sum('error' in x for x in case_scalar_coercion_captures)} errors match captured columns, values, count, and errors")
+case_result_type_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "case_result_type_paths_oracle.jsonl"), encoding="utf-8")]
+for expected in case_result_type_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position", "errorPos"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"CASE result type path mismatch for {expected['case']} field {field}")
+print(f"live-reference: {sum('error' not in x for x in case_result_type_captures)} CASE result type path results and {sum('error' in x for x in case_result_type_captures)} errors match captured columns, values, count, and errors")
+grouped_case_operand_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "case_grouped_condition_operands_oracle.jsonl"), encoding="utf-8")]
+for expected in grouped_case_operand_captures:
+    url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})
+    try:
+        with urllib.request.urlopen(url) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        payload = json.load(error)
+    for field in ("columns", "dataset", "count", "error", "position", "errorPos"):
+        if payload.get(field) != expected.get(field):
+            raise SystemExit(f"grouped CASE condition operand mismatch for {expected['query']} field {field}")
+print(f"live-reference: {len(grouped_case_operand_captures)} grouped CASE condition operands match captured columns, values, count, and errors")
 log_exp_text_captures = [json.loads(line) for line in open(os.path.join(os.environ["DIFF_H1"], "where_log_exp_text_oracle.jsonl"), encoding="utf-8")]
 for expected in log_exp_text_captures:
     url = http + "?" + urllib.parse.urlencode({"query": expected["query"]})

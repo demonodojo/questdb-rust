@@ -960,6 +960,9 @@ pub struct SwitchExpr {
 pub struct CaseExpr {
     pub arms: Vec<CaseArm>,
     pub else_result: Option<(FilterOperand, usize)>,
+    /// A `CASE x WHEN ...` or `switch(...)` form: QuestDB always compiles these as a switch,
+    /// while a searched `CASE WHEN ...` only becomes one when every condition is `col = const`.
+    pub simple: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4056,7 +4059,11 @@ fn parse_case_projection(source: &str, position: usize) -> Result<SwitchExpr, Er
         label: source.trim().to_string(),
         args: Vec::new(),
         arg_positions: Vec::new(),
-        case_expr: Some(Box::new(CaseExpr { arms, else_result })),
+        case_expr: Some(Box::new(CaseExpr {
+            arms,
+            else_result,
+            simple,
+        })),
     })
 }
 
@@ -4454,6 +4461,11 @@ pub(crate) fn parse_filter_operand(source: &str, position: usize) -> Result<Filt
     let position = position + leading;
     if let Some(inner) = unwrapped_filter_expr(source) {
         return parse_filter_operand(inner, position + 1);
+    }
+    if starts_case_expression(source) {
+        return Ok(FilterOperand::Projection(Box::new(Proj::Switch(
+            parse_case_projection(source, position)?,
+        ))));
     }
     let mut literal_parser = Parser {
         src: source.as_bytes(),
@@ -10466,7 +10478,11 @@ impl<'a> Parser<'a> {
                 label: format!("{name}({})", labels.join(", ")),
                 args,
                 arg_positions: positions,
-                case_expr: Some(Box::new(CaseExpr { arms, else_result })),
+                case_expr: Some(Box::new(CaseExpr {
+                    arms,
+                    else_result,
+                    simple: true,
+                })),
             });
         }
         Ok(SwitchExpr {

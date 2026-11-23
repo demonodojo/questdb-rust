@@ -1,0 +1,27 @@
+{
+  "oracle": {
+    "version": "10.1.0",
+    "commit": "e11c837f8a169b533540bd6fa57ef3d520b68ad9",
+    "root": "target/oracle-symbol-cases-20261123",
+    "http": "127.0.0.1:19111",
+    "ilp_tcp": "127.0.0.1:19109"
+  },
+  "setup": "CREATE TABLE tag_probe (ts TIMESTAMP, site SYMBOL, value LONG) TIMESTAMP(ts) PARTITION BY NONE",
+  "lines": [
+    "tag_probe,site=west value=1i 1577836801000000000",
+    "tag_probe,site=west\\ bay value=2i 1577836802000000000"
+  ],
+  "query": "SELECT ts, site, value FROM tag_probe ORDER BY ts",
+  "response": {
+    "columns": [
+      {"name": "ts", "type": "TIMESTAMP"},
+      {"name": "site", "type": "SYMBOL"},
+      {"name": "value", "type": "LONG"}
+    ],
+    "dataset": [
+      ["2020-01-01T00:00:01.000000Z", "west", 1],
+      ["2020-01-01T00:00:02.000000Z", "west bay", 2]
+    ],
+    "count": 2
+  }
+}

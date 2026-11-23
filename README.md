@@ -13,6 +13,37 @@ cargo run -p qdb-server --bin qdb -- query \
 
 La tabla `sensors` la escribió el binario QuestDB 10.1.0 (`e11c837f8a169b533540bd6fa57ef3d520b68ad9`). El SQL está en `tests/fixtures/h1/load.sql`.
 
+## Servidor HTTP y PostgreSQL Wire
+
+Arranca el servidor en `127.0.0.1:9000` con una raíz de datos que contenga las tablas:
+
+```bash
+cargo run -p qdb-server --bin qdb -- serve --data-dir tests/fixtures/h1
+curl http://127.0.0.1:9000/health
+curl --get --data-urlencode 'query=SELECT id FROM sensors WHERE id > 1' \
+  http://127.0.0.1:9000/exec
+```
+
+El servidor atiende `/health` y consultas `GET /exec` en modo de solo lectura. Para habilitar consultas SQL por PostgreSQL Wire, pasa `--pg-bind 127.0.0.1:8812` (`psql` funciona sin TLS ni autenticación). El protocolo simple-query y un ciclo extendido Parse/Bind/Describe/Execute/Sync con parámetros textuales están implementados, con suspensión y reanudación de portals cuando Execute limita las filas. Para activar ILP/TCP, pasa `--ilp-bind 127.0.0.1:9009`. Ese primer corte requiere una tabla ya creada, timestamp explícito en nanosegundos y columnas fijas, STRING o VARCHAR compatibles. Admite tags SYMBOL nuevos y decodifica escapes en measurement, nombres y valores de tags, además de campos de texto entrecomillados; todavía no crea tablas. PostgreSQL Wire aún no implementa autenticación, TLS, parámetros/resultados binarios ni compatibilidad completa de tipos y errores.
+
+Las fixtures de escritura permiten probar ILP sin tocar las fixtures de lectura:
+
+```bash
+mkdir -p target/qdb-data
+cp -a tests/fixtures/h1_write/db target/qdb-data/
+cargo run -p qdb-server --bin qdb -- serve \
+  --data-dir target/qdb-data --ilp-bind 127.0.0.1:9009 --pg-bind 127.0.0.1:8812
+```
+
+Envía un campo simple o un tag de símbolo ya existente, terminado en salto de línea, a `127.0.0.1:9009`:
+
+```bash
+printf 'append_probe value=30i 1577836802000000000\n' | nc 127.0.0.1 9009
+printf 'tag_probe,site=north value=30i 1577836802000000000\n' | nc 127.0.0.1 9009
+```
+
+El servidor cierra cada conexión HTTP tras una solicitud y rechaza cabeceras truncadas (400) o mayores de 16 KiB (431).
+
 Rust estable con `rustfmt` y `clippy`. No hace falta Java para los tests del port. Java 25 y el tarball `questdb-10.1.0-no-jre-bin` solo hacen falta para regenerar el fixture (`tools/generate_fixtures.sh`) o levantar el oráculo (`tools/run_reference.sh`).
 
 Licencia Apache-2.0. Ver `NOTICE`.
