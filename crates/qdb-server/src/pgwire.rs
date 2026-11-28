@@ -2063,6 +2063,12 @@ mod tests {
                 b'I',
                 false,
             ),
+            (
+                "INSERT INTO tx_posts (title) VALUES ('autocommit read only')",
+                None,
+                b'I',
+                true,
+            ),
             ("BEGIN", Some("BEGIN"), b'T', false),
             (
                 "INSERT INTO tx_posts (title) VALUES ('read only')",

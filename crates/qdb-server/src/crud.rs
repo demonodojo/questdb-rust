@@ -1047,7 +1047,33 @@ impl Session {
                 }
                 return Ok(empty_result());
             }
-            return execute(data_dir, sql);
+            if is_transaction_control(statements[0]) {
+                return execute(data_dir, sql);
+            }
+            if !is_transactional_write(statements[0]) {
+                return execute(data_dir, sql);
+            }
+            if self.default_transaction.read_only {
+                return Err(Error::new(
+                    "cannot execute write in a read-only transaction",
+                ));
+            }
+            self.execute(data_dir, "BEGIN")?;
+            return match self.execute(data_dir, sql) {
+                Ok(result) => match self.execute(data_dir, "COMMIT") {
+                    Ok(_) => Ok(result),
+                    Err(error) => {
+                        if self.transaction_root.is_some() {
+                            let _ = self.execute(data_dir, "ROLLBACK");
+                        }
+                        Err(error)
+                    }
+                },
+                Err(error) => {
+                    let _ = self.execute(data_dir, "ROLLBACK");
+                    Err(error)
+                }
+            };
         }
         if statements.len() == 1 && is_transaction_rollback(statements[0]) {
             self.discard_transaction()?;
@@ -7373,7 +7399,29 @@ mod tests {
             .is_err());
         session.execute(&root, "ROLLBACK").unwrap();
 
-        assert_eq!(open_table(&root, "session_modes").unwrap().row_count(), 1);
+        assert_eq!(
+            session
+                .execute(&root, "SELECT count(*) FROM session_modes")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(1)]]
+        );
+        assert_eq!(session.status(), b'I');
+        assert!(session
+            .execute(&root, "INSERT INTO session_modes VALUES (5)")
+            .is_err());
+        assert_eq!(session.status(), b'I');
+        session
+            .execute(
+                &root,
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            )
+            .unwrap();
+        session
+            .execute(&root, "INSERT INTO session_modes VALUES (5)")
+            .unwrap();
+
+        assert_eq!(open_table(&root, "session_modes").unwrap().row_count(), 2);
         assert_eq!(
             open_table(&root, "session_modes_external")
                 .unwrap()
