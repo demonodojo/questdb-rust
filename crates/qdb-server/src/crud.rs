@@ -79,6 +79,11 @@ struct TransactionOptions {
     read_only: Option<bool>,
 }
 
+pub struct SimpleQueryMessageResult {
+    pub completed: Vec<(String, QueryResult)>,
+    pub error: Option<Error>,
+}
+
 fn parse_transaction_begin(sql: &str) -> Option<TransactionOptions> {
     let raw = sql.trim().trim_end_matches(';').trim().to_ascii_lowercase();
     if raw.trim_end().ends_with(',') || raw.contains(",,") {
@@ -937,14 +942,29 @@ impl Session {
         &mut self,
         data_dir: &Path,
         sql: &str,
-    ) -> Result<QueryResult, Error> {
+    ) -> Result<SimpleQueryMessageResult, Error> {
         let statements = split_statements(sql)?;
-        if statements.len() <= 1 {
-            return self.execute(data_dir, sql);
+        if statements.is_empty() {
+            return Ok(SimpleQueryMessageResult {
+                completed: Vec::new(),
+                error: None,
+            });
+        }
+        if statements.len() == 1 {
+            return match self.execute(data_dir, sql) {
+                Ok(result) => Ok(SimpleQueryMessageResult {
+                    completed: vec![(statements[0].to_owned(), result)],
+                    error: None,
+                }),
+                Err(error) => Ok(SimpleQueryMessageResult {
+                    completed: Vec::new(),
+                    error: Some(error),
+                }),
+            };
         }
 
         let mut implicit_block = false;
-        let mut result = empty_result();
+        let mut completed = Vec::new();
         for statement in statements {
             if is_transaction_begin(statement) {
                 if implicit_block {
@@ -961,27 +981,44 @@ impl Session {
                             }
                         }
                     }
+                    completed.push((statement.to_owned(), empty_result()));
                     continue;
                 }
-                if self.transaction_root.is_none() {
-                    self.execute(data_dir, statement)?;
-                }
+                let result = if self.transaction_root.is_none() {
+                    match self.execute(data_dir, statement) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            return Ok(SimpleQueryMessageResult {
+                                completed,
+                                error: Some(error),
+                            })
+                        }
+                    }
+                } else {
+                    empty_result()
+                };
                 // BEGIN in an already explicit transaction is a no-op.
+                completed.push((statement.to_owned(), result));
                 continue;
             }
 
             if is_transaction_commit(statement) || is_transaction_rollback(statement) {
-                if implicit_block {
-                    if let Err(error) = self.execute(data_dir, statement) {
-                        if self.transaction_root.is_some() {
+                let result = match self.execute(data_dir, statement) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        if implicit_block && self.transaction_root.is_some() {
                             let _ = self.execute(data_dir, "ROLLBACK");
                         }
-                        return Err(error);
+                        return Ok(SimpleQueryMessageResult {
+                            completed,
+                            error: Some(error),
+                        });
                     }
+                };
+                if implicit_block {
                     implicit_block = false;
-                } else {
-                    let _ = self.execute(data_dir, statement)?;
                 }
+                completed.push((statement.to_owned(), result));
                 continue;
             }
 
@@ -990,17 +1027,25 @@ impl Session {
                     || is_set_session_characteristics(statement)
                     || is_set_transaction(statement))
             {
-                self.execute(data_dir, "BEGIN")?;
+                if let Err(error) = self.execute(data_dir, "BEGIN") {
+                    return Ok(SimpleQueryMessageResult {
+                        completed,
+                        error: Some(error),
+                    });
+                }
                 implicit_block = true;
             }
 
             match self.execute(data_dir, statement) {
-                Ok(next) => result = next,
+                Ok(result) => completed.push((statement.to_owned(), result)),
                 Err(error) => {
                     if implicit_block {
                         let _ = self.execute(data_dir, "ROLLBACK");
                     }
-                    return Err(error);
+                    return Ok(SimpleQueryMessageResult {
+                        completed,
+                        error: Some(error),
+                    });
                 }
             }
         }
@@ -1010,10 +1055,16 @@ impl Session {
                 if self.transaction_root.is_some() {
                     let _ = self.execute(data_dir, "ROLLBACK");
                 }
-                return Err(error);
+                return Ok(SimpleQueryMessageResult {
+                    completed,
+                    error: Some(error),
+                });
             }
         }
-        Ok(result)
+        Ok(SimpleQueryMessageResult {
+            completed,
+            error: None,
+        })
     }
 
     pub fn execute(&mut self, data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {

@@ -128,7 +128,14 @@ fn connection_loop(stream: &mut TcpStream, data_dir: &Path) -> std::io::Result<(
                     send_message(stream, b'I', &[0])?;
                 } else {
                     match session.execute_simple_query_message(data_dir, query) {
-                        Ok(result) => send_result(stream, query, &result)?,
+                        Ok(outcome) => {
+                            for (statement, result) in outcome.completed {
+                                send_result(stream, &statement, &result)?;
+                            }
+                            if let Some(error) = outcome.error {
+                                send_error(stream, &error)?;
+                            }
+                        }
                         Err(error) => send_error(stream, &error)?,
                     }
                 }
@@ -1346,6 +1353,10 @@ mod tests {
                 assert!(messages
                     .iter()
                     .any(|(kind, body)| *kind == b'D' && body.ends_with(b"2")));
+                assert_eq!(
+                    messages.iter().filter(|(kind, _)| *kind == b'C').count(),
+                    3
+                );
             }
             if query.starts_with("INSERT INTO implicit_rows VALUES (5)") {
                 assert!(messages
@@ -1356,6 +1367,17 @@ mod tests {
                 assert!(messages
                     .iter()
                     .any(|(kind, body)| *kind == b'D' && body.ends_with(b"5")));
+                assert_eq!(
+                    messages.iter().filter(|(kind, _)| *kind == b'C').count(),
+                    5
+                );
+            }
+            if query.starts_with("INSERT INTO implicit_rows VALUES (10)") {
+                assert!(messages.iter().any(|(kind, _)| *kind == b'E'));
+                assert_eq!(
+                    messages.iter().filter(|(kind, _)| *kind == b'C').count(),
+                    1
+                );
             }
         }
 
@@ -1367,6 +1389,7 @@ mod tests {
         send_message(&mut client, b'Q', &body).unwrap();
         let messages = read_until_ready(&mut client);
         assert!(messages.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(messages.iter().filter(|(kind, _)| *kind == b'C').count(), 2);
         assert_eq!(messages.last().unwrap().1, [b'E']);
         let mut rollback = Vec::new();
         put_cstr(&mut rollback, "ROLLBACK");

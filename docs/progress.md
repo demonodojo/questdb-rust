@@ -2364,4 +2364,11 @@ Verificación: tests focalizados, `tools/check.sh`, formato y diff-check.
 
 PostgreSQL Wire procesa ahora un mensaje simple de varias sentencias siguiendo transiciones entre bloques: `BEGIN` convierte el bloque implícito abierto en explícito (incluidas las sentencias anteriores del mensaje), `COMMIT`/`ROLLBACK` lo cierra y las sentencias siguientes abren otro bloque implícito. Un error revierte el bloque implícito completo y detiene el mensaje; dentro de un bloque explícito deja estado `E` y no ejecuta un `ROLLBACK` posterior del mismo mensaje. `simple_query_multistatement_message_commits_or_rolls_back_as_one_unit` verifica rollback retroactivo, commit explícito y autocommit posterior, error implícito y error explícito.
 
-Verificación focalizada: test de PostgreSQL Wire. Pendiente: emitir CommandComplete para cada sentencia individual del mensaje, ajustar `DEFERRABLE` y añadir SSI para `SERIALIZABLE`; el aislamiento serializable actual no es equivalente al de PostgreSQL.
+Verificación focalizada: test de PostgreSQL Wire. Pendientes transaccionales: ajustar `DEFERRABLE` y añadir SSI para `SERIALIZABLE`; el aislamiento serializable actual no es equivalente al de PostgreSQL.
+
+
+## 2026-11-28 — CommandComplete por sentencia simple-query
+
+El resultado de un mensaje simple conserva la pareja sentencia/resultado de cada comando completado. PostgreSQL Wire emite cada `CommandComplete` y filas en orden; si una sentencia falla, envía los completados previos antes del `ErrorResponse`. La regresión de transacciones simples verifica tags por comando y el orden de respuesta en fallo implícito y explícito.
+
+Verificación: `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`.
