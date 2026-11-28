@@ -2285,4 +2285,10 @@ CREATE TABLE inline/table-level y `ALTER TABLE ... ADD CONSTRAINT` aceptan `ON D
 
 Verificación: prueba focalizada, integración PostgreSQL Wire, `tools/check.sh` (53 servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`.
 
-Límites: solo FK individuales; las acciones explícitas RESTRICT, SET NULL y SET DEFAULT se rechazan. Se limita a 100.000 filas cascaded por sentencia para frenar ciclos o expansiones descontroladas. La escritura sigue siendo sobre archivos nativos no-WAL y no se afirma compatibilidad de escritura con QuestDB.
+Límites: solo FK individuales; las acciones explícitas RESTRICT, SET NULL y SET DEFAULT se rechazan. No hay tope por cantidad de filas; una transición repetida por la misma FK con filas aún coincidentes se detecta como ciclo/conflicto y aborta antes de publicar. La escritura sigue siendo sobre archivos nativos no-WAL y no se afirma compatibilidad de escritura con QuestDB.
+
+## 2026-11-28 — retirar el tope fijo de filas en CASCADE
+
+Retiré el guard de 100.000 filas. La protección ahora identifica transiciones por tabla/columna de ambos lados y valores exactos (incluidos los bits de FLOAT/DOUBLE); si una FK vuelve a recorrer la misma transición y todavía encuentra filas, se trata como ciclo/conflicto y la operación staging se descarta. Esto mantiene el rechazo seguro de cascadas que no progresan sin limitar una cascada válida por su cardinalidad.
+
+`cascade_propagates_more_than_one_hundred_thousand_rows` verifica la propagación de 100.001 filas; la regresión recursiva sigue cubriendo rollback y no publicación ante restricciones. Verificación: pruebas CASCADE focalizadas, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`.

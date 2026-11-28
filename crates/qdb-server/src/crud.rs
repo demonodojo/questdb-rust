@@ -6,7 +6,7 @@ use qdb_storage::{
     replace_table_schema, ColumnDefinition, ColumnMeta, Table,
 };
 use qdb_types::{Error, Scalar, TAG_INT};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{RwLock, RwLockWriteGuard};
@@ -2451,6 +2451,51 @@ struct CascadeChange {
     after: Option<Vec<Scalar>>,
 }
 
+#[derive(Eq, Hash, PartialEq)]
+enum CascadeValueKey {
+    Null,
+    Boolean(bool),
+    Byte(i8),
+    Short(i16),
+    Char(u16),
+    Int(i32),
+    Long(i64),
+    Float(u32),
+    Double(u64),
+    Date(i64),
+    Timestamp(i64),
+    Text(String),
+}
+
+impl From<&Scalar> for CascadeValueKey {
+    fn from(value: &Scalar) -> Self {
+        match value {
+            Scalar::Null => Self::Null,
+            Scalar::Boolean(value) => Self::Boolean(*value),
+            Scalar::Byte(value) => Self::Byte(*value),
+            Scalar::Short(value) => Self::Short(*value),
+            Scalar::Char(value) => Self::Char(*value),
+            Scalar::Int(value) => Self::Int(*value),
+            Scalar::Long(value) => Self::Long(*value),
+            Scalar::Float(value) => Self::Float(value.to_bits()),
+            Scalar::Double(value) => Self::Double(value.to_bits()),
+            Scalar::Date(value) => Self::Date(*value),
+            Scalar::Timestamp(value) => Self::Timestamp(*value),
+            Scalar::Text(value) => Self::Text(value.clone()),
+        }
+    }
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct CascadeTransitionKey {
+    parent_table: String,
+    parent_column: String,
+    child_table: String,
+    child_column: String,
+    old_value: CascadeValueKey,
+    new_value: Option<CascadeValueKey>,
+}
+
 struct IncomingForeignKey {
     child_table: String,
     child_column: String,
@@ -2702,7 +2747,7 @@ fn apply_mutation_cascades(
         },
     );
     let mut pending = VecDeque::from([(target_table.to_string(), changes)]);
-    let mut visited_changes = 0usize;
+    let mut visited_transitions = HashSet::new();
     while let Some((parent_name, changes)) = pending.pop_front() {
         let parent_table = working
             .get(&parent_name)
@@ -2755,14 +2800,10 @@ fn apply_mutation_cascades(
                 if new_value.is_some_and(|value| scalar_equal(value, old_value)) {
                     continue;
                 }
-                let matching = child
-                    .rows
+                if !child_values_before
                     .iter()
-                    .enumerate()
-                    .filter(|(index, _)| scalar_equal(&child_values_before[*index], old_value))
-                    .map(|(index, _)| index)
-                    .collect::<Vec<_>>();
-                if matching.is_empty() {
+                    .any(|value| scalar_equal(value, old_value))
+                {
                     continue;
                 }
                 let cascade = if new_value.is_some() {
@@ -2776,29 +2817,30 @@ fn apply_mutation_cascades(
                         foreign_key.child_table
                     )));
                 }
-                for row_index in matching {
-                    if removed_rows[row_index] {
-                        continue;
-                    }
-                    let before = child.rows[row_index].clone();
-                    if let Some(new_value) = new_value {
-                        child.rows[row_index][child_column] = new_value.clone();
-                        child_changes.push(CascadeChange {
-                            before,
-                            after: Some(child.rows[row_index].clone()),
-                        });
-                    } else {
-                        removed_rows[row_index] = true;
-                        child_changes.push(CascadeChange {
-                            before,
-                            after: None,
-                        });
-                    }
-                    visited_changes += 1;
-                    if visited_changes > 100_000 {
-                        return Err(Error::new("foreign-key cascade exceeded its row limit"));
-                    }
+                let transition = CascadeTransitionKey {
+                    parent_table: parent_name.clone(),
+                    parent_column: foreign_key.parent_column.clone(),
+                    child_table: foreign_key.child_table.clone(),
+                    child_column: foreign_key.child_column.clone(),
+                    old_value: CascadeValueKey::from(old_value),
+                    new_value: new_value.map(CascadeValueKey::from),
+                };
+                if !visited_transitions.insert(transition) {
+                    return Err(Error::new(format!(
+                        "cyclic foreign-key cascade revisited `{parent_name}.{}` → `{}.{}`",
+                        foreign_key.parent_column,
+                        foreign_key.child_table,
+                        foreign_key.child_column
+                    )));
                 }
+                child_changes.extend(apply_cascade_to_matching_rows(
+                    &mut child.rows,
+                    &child_values_before,
+                    &mut removed_rows,
+                    child_column,
+                    old_value,
+                    new_value,
+                ));
             }
             if removed_rows.iter().any(|removed| *removed) {
                 let mut index = 0;
@@ -2826,6 +2868,37 @@ fn apply_mutation_cascades(
         )?;
     }
     Ok(())
+}
+
+fn apply_cascade_to_matching_rows(
+    rows: &mut [Vec<Scalar>],
+    values_before: &[Scalar],
+    removed_rows: &mut [bool],
+    column_index: usize,
+    old_value: &Scalar,
+    new_value: Option<&Scalar>,
+) -> Vec<CascadeChange> {
+    let mut changes = Vec::new();
+    for (row_index, value) in values_before.iter().enumerate() {
+        if removed_rows[row_index] || !scalar_equal(value, old_value) {
+            continue;
+        }
+        let before = rows[row_index].clone();
+        if let Some(new_value) = new_value {
+            rows[row_index][column_index] = new_value.clone();
+            changes.push(CascadeChange {
+                before,
+                after: Some(rows[row_index].clone()),
+            });
+        } else {
+            removed_rows[row_index] = true;
+            changes.push(CascadeChange {
+                before,
+                after: None,
+            });
+        }
+    }
+    changes
 }
 
 fn execute_mutation_parsed(
@@ -5153,6 +5226,26 @@ mod tests {
         assert_eq!(open_table(&root, "grandchildren").unwrap().row_count(), 0);
         assert!(open_table(&root, "alter_children").is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cascade_propagates_more_than_one_hundred_thousand_rows() {
+        let count = 100_001;
+        let mut rows = (0..count)
+            .map(|id| vec![Scalar::Long(id as i64), Scalar::Long(7)])
+            .collect::<Vec<_>>();
+        let values_before = rows.iter().map(|row| row[1].clone()).collect::<Vec<_>>();
+        let mut removed_rows = vec![false; rows.len()];
+        let changes = apply_cascade_to_matching_rows(
+            &mut rows,
+            &values_before,
+            &mut removed_rows,
+            1,
+            &Scalar::Long(7),
+            Some(&Scalar::Long(8)),
+        );
+        assert_eq!(changes.len(), count);
+        assert!(rows.iter().all(|row| row[1] == Scalar::Long(8)));
     }
 
     #[test]
