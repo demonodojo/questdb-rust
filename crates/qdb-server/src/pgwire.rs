@@ -312,6 +312,8 @@ fn send_command_complete(
         "SAVEPOINT".to_string()
     } else if upper.starts_with("RELEASE") {
         "RELEASE".to_string()
+    } else if upper.starts_with("SET TRANSACTION") {
+        "SET".to_string()
     } else {
         "OK".to_string()
     };

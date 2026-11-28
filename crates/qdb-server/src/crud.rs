@@ -69,8 +69,8 @@ enum TransactionIsolation {
 
 #[derive(Clone, Copy)]
 struct TransactionOptions {
-    isolation: TransactionIsolation,
-    read_only: bool,
+    isolation: Option<TransactionIsolation>,
+    read_only: Option<bool>,
 }
 
 fn parse_transaction_begin(sql: &str) -> Option<TransactionOptions> {
@@ -95,8 +95,8 @@ fn parse_transaction_begin(sql: &str) -> Option<TransactionOptions> {
         index += 1;
     }
     let mut options = TransactionOptions {
-        isolation: TransactionIsolation::ReadCommitted,
-        read_only: false,
+        isolation: None,
+        read_only: None,
     };
     let mut isolation_seen = false;
     let mut access_seen = false;
@@ -105,7 +105,7 @@ fn parse_transaction_begin(sql: &str) -> Option<TransactionOptions> {
         match word {
             "isolation" if !isolation_seen && words.get(index) == Some(&"level") => {
                 index += 1;
-                options.isolation = match words.get(index).copied()? {
+                options.isolation = Some(match words.get(index).copied()? {
                     "read" => {
                         index += 1;
                         match words.get(index).copied()? {
@@ -125,11 +125,11 @@ fn parse_transaction_begin(sql: &str) -> Option<TransactionOptions> {
                         TransactionIsolation::Serializable
                     }
                     _ => return None,
-                };
+                });
                 isolation_seen = true;
             }
             "read" if !access_seen => {
-                options.read_only = match words.get(index).copied()? {
+                options.read_only = Some(match words.get(index).copied()? {
                     "only" => {
                         index += 1;
                         true
@@ -139,7 +139,7 @@ fn parse_transaction_begin(sql: &str) -> Option<TransactionOptions> {
                         false
                     }
                     _ => return None,
-                };
+                });
                 access_seen = true;
             }
             "not" if words.get(index) == Some(&"deferrable") => index += 1,
@@ -152,6 +152,25 @@ fn parse_transaction_begin(sql: &str) -> Option<TransactionOptions> {
 
 fn is_transaction_begin(sql: &str) -> bool {
     parse_transaction_begin(sql).is_some()
+}
+
+fn is_set_transaction(sql: &str) -> bool {
+    sql.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("set transaction")
+}
+
+fn parse_set_transaction(sql: &str) -> Option<TransactionOptions> {
+    let normalized = sql.trim().trim_end_matches(';').trim();
+    let options = normalized.get("set transaction".len()..)?.trim();
+    if !normalized
+        .get(.."set transaction".len())?
+        .eq_ignore_ascii_case("set transaction")
+        || options.is_empty()
+    {
+        return None;
+    }
+    parse_transaction_begin(&format!("BEGIN {options}"))
 }
 
 fn is_transaction_commit(sql: &str) -> bool {
@@ -828,6 +847,7 @@ pub struct Session {
     base_entries: Option<HashMap<OsString, u64>>,
     isolation: TransactionIsolation,
     read_only: bool,
+    transaction_started: bool,
     dirty: bool,
     failed: bool,
 }
@@ -848,6 +868,7 @@ impl Session {
             base_entries: None,
             isolation: TransactionIsolation::ReadCommitted,
             read_only: false,
+            transaction_started: false,
             dirty: false,
             failed: false,
         }
@@ -896,8 +917,11 @@ impl Session {
             self.stage_lock = Some(stage_lock);
             self.savepoints.clear();
             self.base_entries = Some(base_entries);
-            self.isolation = options.isolation;
-            self.read_only = options.read_only;
+            self.isolation = options
+                .isolation
+                .unwrap_or(TransactionIsolation::ReadCommitted);
+            self.read_only = options.read_only.unwrap_or(false);
+            self.transaction_started = false;
             self.dirty = false;
             self.failed = false;
             if statements.len() == 1 {
@@ -924,6 +948,9 @@ impl Session {
         if self.transaction_root.is_none() {
             if parse_savepoint_command(statements[0])?.is_some() {
                 return Err(Error::new("SAVEPOINT requires an active transaction"));
+            }
+            if is_set_transaction(statements[0]) {
+                return Err(Error::new("SET TRANSACTION requires an active transaction"));
             }
             return execute(data_dir, sql);
         }
@@ -1036,6 +1063,28 @@ impl Session {
             self.failed = false;
             self.savepoints.clear();
             return result.map(|()| empty_result());
+        }
+        if statements.len() == 1 && is_set_transaction(statements[0]) {
+            if self.failed {
+                return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
+            }
+            if self.transaction_started {
+                self.failed = true;
+                return Err(Error::new(
+                    "SET TRANSACTION must be called before the first query or data modification",
+                ));
+            }
+            let Some(options) = parse_set_transaction(statements[0]) else {
+                self.failed = true;
+                return Err(Error::new("invalid SET TRANSACTION characteristics"));
+            };
+            if let Some(isolation) = options.isolation {
+                self.isolation = isolation;
+            }
+            if let Some(read_only) = options.read_only {
+                self.read_only = read_only;
+            }
+            return Ok(empty_result());
         }
         if statements.len() == 1 {
             match parse_savepoint_command(statements[0]) {
@@ -1198,6 +1247,7 @@ impl Session {
         }
         match execute_unlocked(&root, sql) {
             Ok(result) => {
+                self.transaction_started = true;
                 self.dirty |= is_transactional_write(sql);
                 Ok(result)
             }
@@ -1228,7 +1278,10 @@ impl Session {
                 }
             }
             match describe_unlocked(&root, sql) {
-                Ok(result) => Ok(result),
+                Ok(result) => {
+                    self.transaction_started = true;
+                    Ok(result)
+                }
                 Err(error) => {
                     self.failed = true;
                     Err(error)
@@ -1251,6 +1304,7 @@ impl Session {
         self.dirty = false;
         self.isolation = TransactionIsolation::ReadCommitted;
         self.read_only = false;
+        self.transaction_started = false;
         self.failed = false;
         self.savepoints.clear();
         cleanup.map(|_| ())
@@ -4966,6 +5020,7 @@ fn is_transaction_control(sql: &str) -> bool {
             | "abort work"
             | "abort transaction"
     ) || parse_savepoint_command(sql).ok().flatten().is_some()
+        || is_set_transaction(sql)
 }
 
 fn is_transactional_write(sql: &str) -> bool {
@@ -6990,8 +7045,12 @@ mod tests {
         execute(&root, "INSERT INTO mode_other_rows VALUES (1)").unwrap();
 
         let mut reader = Session::new();
+        reader.execute(&root, "BEGIN").unwrap();
         reader
-            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(
+                &root,
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            )
             .unwrap();
         assert_eq!(
             reader
@@ -7013,6 +7072,17 @@ mod tests {
             .is_err());
         assert_eq!(reader.status(), b'E');
         reader.execute(&root, "ROLLBACK").unwrap();
+
+        let mut late_setting = Session::new();
+        late_setting.execute(&root, "BEGIN").unwrap();
+        late_setting
+            .execute(&root, "SELECT count(*) FROM mode_rows")
+            .unwrap();
+        assert!(late_setting
+            .execute(&root, "SET TRANSACTION READ ONLY")
+            .is_err());
+        assert_eq!(late_setting.status(), b'E');
+        late_setting.execute(&root, "ROLLBACK").unwrap();
 
         let mut repeatable_writer = Session::new();
         repeatable_writer

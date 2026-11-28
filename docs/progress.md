@@ -2322,7 +2322,7 @@ Brechas para compatibilidad PostgreSQL completa: después de una escritura local
 
 `BEGIN` y `START TRANSACTION` aceptan `ISOLATION LEVEL READ UNCOMMITTED/READ COMMITTED/REPEATABLE READ/SERIALIZABLE` y `READ ONLY/READ WRITE`, en ambas posiciones de opciones. READ UNCOMMITTED usa el comportamiento READ COMMITTED de PostgreSQL; REPEATABLE READ y SERIALIZABLE conservan la copia inicial; READ ONLY rechaza mutaciones y deja la transacción en estado abortado hasta ROLLBACK. `transaction_modes_keep_repeatable_snapshot_and_enforce_read_only` cubre snapshot repetible, rechazo de escritura/estado `E` y transacción serializable de escritura.
 
-Verificación focalizada: `cargo test -p qdb-server transaction_modes_keep_repeatable_snapshot_and_enforce_read_only`, formato y diff-check. SERIALIZABLE conserva snapshot fijo y rechaza al confirmar cualquier cambio concurrente de la base completa; esta validación optimista evita pérdida/escritura sesgada bajo conflictos observados, pero no implementa SSI ni garantías equivalentes a PostgreSQL. `SET TRANSACTION`, `SET SESSION CHARACTERISTICS`, DEFERRABLE efectivo y demás reglas temporales de configuración siguen pendientes.
+Verificación focalizada: `cargo test -p qdb-server transaction_modes_keep_repeatable_snapshot_and_enforce_read_only`, formato y diff-check. SERIALIZABLE conserva snapshot fijo y rechaza al confirmar cualquier cambio concurrente de la base completa; esta validación optimista evita pérdida/escritura sesgada bajo conflictos observados, pero no implementa SSI ni garantías equivalentes a PostgreSQL. `SET SESSION CHARACTERISTICS`, DEFERRABLE efectivo y demás reglas temporales de configuración siguen pendientes.
 
 
 ## 2026-11-28 — merge READ COMMITTED por entrada nativa
@@ -2330,3 +2330,10 @@ Verificación focalizada: `cargo test -p qdb-server transaction_modes_keep_repea
 Las sesiones READ COMMITTED ahora comparan y mezclan entradas de primer nivel de `db` por separado; REPEATABLE READ conserva su snapshot durante las sentencias y mezcla al confirmar las entradas externas no tocadas. Antes de cada sentencia, el staging se reconstruye con la última base confirmada y se superponen las entradas modificadas localmente; las huellas base avanzan solo para entradas no tocadas. COMMIT vuelve a mezclar la última base confirmada antes de validar conflictos solo en entradas cambiadas por la transacción, conservando escrituras concurrentes en otras tablas incluso si llegaron tras la última sentencia de la sesión. La regresión `concurrent_transaction_commit_detects_snapshot_conflict_without_lost_updates` cubre lectura tras escritura de un commit independiente, confirmación de ambos y rechazo de conflicto sobre una entrada que ambas transacciones tocan. Savepoints restauran también sus huellas al hacer ROLLBACK TO.
 
 Límite: la unidad de conflicto es una entrada de primer nivel (normalmente una tabla nativa), no una fila. Una escritura concurrente distinta dentro de la misma tabla todavía genera conflicto conservador; tampoco se ha probado contra modificaciones externas hechas por QuestDB mientras su motor tiene la base abierta.
+
+
+## 2026-11-28 — SET TRANSACTION antes de la primera consulta
+
+La sesión PostgreSQL acepta `SET TRANSACTION ISOLATION LEVEL ...` y `SET TRANSACTION READ ONLY/READ WRITE` antes de ejecutar una consulta o mutación. Los ajustes parciales conservan las demás características; un intento tardío aborta la transacción y requiere ROLLBACK. El command tag PostgreSQL es `SET`. `transaction_modes_keep_repeatable_snapshot_and_enforce_read_only` también cubre configuración previa y rechazo tardío.
+
+Verificación focalizada: test de modos y `cargo check -p qdb-server`. Falta verificar este ciclo por PostgreSQL Wire y sigue pendiente `SET SESSION CHARACTERISTICS`.
