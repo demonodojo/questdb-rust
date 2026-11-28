@@ -200,7 +200,14 @@ fn ilp_tcp_appends_fixed_string_varchar_and_new_symbol_values() {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(appended, "ILP row was not committed");
+    if !appended {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!(
+            "ILP row was not committed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     let table = qdb_storage::open_table(&data_dir, "append_probe").unwrap();
     assert_eq!(
         table.columns[1],

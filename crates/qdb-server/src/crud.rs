@@ -19,8 +19,11 @@ struct SchemaOptions {
     default_expr: Option<String>,
     not_null: bool,
     primary_key: bool,
+    primary_key_name: Option<String>,
     unique: bool,
+    unique_name: Option<String>,
     reference: Option<String>,
+    reference_name: Option<String>,
 }
 
 impl SchemaOptions {
@@ -28,8 +31,11 @@ impl SchemaOptions {
         self.default_expr.is_none()
             && !self.not_null
             && !self.primary_key
+            && self.primary_key_name.is_none()
             && !self.unique
+            && self.unique_name.is_none()
             && self.reference.is_none()
+            && self.reference_name.is_none()
     }
 }
 
@@ -846,9 +852,9 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     }
     let mut columns = Vec::new();
     let mut schema_options = Vec::new();
-    let mut primary_key_columns = Vec::new();
-    let mut unique_columns = Vec::new();
-    let mut foreign_keys = Vec::new();
+    let mut primary_key_columns = Vec::<(String, Option<String>)>::new();
+    let mut unique_columns = Vec::<(String, Option<String>)>::new();
+    let mut foreign_keys = Vec::<(String, String, Option<String>)>::new();
     for definition in split_top_level(body, b',')? {
         let definition = definition.trim();
         let lower_definition = definition.to_ascii_lowercase();
@@ -857,16 +863,28 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             || lower_definition.starts_with("foreign ")
             || lower_definition.starts_with("constraint ")
         {
-            if let Some(column) = single_constraint_column(definition, "primary key")? {
-                primary_key_columns.push(column.to_ascii_lowercase());
+            let (constraint_name, body) = strip_constraint_name(definition)?;
+            let mut recognized = false;
+            if let Some(column) = single_constraint_column(body, "primary key")? {
+                primary_key_columns.push((column.to_ascii_lowercase(), constraint_name.clone()));
+                recognized = true;
             }
-            if let Some(column) = single_constraint_column(definition, "unique")? {
-                unique_columns.push(column.to_ascii_lowercase());
+            if let Some(column) = single_constraint_column(body, "unique")? {
+                unique_columns.push((column.to_ascii_lowercase(), constraint_name.clone()));
+                recognized = true;
             }
-            if let Some(column) = single_constraint_column(definition, "foreign key")? {
-                let reference = parse_references_clause(definition)?
+            if let Some(column) = single_constraint_column(body, "foreign key")? {
+                let reference = parse_references_clause(body)?
                     .ok_or_else(|| Error::new("FOREIGN KEY requires REFERENCES"))?;
-                foreign_keys.push((column.to_ascii_lowercase(), reference));
+                foreign_keys.push((
+                    column.to_ascii_lowercase(),
+                    reference,
+                    constraint_name.clone(),
+                ));
+                recognized = true;
+            }
+            if !recognized {
+                return Err(Error::new("unsupported CREATE TABLE constraint"));
             }
             continue;
         }
@@ -901,39 +919,69 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         let unique = find_keyword_outside(definition, 0, "unique").is_some();
         let reference = parse_references_clause(definition)?;
         let not_null = find_keyword_outside(definition, 0, "not null").is_some();
+        let primary_key_name = named_inline_constraint(definition, "primary key")?;
+        let unique_name = if primary_key {
+            None
+        } else {
+            named_inline_constraint(definition, "unique")?
+        };
+        let reference_name = named_inline_constraint(definition, "references")?;
         schema_options.push(SchemaOptions {
             default_expr,
-            not_null: not_null || primary_key,
+            not_null,
             primary_key,
+            primary_key_name,
             unique: unique || primary_key,
+            unique_name,
             reference,
+            reference_name,
         });
         columns.push(ColumnDefinition {
             name: column_name.to_ascii_lowercase(),
             type_tag,
         });
     }
-    for name in unique_columns {
+    for (name, constraint_name) in unique_columns {
         let index = columns
             .iter()
             .position(|column| column.name.eq_ignore_ascii_case(&name))
             .ok_or_else(|| Error::new(format!("UNIQUE column `{name}` does not exist")))?;
         schema_options[index].unique = true;
+        schema_options[index].unique_name = Some(
+            constraint_name
+                .unwrap_or_else(|| format!("{}_{}_key", table_name, columns[index].name)),
+        );
     }
-    for name in primary_key_columns {
+    for (name, constraint_name) in primary_key_columns {
         let index = columns
             .iter()
             .position(|column| column.name.eq_ignore_ascii_case(&name))
             .ok_or_else(|| Error::new(format!("PRIMARY KEY column `{name}` does not exist")))?;
-        schema_options[index].not_null = true;
         schema_options[index].primary_key = true;
+        schema_options[index].primary_key_name =
+            Some(constraint_name.unwrap_or_else(|| format!("{}_pkey", table_name)));
     }
-    for (name, reference) in foreign_keys {
+    for (name, reference, constraint_name) in foreign_keys {
         let index = columns
             .iter()
             .position(|column| column.name.eq_ignore_ascii_case(&name))
             .ok_or_else(|| Error::new(format!("FOREIGN KEY column `{name}` does not exist")))?;
         schema_options[index].reference = Some(reference);
+        schema_options[index].reference_name = Some(
+            constraint_name
+                .unwrap_or_else(|| format!("{}_{}_fkey", table_name, columns[index].name)),
+        );
+    }
+    for (column, options) in columns.iter().zip(&mut schema_options) {
+        if options.primary_key && options.primary_key_name.is_none() {
+            options.primary_key_name = Some(format!("{}_pkey", table_name));
+        }
+        if options.unique && !options.primary_key && options.unique_name.is_none() {
+            options.unique_name = Some(format!("{}_{}_key", table_name, column.name));
+        }
+        if options.reference.is_some() && options.reference_name.is_none() {
+            options.reference_name = Some(format!("{}_{}_fkey", table_name, column.name));
+        }
     }
     for index in 0..schema_options.len() {
         if let Some(reference) = schema_options[index].reference.clone() {
@@ -1016,7 +1064,16 @@ fn execute_alter(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     at = skip_space(trimmed, at);
     let (table_name, table_end) = read_identifier(trimmed, at)?;
     let table_name = table_name.to_ascii_lowercase();
-    at = skip_keyword(&lower, table_end, "add")?;
+    at = skip_space(trimmed, table_end);
+    if lower[at..].starts_with("drop")
+        && lower[at + "drop".len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
+    {
+        return execute_alter_drop_constraint(data_dir, &table_name, &trimmed[at..]);
+    }
+    at = skip_keyword(&lower, at, "add")?;
     at = skip_space(trimmed, at);
     if lower[at..].starts_with("constraint")
         && lower[at + "constraint".len()..]
@@ -1045,7 +1102,16 @@ fn execute_alter(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     }
 
     let table = open_table(data_dir, &table_name)?;
-    let (column, option) = parse_column_definition(definition)?;
+    let (column, mut option) = parse_column_definition(definition)?;
+    if option.primary_key && option.primary_key_name.is_none() {
+        option.primary_key_name = Some(format!("{table_name}_pkey"));
+    }
+    if option.unique && !option.primary_key && option.unique_name.is_none() {
+        option.unique_name = Some(format!("{table_name}_{}_key", column.name));
+    }
+    if option.reference.is_some() && option.reference_name.is_none() {
+        option.reference_name = Some(format!("{table_name}_{}_fkey", column.name));
+    }
     if table.column_index(&column.name).is_some() {
         if if_not_exists {
             return Ok(empty_result());
@@ -1129,7 +1195,8 @@ fn execute_alter_add_constraint(
     definition: &str,
 ) -> Result<QueryResult, Error> {
     let after_keyword = skip_space(definition, "constraint".len());
-    let (_constraint_name, constraint_end) = read_identifier(definition, after_keyword)?;
+    let (constraint_name, constraint_end) = read_identifier(definition, after_keyword)?;
+    let constraint_name = constraint_name.to_ascii_lowercase();
     let constraint = definition[skip_space(definition, constraint_end)..].trim();
     let constraint_lower = constraint.to_ascii_lowercase();
     let table = open_table(data_dir, table_name)?;
@@ -1173,11 +1240,24 @@ fn execute_alter_add_constraint(
                     "composite PRIMARY KEY constraints are unsupported",
                 ));
             }
+            if options[column_index].primary_key {
+                return Err(Error::new(format!(
+                    "column `{column_name}` already has a PRIMARY KEY constraint"
+                )));
+            }
             options[column_index].primary_key = true;
-            options[column_index].not_null = true;
             options[column_index].unique = true;
+            options[column_index].primary_key_name = Some(constraint_name.clone());
         }
-        "unique" => options[column_index].unique = true,
+        "unique" => {
+            if options[column_index].unique_name.is_some() {
+                return Err(Error::new(format!(
+                    "column `{column_name}` already has a UNIQUE constraint"
+                )));
+            }
+            options[column_index].unique = true;
+            options[column_index].unique_name = Some(constraint_name.clone());
+        }
         "foreign key" => {
             if options[column_index].reference.is_some() {
                 return Err(Error::new(format!(
@@ -1191,6 +1271,7 @@ fn execute_alter_add_constraint(
                 &reference,
                 table.meta.columns[column_index].tag,
             )?);
+            options[column_index].reference_name = Some(constraint_name.clone());
         }
         _ => unreachable!(),
     }
@@ -1312,10 +1393,17 @@ fn parse_column_definition(definition: &str) -> Result<(ColumnDefinition, Schema
         },
         SchemaOptions {
             default_expr,
-            not_null: not_null || primary_key,
+            not_null,
             primary_key,
+            primary_key_name: named_inline_constraint(definition, "primary key")?,
             unique: unique || primary_key,
+            unique_name: if primary_key {
+                None
+            } else {
+                named_inline_constraint(definition, "unique")?
+            },
             reference,
+            reference_name: named_inline_constraint(definition, "references")?,
         },
     ))
 }
@@ -1339,6 +1427,37 @@ fn single_constraint_column(definition: &str, constraint: &str) -> Result<Option
         return Err(Error::new(format!("invalid {constraint} column list")));
     }
     Ok(Some(column))
+}
+
+fn strip_constraint_name(definition: &str) -> Result<(Option<String>, &str), Error> {
+    let lower = definition.to_ascii_lowercase();
+    if !lower.starts_with("constraint")
+        || !lower["constraint".len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
+    {
+        return Ok((None, definition));
+    }
+    let name_start = skip_space(definition, "constraint".len());
+    let (name, end) = read_identifier(definition, name_start)?;
+    let body_start = skip_space(definition, end);
+    Ok((Some(name.to_ascii_lowercase()), &definition[body_start..]))
+}
+
+fn named_inline_constraint(definition: &str, constraint: &str) -> Result<Option<String>, Error> {
+    let Some(at) = find_keyword_outside(definition, 0, "constraint") else {
+        return Ok(None);
+    };
+    let tail = &definition[at + "constraint".len()..];
+    let name_start = skip_space(tail, 0);
+    let (name, name_end) = read_identifier(tail, name_start)?;
+    let rest = &tail[skip_space(tail, name_end)..];
+    if find_keyword_outside(rest, 0, constraint).is_some() {
+        Ok(Some(name.to_ascii_lowercase()))
+    } else {
+        Ok(None)
+    }
 }
 
 fn parse_references_clause(definition: &str) -> Result<Option<String>, Error> {
@@ -1547,10 +1666,79 @@ fn create_schema_catalog(data_dir: &Path) -> Result<(), Error> {
 }
 
 fn encode_schema_options(options: &SchemaOptions) -> String {
-    format!(
-        "@QDBMETA1|{}",
-        options.default_expr.as_deref().unwrap_or("")
-    )
+    let has_names = options.primary_key_name.is_some()
+        || options.unique_name.is_some()
+        || options.reference_name.is_some();
+    if options.primary_key || has_names {
+        let fields = [
+            options.default_expr.as_deref().unwrap_or(""),
+            options.primary_key_name.as_deref().unwrap_or(""),
+            options.unique_name.as_deref().unwrap_or(""),
+            options.reference_name.as_deref().unwrap_or(""),
+        ];
+        let mut encoded = String::from("@QDBMETA2|");
+        for field in fields {
+            encoded.push_str(&field.len().to_string());
+            encoded.push(':');
+            encoded.push_str(field);
+        }
+        encoded
+    } else {
+        format!(
+            "@QDBMETA1|{}",
+            options.default_expr.as_deref().unwrap_or("")
+        )
+    }
+}
+
+type DecodedSchemaMetadata = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Error> {
+    if let Some(mut tail) = expression.strip_prefix("@QDBMETA2|") {
+        let mut fields = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let colon = tail
+                .find(':')
+                .ok_or_else(|| Error::new("native schema metadata is truncated"))?;
+            let length = tail[..colon]
+                .parse::<usize>()
+                .map_err(|_| Error::new("native schema metadata has an invalid length"))?;
+            tail = &tail[colon + 1..];
+            let value = tail
+                .get(..length)
+                .ok_or_else(|| Error::new("native schema metadata is truncated"))?;
+            fields.push(value.to_string());
+            tail = &tail[length..];
+        }
+        if !tail.is_empty() {
+            return Err(Error::new("native schema metadata has trailing bytes"));
+        }
+        let mut fields = fields.into_iter();
+        let default = fields.next().unwrap();
+        let primary_key = fields.next().unwrap();
+        let unique = fields.next().unwrap();
+        let reference = fields.next().unwrap();
+        return Ok((
+            (!default.is_empty()).then_some(default),
+            (!primary_key.is_empty()).then_some(primary_key),
+            (!unique.is_empty()).then_some(unique),
+            (!reference.is_empty()).then_some(reference),
+        ));
+    }
+    if let Some(value) = expression.strip_prefix("@QDBMETA1|") {
+        return Ok((
+            (!value.is_empty()).then(|| value.to_string()),
+            None,
+            None,
+            None,
+        ));
+    }
+    Ok((Some(expression.to_string()), None, None, None))
 }
 
 fn schema_options(
@@ -1594,18 +1782,15 @@ fn schema_options(
                 ))
             }
         };
-        let expression = match &table.columns[expression_index][row_index] {
-            Scalar::Text(expression) if expression.starts_with("@QDBMETA1|") => {
-                let value = &expression["@QDBMETA1|".len()..];
-                (!value.is_empty()).then(|| value.to_string())
-            }
-            Scalar::Text(expression) => Some(expression.clone()),
-            _ => {
-                return Err(Error::new(
-                    "native defaults table has an invalid default_expr",
-                ))
-            }
-        };
+        let (expression, primary_key_name, unique_name, reference_name) =
+            match &table.columns[expression_index][row_index] {
+                Scalar::Text(expression) => decode_schema_options(expression)?,
+                _ => {
+                    return Err(Error::new(
+                        "native defaults table has an invalid default_expr",
+                    ))
+                }
+            };
         let index = target
             .column_index(column_name)
             .ok_or_else(|| Error::new("native defaults table references a missing column"))?;
@@ -1645,11 +1830,159 @@ fn schema_options(
             default_expr: expression,
             not_null,
             primary_key,
+            primary_key_name,
             unique,
+            unique_name,
             reference,
+            reference_name,
         };
+        if options[index].primary_key && options[index].primary_key_name.is_none() {
+            options[index].primary_key_name = Some(format!("{target_name}_pkey"));
+        }
+        if options[index].unique
+            && !options[index].primary_key
+            && options[index].unique_name.is_none()
+        {
+            options[index].unique_name = Some(format!("{target_name}_{column_name}_key"));
+        }
+        if options[index].reference.is_some() && options[index].reference_name.is_none() {
+            options[index].reference_name = Some(format!("{target_name}_{column_name}_fkey"));
+        }
     }
     Ok(options)
+}
+
+fn execute_alter_drop_constraint(
+    data_dir: &Path,
+    table_name: &str,
+    definition: &str,
+) -> Result<QueryResult, Error> {
+    let lower = definition.to_ascii_lowercase();
+    let mut at = skip_keyword(&lower, 0, "drop")?;
+    at = skip_space(definition, at);
+    if lower[at..].starts_with("constraint")
+        && lower[at + "constraint".len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
+    {
+        at += "constraint".len();
+    } else {
+        return Err(Error::new("ALTER TABLE DROP requires CONSTRAINT"));
+    }
+    at = skip_space(definition, at);
+    let if_exists = lower[at..].starts_with("if exists");
+    if if_exists {
+        at += "if exists".len();
+    }
+    at = skip_space(definition, at);
+    let (name, end) = read_identifier(definition, at)?;
+    if !definition[end..].trim().is_empty() {
+        return Err(Error::new("unsupported ALTER TABLE DROP CONSTRAINT clause"));
+    }
+    let name = name.to_ascii_lowercase();
+    let table = open_table(data_dir, table_name)?;
+    let mut options = schema_options(data_dir, table_name, &table)?;
+    let found = options.iter().enumerate().find_map(|(index, option)| {
+        if option.primary_key_name.as_deref() == Some(&name) {
+            Some((index, "primary key"))
+        } else if option.unique_name.as_deref() == Some(&name) {
+            Some((index, "unique"))
+        } else if option.reference_name.as_deref() == Some(&name) {
+            Some((index, "foreign key"))
+        } else {
+            None
+        }
+    });
+    let Some((column_index, kind)) = found else {
+        if if_exists {
+            return Ok(empty_result());
+        }
+        return Err(Error::new(format!(
+            "constraint `{name}` does not exist on table `{table_name}`"
+        )));
+    };
+    match kind {
+        "primary key" => {
+            options[column_index].primary_key = false;
+            options[column_index].primary_key_name = None;
+            options[column_index].unique = options[column_index].unique_name.is_some();
+        }
+        "unique" => {
+            options[column_index].unique_name = None;
+            options[column_index].unique = options[column_index].primary_key;
+        }
+        "foreign key" => {
+            options[column_index].reference = None;
+            options[column_index].reference_name = None;
+        }
+        _ => unreachable!(),
+    }
+    if kind != "foreign key" && !options[column_index].unique && !options[column_index].primary_key
+    {
+        ensure_no_foreign_keys_to_column(
+            data_dir,
+            table_name,
+            &table.meta.columns[column_index].name,
+        )?;
+    }
+
+    let metadata = table
+        .meta
+        .columns
+        .iter()
+        .zip(&options)
+        .filter(|(_, option)| !option.is_empty())
+        .map(|(column, option)| (column.name.clone(), option.clone()))
+        .collect::<Vec<_>>();
+    let staging_root = create_staging_database(data_dir)?;
+    let staged_result = if data_dir.join("db").join(SCHEMA_DEFAULTS_TABLE).exists() {
+        let staged_catalog = staging_root.join("db").join(SCHEMA_DEFAULTS_TABLE);
+        if staged_catalog.exists() {
+            persist_schema_options(&staging_root, table_name, &metadata)
+                .and_then(|()| replace_schema_catalog_options(&staging_root, table_name, &metadata))
+        } else {
+            Err(Error::new(
+                "native schema catalog disappeared from transaction snapshot",
+            ))
+        }
+    } else if metadata.is_empty() {
+        Ok(())
+    } else {
+        persist_schema_options(&staging_root, table_name, &metadata)
+            .and_then(|()| replace_schema_catalog_options(&staging_root, table_name, &metadata))
+    };
+    if let Err(error) = staged_result {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+    publish_staged_database(data_dir, &staging_root)?;
+    Ok(empty_result())
+}
+
+fn ensure_no_foreign_keys_to_column(
+    data_dir: &Path,
+    target_table: &str,
+    target_column: &str,
+) -> Result<(), Error> {
+    let catalog_path = data_dir.join("db").join(SCHEMA_DEFAULTS_TABLE);
+    if !catalog_path.exists() {
+        return Ok(());
+    }
+    let catalog = open_table(data_dir, SCHEMA_DEFAULTS_TABLE)?;
+    let Some(reference_index) = catalog.column_index("reference") else {
+        return Ok(());
+    };
+    let target = format!("{target_table}.{target_column}");
+    if catalog.columns[reference_index]
+        .iter()
+        .any(|value| matches!(value, Scalar::Text(reference) if reference == &target))
+    {
+        return Err(Error::new(format!(
+            "cannot drop the last UNIQUE/PRIMARY KEY constraint on `{target}` while foreign keys reference it"
+        )));
+    }
+    Ok(())
 }
 
 fn execute_drop(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
@@ -4043,6 +4376,93 @@ mod tests {
             "ALTER TABLE natural_keys ADD CONSTRAINT second_pk PRIMARY KEY (second)"
         )
         .is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn alter_drop_constraint_removes_named_rules_atomically() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE parents (id bigint PRIMARY KEY)").unwrap();
+        execute(&root, "INSERT INTO parents VALUES (1)").unwrap();
+        execute(
+            &root,
+            "CREATE TABLE children (id bigint PRIMARY KEY, parent_id bigint, slug text)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO children VALUES (1, 1, 'one')").unwrap();
+        execute(
+            &root,
+            "ALTER TABLE children ADD CONSTRAINT children_parent_fk FOREIGN KEY (parent_id) REFERENCES parents(id)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "ALTER TABLE children ADD CONSTRAINT children_slug_key UNIQUE (slug)",
+        )
+        .unwrap();
+        assert!(execute(&root, "ALTER TABLE parents DROP CONSTRAINT parents_pkey").is_err());
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "ALTER TABLE children DROP CONSTRAINT children_slug_key",
+            )
+            .unwrap();
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert!(execute(&root, "INSERT INTO children VALUES (2, 1, 'one')").is_err());
+
+        execute(
+            &root,
+            "ALTER TABLE children DROP CONSTRAINT children_slug_key",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO children VALUES (2, 1, 'one')").unwrap();
+        execute(
+            &root,
+            "ALTER TABLE children DROP CONSTRAINT children_parent_fk",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO children VALUES (3, 404, 'three')").unwrap();
+        execute(&root, "ALTER TABLE parents DROP CONSTRAINT parents_pkey").unwrap();
+        execute(&root, "INSERT INTO parents VALUES (1)").unwrap();
+        execute(&root, "INSERT INTO parents VALUES (NULL)").unwrap();
+        execute(
+            &root,
+            "ALTER TABLE parents DROP CONSTRAINT IF EXISTS missing_constraint",
+        )
+        .unwrap();
+
+        execute(&root, "CREATE TABLE parents2 (id bigint PRIMARY KEY)").unwrap();
+        execute(&root, "INSERT INTO parents2 VALUES (1)").unwrap();
+        execute(
+            &root,
+            "CREATE TABLE named_rules (id bigint, parent_id bigint, value text, CONSTRAINT named_rules_pk PRIMARY KEY (id), CONSTRAINT named_rules_fk FOREIGN KEY (parent_id) REFERENCES parents2(id), CONSTRAINT named_rules_value_key UNIQUE (value))",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO named_rules VALUES (1, 1, 'one')").unwrap();
+        execute(
+            &root,
+            "ALTER TABLE named_rules DROP CONSTRAINT named_rules_value_key",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "ALTER TABLE named_rules DROP CONSTRAINT named_rules_pk",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO named_rules VALUES (1, 1, 'one')").unwrap();
+        execute(
+            &root,
+            "ALTER TABLE named_rules DROP CONSTRAINT named_rules_fk",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO named_rules VALUES (2, 404, 'two')").unwrap();
+
+        let children = open_table(&root, "children").unwrap();
+        assert_eq!(children.row_count(), 3);
+        assert_eq!(children.columns[2][1], Scalar::Text("one".into()));
         fs::remove_dir_all(root).unwrap();
     }
 
