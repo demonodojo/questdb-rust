@@ -1846,6 +1846,64 @@ mod tests {
             assert_eq!(messages.last().unwrap().1, [expected_status], "{query}");
             assert!(!messages.iter().any(|(kind, _)| *kind == b'E'), "{query}");
         }
+
+        for (query, expected_status) in [
+            (
+                "CREATE TABLE cascade_parent (id bigint PRIMARY KEY)",
+                b'I',
+            ),
+            (
+                "CREATE TABLE cascade_child (id bigint PRIMARY KEY, parent_id bigint REFERENCES cascade_parent(id) ON DELETE CASCADE)",
+                b'I',
+            ),
+            ("INSERT INTO cascade_parent VALUES (1)", b'I'),
+            ("INSERT INTO cascade_child VALUES (10, 1)", b'I'),
+            ("BEGIN", b'T'),
+            ("DELETE FROM cascade_parent WHERE id = 1", b'T'),
+            ("ROLLBACK", b'I'),
+        ] {
+            let mut body = Vec::new();
+            put_cstr(&mut body, query);
+            send_message(&mut client, b'Q', &body).unwrap();
+            let messages = read_until_ready(&mut client);
+            assert_eq!(messages.last().unwrap().1, [expected_status], "{query}");
+            assert!(!messages.iter().any(|(kind, _)| *kind == b'E'), "{query}");
+        }
+        let mut select_children = Vec::new();
+        put_cstr(&mut select_children, "SELECT id FROM cascade_child");
+        send_message(&mut client, b'Q', &select_children).unwrap();
+        let after_rollback = read_until_ready(&mut client);
+        assert_eq!(
+            after_rollback
+                .iter()
+                .filter(|(kind, _)| *kind == b'D')
+                .count(),
+            1
+        );
+
+        for (query, expected_status) in [
+            ("BEGIN", b'T'),
+            ("DELETE FROM cascade_parent WHERE id = 1", b'T'),
+            ("COMMIT", b'I'),
+        ] {
+            let mut body = Vec::new();
+            put_cstr(&mut body, query);
+            send_message(&mut client, b'Q', &body).unwrap();
+            let messages = read_until_ready(&mut client);
+            assert_eq!(messages.last().unwrap().1, [expected_status], "{query}");
+            assert!(!messages.iter().any(|(kind, _)| *kind == b'E'), "{query}");
+        }
+        let mut select_children = Vec::new();
+        put_cstr(&mut select_children, "SELECT id FROM cascade_child");
+        send_message(&mut client, b'Q', &select_children).unwrap();
+        let after_commit = read_until_ready(&mut client);
+        assert_eq!(
+            after_commit
+                .iter()
+                .filter(|(kind, _)| *kind == b'D')
+                .count(),
+            0
+        );
         client.shutdown(std::net::Shutdown::Both).unwrap();
         server.join().unwrap();
 

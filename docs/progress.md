@@ -2276,3 +2276,13 @@ Límites: constraints individuales de una columna; sin restricciones compuestas,
 La regresión `simple_query_transaction_spans_commands_and_publishes_on_commit` también ejercita `ALTER TABLE ... DROP CONSTRAINT` por la conexión PostgreSQL Wire: después de ROLLBACK, repetir la clave UNIQUE sigue fallando; después de COMMIT, INSERT multi-VALUES con duplicados se confirma. La prueba comprueba ReadyForQuery en estado `T` mientras la transacción está abierta y `I` después de COMMIT/ROLLBACK. Así queda cubierto el ciclo CRUD transaccional tanto en `Session` como en el protocolo usado por Seawater.
 
 Verificación: test focalizado, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. El contrato sigue limitado a constraints individuales y archivos nativos QuestDB no-WAL.
+
+## 2026-11-28 — acciones FK ON DELETE/UPDATE CASCADE
+
+CREATE TABLE inline/table-level y `ALTER TABLE ... ADD CONSTRAINT` aceptan `ON DELETE CASCADE` y `ON UPDATE CASCADE`; las acciones se guardan en el metadato privado versión 3 de la STRING del catálogo QuestDB nativo, manteniendo lectura de versiones anteriores. DELETE elimina descendientes y UPDATE propaga la nueva clave por niveles. Cada mutación con cascadas aplica todos los cambios en una copia staging y valida el conjunto final antes de publicar, así que una restricción no-CASCADE en cualquier nivel o un error de validación no deja cambios parciales. DROP CONSTRAINT limpia también las acciones guardadas.
+
+`foreign_key_cascade_actions_apply_recursively_and_rollback_atomically` cubre CREATE y ALTER, UPDATE en dos niveles, DELETE en varios niveles, FK restrictivo que aborta sin cambios parciales, rollback y eliminación de la regla CASCADE. La integración PG Wire confirma que ROLLBACK restaura los descendientes y COMMIT conserva el borrado cascaded.
+
+Verificación: prueba focalizada, integración PostgreSQL Wire, `tools/check.sh` (53 servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`.
+
+Límites: solo FK individuales; las acciones explícitas RESTRICT, SET NULL y SET DEFAULT se rechazan. Se limita a 100.000 filas cascaded por sentencia para frenar ciclos o expansiones descontroladas. La escritura sigue siendo sobre archivos nativos no-WAL y no se afirma compatibilidad de escritura con QuestDB.

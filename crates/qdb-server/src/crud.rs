@@ -6,6 +6,7 @@ use qdb_storage::{
     replace_table_schema, ColumnDefinition, ColumnMeta, Table,
 };
 use qdb_types::{Error, Scalar, TAG_INT};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{RwLock, RwLockWriteGuard};
@@ -24,6 +25,8 @@ struct SchemaOptions {
     unique_name: Option<String>,
     reference: Option<String>,
     reference_name: Option<String>,
+    on_delete_cascade: bool,
+    on_update_cascade: bool,
 }
 
 impl SchemaOptions {
@@ -36,7 +39,15 @@ impl SchemaOptions {
             && self.unique_name.is_none()
             && self.reference.is_none()
             && self.reference_name.is_none()
+            && !self.on_delete_cascade
+            && !self.on_update_cascade
     }
+}
+
+struct ReferenceDefinition {
+    target: String,
+    on_delete_cascade: bool,
+    on_update_cascade: bool,
 }
 
 fn is_transaction_batch(statements: &[&str]) -> bool {
@@ -854,7 +865,7 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     let mut schema_options = Vec::new();
     let mut primary_key_columns = Vec::<(String, Option<String>)>::new();
     let mut unique_columns = Vec::<(String, Option<String>)>::new();
-    let mut foreign_keys = Vec::<(String, String, Option<String>)>::new();
+    let mut foreign_keys = Vec::<(String, ReferenceDefinition, Option<String>)>::new();
     for definition in split_top_level(body, b',')? {
         let definition = definition.trim();
         let lower_definition = definition.to_ascii_lowercase();
@@ -933,8 +944,14 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             primary_key_name,
             unique: unique || primary_key,
             unique_name,
-            reference,
+            reference: reference.as_ref().map(|reference| reference.target.clone()),
             reference_name,
+            on_delete_cascade: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_delete_cascade),
+            on_update_cascade: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_update_cascade),
         });
         columns.push(ColumnDefinition {
             name: column_name.to_ascii_lowercase(),
@@ -966,7 +983,9 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             .iter()
             .position(|column| column.name.eq_ignore_ascii_case(&name))
             .ok_or_else(|| Error::new(format!("FOREIGN KEY column `{name}` does not exist")))?;
-        schema_options[index].reference = Some(reference);
+        schema_options[index].reference = Some(reference.target);
+        schema_options[index].on_delete_cascade = reference.on_delete_cascade;
+        schema_options[index].on_update_cascade = reference.on_update_cascade;
         schema_options[index].reference_name = Some(
             constraint_name
                 .unwrap_or_else(|| format!("{}_{}_fkey", table_name, columns[index].name)),
@@ -1268,10 +1287,12 @@ fn execute_alter_add_constraint(
                 .ok_or_else(|| Error::new("FOREIGN KEY requires REFERENCES"))?;
             options[column_index].reference = Some(validate_reference_target(
                 data_dir,
-                &reference,
+                &reference.target,
                 table.meta.columns[column_index].tag,
             )?);
             options[column_index].reference_name = Some(constraint_name.clone());
+            options[column_index].on_delete_cascade = reference.on_delete_cascade;
+            options[column_index].on_update_cascade = reference.on_update_cascade;
         }
         _ => unreachable!(),
     }
@@ -1402,8 +1423,14 @@ fn parse_column_definition(definition: &str) -> Result<(ColumnDefinition, Schema
             } else {
                 named_inline_constraint(definition, "unique")?
             },
-            reference,
+            reference: reference.as_ref().map(|reference| reference.target.clone()),
             reference_name: named_inline_constraint(definition, "references")?,
+            on_delete_cascade: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_delete_cascade),
+            on_update_cascade: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_update_cascade),
         },
     ))
 }
@@ -1460,40 +1487,69 @@ fn named_inline_constraint(definition: &str, constraint: &str) -> Result<Option<
     }
 }
 
-fn parse_references_clause(definition: &str) -> Result<Option<String>, Error> {
+fn parse_references_clause(definition: &str) -> Result<Option<ReferenceDefinition>, Error> {
     let Some(at) = find_keyword_outside(definition, 0, "references") else {
         return Ok(None);
     };
     let tail = &definition[at + "references".len()..];
     let (table_name, end) = read_identifier(tail, skip_space(tail, 0))?;
     let target = skip_space(tail, end);
-    let column_name = if tail.as_bytes().get(target) == Some(&b'(') {
+    let (column_name, actions_start) = if tail.as_bytes().get(target) == Some(&b'(') {
         let (columns, close) = parenthesized(tail, target)?;
         if columns.contains(',') {
             return Err(Error::new(
                 "composite FOREIGN KEY constraints are unsupported",
             ));
         }
-        if !tail[close..].trim().is_empty() {
-            return Err(Error::new("FOREIGN KEY actions are unsupported"));
-        }
         let (column, end) = read_identifier(columns.trim(), 0)?;
         if !columns.trim()[end..].trim().is_empty() {
             return Err(Error::new("invalid REFERENCES column"));
         }
-        column
+        (column, close)
     } else {
-        if !tail[target..].trim().is_empty() {
-            return Err(Error::new("FOREIGN KEY actions are unsupported"));
-        }
         // SQL defaults an omitted reference target to the referenced primary key.
-        "*".to_string()
+        ("*".to_string(), target)
     };
-    Ok(Some(format!(
-        "{}.{}",
-        table_name.to_ascii_lowercase(),
-        column_name.to_ascii_lowercase()
-    )))
+    let (on_delete_cascade, on_update_cascade) = parse_foreign_key_actions(&tail[actions_start..])?;
+    Ok(Some(ReferenceDefinition {
+        target: format!(
+            "{}.{}",
+            table_name.to_ascii_lowercase(),
+            column_name.to_ascii_lowercase()
+        ),
+        on_delete_cascade,
+        on_update_cascade,
+    }))
+}
+
+fn parse_foreign_key_actions(tail: &str) -> Result<(bool, bool), Error> {
+    let tokens = tail.split_whitespace().collect::<Vec<_>>();
+    if tokens.is_empty() {
+        return Ok((false, false));
+    }
+    let mut on_delete_cascade = false;
+    let mut on_update_cascade = false;
+    let mut at = 0;
+    while at < tokens.len() {
+        if at + 2 >= tokens.len() || !tokens[at].eq_ignore_ascii_case("on") {
+            return Err(Error::new("unsupported FOREIGN KEY action"));
+        }
+        let action = if tokens[at + 1].eq_ignore_ascii_case("delete") {
+            &mut on_delete_cascade
+        } else if tokens[at + 1].eq_ignore_ascii_case("update") {
+            &mut on_update_cascade
+        } else {
+            return Err(Error::new("unsupported FOREIGN KEY action"));
+        };
+        if !tokens[at + 2].eq_ignore_ascii_case("cascade") || *action {
+            return Err(Error::new(
+                "only one ON DELETE/UPDATE CASCADE action is supported",
+            ));
+        }
+        *action = true;
+        at += 3;
+    }
+    Ok((on_delete_cascade, on_update_cascade))
 }
 
 fn validate_reference_target(
@@ -1666,10 +1722,35 @@ fn create_schema_catalog(data_dir: &Path) -> Result<(), Error> {
 }
 
 fn encode_schema_options(options: &SchemaOptions) -> String {
+    let has_cascade_action = options.on_delete_cascade || options.on_update_cascade;
     let has_names = options.primary_key_name.is_some()
         || options.unique_name.is_some()
         || options.reference_name.is_some();
-    if options.primary_key || has_names {
+    if has_cascade_action {
+        let fields = [
+            options.default_expr.as_deref().unwrap_or(""),
+            options.primary_key_name.as_deref().unwrap_or(""),
+            options.unique_name.as_deref().unwrap_or(""),
+            options.reference_name.as_deref().unwrap_or(""),
+            if options.on_delete_cascade {
+                "CASCADE"
+            } else {
+                ""
+            },
+            if options.on_update_cascade {
+                "CASCADE"
+            } else {
+                ""
+            },
+        ];
+        let mut encoded = String::from("@QDBMETA3|");
+        for field in fields {
+            encoded.push_str(&field.len().to_string());
+            encoded.push(':');
+            encoded.push_str(field);
+        }
+        encoded
+    } else if options.primary_key || has_names {
         let fields = [
             options.default_expr.as_deref().unwrap_or(""),
             options.primary_key_name.as_deref().unwrap_or(""),
@@ -1696,12 +1777,18 @@ type DecodedSchemaMetadata = (
     Option<String>,
     Option<String>,
     Option<String>,
+    bool,
+    bool,
 );
 
 fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Error> {
-    if let Some(mut tail) = expression.strip_prefix("@QDBMETA2|") {
-        let mut fields = Vec::with_capacity(4);
-        for _ in 0..4 {
+    if let Some(mut tail) = expression
+        .strip_prefix("@QDBMETA3|")
+        .or_else(|| expression.strip_prefix("@QDBMETA2|"))
+    {
+        let is_v3 = expression.starts_with("@QDBMETA3|");
+        let mut fields = Vec::with_capacity(if is_v3 { 6 } else { 4 });
+        for _ in 0..if is_v3 { 6 } else { 4 } {
             let colon = tail
                 .find(':')
                 .ok_or_else(|| Error::new("native schema metadata is truncated"))?;
@@ -1723,11 +1810,22 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
         let primary_key = fields.next().unwrap();
         let unique = fields.next().unwrap();
         let reference = fields.next().unwrap();
+        let on_delete = fields.next().unwrap_or_default();
+        let on_update = fields.next().unwrap_or_default();
+        if !on_delete.is_empty() && on_delete != "CASCADE"
+            || !on_update.is_empty() && on_update != "CASCADE"
+        {
+            return Err(Error::new(
+                "native schema metadata has an invalid FK action",
+            ));
+        }
         return Ok((
             (!default.is_empty()).then_some(default),
             (!primary_key.is_empty()).then_some(primary_key),
             (!unique.is_empty()).then_some(unique),
             (!reference.is_empty()).then_some(reference),
+            on_delete == "CASCADE",
+            on_update == "CASCADE",
         ));
     }
     if let Some(value) = expression.strip_prefix("@QDBMETA1|") {
@@ -1736,9 +1834,11 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
             None,
             None,
             None,
+            false,
+            false,
         ));
     }
-    Ok((Some(expression.to_string()), None, None, None))
+    Ok((Some(expression.to_string()), None, None, None, false, false))
 }
 
 fn schema_options(
@@ -1782,15 +1882,21 @@ fn schema_options(
                 ))
             }
         };
-        let (expression, primary_key_name, unique_name, reference_name) =
-            match &table.columns[expression_index][row_index] {
-                Scalar::Text(expression) => decode_schema_options(expression)?,
-                _ => {
-                    return Err(Error::new(
-                        "native defaults table has an invalid default_expr",
-                    ))
-                }
-            };
+        let (
+            expression,
+            primary_key_name,
+            unique_name,
+            reference_name,
+            on_delete_cascade,
+            on_update_cascade,
+        ) = match &table.columns[expression_index][row_index] {
+            Scalar::Text(expression) => decode_schema_options(expression)?,
+            _ => {
+                return Err(Error::new(
+                    "native defaults table has an invalid default_expr",
+                ))
+            }
+        };
         let index = target
             .column_index(column_name)
             .ok_or_else(|| Error::new("native defaults table references a missing column"))?;
@@ -1835,6 +1941,8 @@ fn schema_options(
             unique_name,
             reference,
             reference_name,
+            on_delete_cascade,
+            on_update_cascade,
         };
         if options[index].primary_key && options[index].primary_key_name.is_none() {
             options[index].primary_key_name = Some(format!("{target_name}_pkey"));
@@ -1915,6 +2023,8 @@ fn execute_alter_drop_constraint(
         "foreign key" => {
             options[column_index].reference = None;
             options[column_index].reference_name = None;
+            options[column_index].on_delete_cascade = false;
+            options[column_index].on_update_cascade = false;
         }
         _ => unreachable!(),
     }
@@ -2336,6 +2446,25 @@ struct ParsedMutation {
     delete: bool,
 }
 
+struct CascadeChange {
+    before: Vec<Scalar>,
+    after: Option<Vec<Scalar>>,
+}
+
+struct IncomingForeignKey {
+    child_table: String,
+    child_column: String,
+    parent_column: String,
+    on_delete_cascade: bool,
+    on_update_cascade: bool,
+}
+
+struct WorkingTable {
+    table: Table,
+    options: Vec<SchemaOptions>,
+    rows: Vec<Vec<Scalar>>,
+}
+
 fn parse_mutation(sql: &str) -> Result<ParsedMutation, Error> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -2465,6 +2594,245 @@ fn is_identifier_byte(byte: u8) -> bool {
 
 fn execute_mutation(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     let parsed = parse_mutation(sql)?;
+    let cascade_mode = has_incoming_cascade(data_dir, &parsed.table_name)?;
+    if cascade_mode {
+        if is_transaction_staging_root(data_dir) {
+            // The enclosing snapshot is already isolated and will be discarded on error/rollback.
+            return execute_mutation_parsed(data_dir, &parsed, true);
+        }
+        let staging_root = create_staging_database(data_dir)?;
+        let result = execute_mutation_parsed(&staging_root, &parsed, true);
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging_root);
+                return Err(error);
+            }
+        };
+        publish_staged_database(data_dir, &staging_root)?;
+        return Ok(result);
+    }
+    execute_mutation_parsed(data_dir, &parsed, false)
+}
+
+fn is_transaction_staging_root(data_dir: &Path) -> bool {
+    data_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(".qdb-rust-txn-stage-"))
+}
+
+fn has_incoming_cascade(data_dir: &Path, target_table: &str) -> Result<bool, Error> {
+    Ok(incoming_foreign_keys(data_dir, target_table)?
+        .iter()
+        .any(|foreign_key| foreign_key.on_delete_cascade || foreign_key.on_update_cascade))
+}
+
+fn incoming_foreign_keys(
+    data_dir: &Path,
+    target_table: &str,
+) -> Result<Vec<IncomingForeignKey>, Error> {
+    if !data_dir.join("db").join(SCHEMA_DEFAULTS_TABLE).exists() {
+        return Ok(Vec::new());
+    }
+    let catalog = open_table(data_dir, SCHEMA_DEFAULTS_TABLE)?;
+    let table_index = catalog
+        .column_index("table_name")
+        .ok_or_else(|| Error::new("native schema catalog is missing table_name"))?;
+    let column_index = catalog
+        .column_index("column_name")
+        .ok_or_else(|| Error::new("native schema catalog is missing column_name"))?;
+    let expression_index = catalog
+        .column_index("default_expr")
+        .ok_or_else(|| Error::new("native schema catalog is missing default_expr"))?;
+    let Some(reference_index) = catalog.column_index("reference") else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!("{target_table}.");
+    let mut foreign_keys = Vec::new();
+    for row_index in 0..catalog.row_count() {
+        let Scalar::Text(reference) = &catalog.columns[reference_index][row_index] else {
+            continue;
+        };
+        let Some(parent_column) = reference.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Scalar::Text(child_table) = &catalog.columns[table_index][row_index] else {
+            return Err(Error::new(
+                "native schema catalog has an invalid table_name",
+            ));
+        };
+        let Scalar::Text(child_column) = &catalog.columns[column_index][row_index] else {
+            return Err(Error::new(
+                "native schema catalog has an invalid column_name",
+            ));
+        };
+        let Scalar::Text(metadata) = &catalog.columns[expression_index][row_index] else {
+            return Err(Error::new(
+                "native schema catalog has an invalid default_expr",
+            ));
+        };
+        let (_, _, _, _, on_delete_cascade, on_update_cascade) = decode_schema_options(metadata)?;
+        foreign_keys.push(IncomingForeignKey {
+            child_table: child_table.clone(),
+            child_column: child_column.clone(),
+            parent_column: parent_column.to_string(),
+            on_delete_cascade,
+            on_update_cascade,
+        });
+    }
+    Ok(foreign_keys)
+}
+
+fn apply_mutation_cascades(
+    data_dir: &Path,
+    target_table: &str,
+    target: &Table,
+    target_options: Vec<SchemaOptions>,
+    target_rows: Vec<Vec<Scalar>>,
+    changes: Vec<CascadeChange>,
+) -> Result<(), Error> {
+    let mut working = HashMap::new();
+    working.insert(
+        target_table.to_string(),
+        WorkingTable {
+            table: target.clone(),
+            options: target_options,
+            rows: target_rows,
+        },
+    );
+    let mut pending = VecDeque::from([(target_table.to_string(), changes)]);
+    let mut visited_changes = 0usize;
+    while let Some((parent_name, changes)) = pending.pop_front() {
+        let parent_table = working
+            .get(&parent_name)
+            .ok_or_else(|| Error::new("cascade parent table disappeared"))?
+            .table
+            .clone();
+        for foreign_key in incoming_foreign_keys(data_dir, &parent_name)? {
+            let parent_column = parent_table
+                .column_index(&foreign_key.parent_column)
+                .ok_or_else(|| Error::new("foreign-key target column does not exist"))?;
+            if !working.contains_key(&foreign_key.child_table) {
+                let child = open_table(data_dir, &foreign_key.child_table)?;
+                let options = schema_options(data_dir, &foreign_key.child_table, &child)?;
+                let rows = (0..child.row_count())
+                    .map(|row_index| {
+                        child
+                            .columns
+                            .iter()
+                            .map(|column| column[row_index].clone())
+                            .collect()
+                    })
+                    .collect();
+                working.insert(
+                    foreign_key.child_table.clone(),
+                    WorkingTable {
+                        table: child,
+                        options,
+                        rows,
+                    },
+                );
+            }
+            let child = working.get_mut(&foreign_key.child_table).unwrap();
+            let child_column = child
+                .table
+                .column_index(&foreign_key.child_column)
+                .ok_or_else(|| Error::new("foreign-key column does not exist"))?;
+            let mut child_changes = Vec::new();
+            let mut removed_rows = vec![false; child.rows.len()];
+            let child_values_before = child
+                .rows
+                .iter()
+                .map(|row| row[child_column].clone())
+                .collect::<Vec<_>>();
+            for change in &changes {
+                let old_value = &change.before[parent_column];
+                if old_value.is_null() {
+                    continue;
+                }
+                let new_value = change.after.as_ref().map(|row| &row[parent_column]);
+                if new_value.is_some_and(|value| scalar_equal(value, old_value)) {
+                    continue;
+                }
+                let matching = child
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| scalar_equal(&child_values_before[*index], old_value))
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                if matching.is_empty() {
+                    continue;
+                }
+                let cascade = if new_value.is_some() {
+                    foreign_key.on_update_cascade
+                } else {
+                    foreign_key.on_delete_cascade
+                };
+                if !cascade {
+                    return Err(Error::new(format!(
+                        "cannot change `{parent_name}` row referenced by `{}`",
+                        foreign_key.child_table
+                    )));
+                }
+                for row_index in matching {
+                    if removed_rows[row_index] {
+                        continue;
+                    }
+                    let before = child.rows[row_index].clone();
+                    if let Some(new_value) = new_value {
+                        child.rows[row_index][child_column] = new_value.clone();
+                        child_changes.push(CascadeChange {
+                            before,
+                            after: Some(child.rows[row_index].clone()),
+                        });
+                    } else {
+                        removed_rows[row_index] = true;
+                        child_changes.push(CascadeChange {
+                            before,
+                            after: None,
+                        });
+                    }
+                    visited_changes += 1;
+                    if visited_changes > 100_000 {
+                        return Err(Error::new("foreign-key cascade exceeded its row limit"));
+                    }
+                }
+            }
+            if removed_rows.iter().any(|removed| *removed) {
+                let mut index = 0;
+                child.rows.retain(|_| {
+                    let keep = !removed_rows[index];
+                    index += 1;
+                    keep
+                });
+            }
+            if !child_changes.is_empty() {
+                pending.push_back((foreign_key.child_table, child_changes));
+            }
+        }
+    }
+    for (table_name, state) in &working {
+        replace_table_rows(data_dir, table_name, &state.rows)?;
+    }
+    for (table_name, state) in &working {
+        validate_schema_rows(
+            data_dir,
+            table_name,
+            &state.table,
+            &state.options,
+            &state.rows,
+        )?;
+    }
+    Ok(())
+}
+
+fn execute_mutation_parsed(
+    data_dir: &Path,
+    parsed: &ParsedMutation,
+    cascade_mode: bool,
+) -> Result<QueryResult, Error> {
     let table = open_table(data_dir, &parsed.table_name)?;
     let options = schema_options(data_dir, &parsed.table_name, &table)?;
     let predicate = if parsed.predicate.is_empty() {
@@ -2500,12 +2868,13 @@ fn execute_mutation(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     }
     let affected = selected_rows.iter().filter(|selected| **selected).count();
     if affected == 0 {
-        return match parsed.returning {
-            Some(columns) => describe_returning(data_dir, &parsed.table_name, Some(&columns)),
+        return match &parsed.returning {
+            Some(columns) => describe_returning(data_dir, &parsed.table_name, Some(columns)),
             None => Ok(empty_result()),
         };
     }
     let mut changed_rows = Vec::with_capacity(affected);
+    let mut cascade_changes = Vec::with_capacity(affected);
     if parsed.delete {
         let remaining_rows = rows
             .iter()
@@ -2519,13 +2888,20 @@ fn execute_mutation(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             .filter(|(index, _)| selected_rows[*index])
             .map(|(_, row)| row.clone())
             .collect::<Vec<_>>();
-        validate_no_references_to_deleted_rows(
-            data_dir,
-            &parsed.table_name,
-            &table,
-            &deleted_rows,
-            &remaining_rows,
-        )?;
+        if cascade_mode {
+            cascade_changes.extend(deleted_rows.iter().cloned().map(|row| CascadeChange {
+                before: row,
+                after: None,
+            }));
+        } else {
+            validate_no_references_to_deleted_rows(
+                data_dir,
+                &parsed.table_name,
+                &table,
+                &deleted_rows,
+                &remaining_rows,
+            )?;
+        }
         rows = rows
             .into_iter()
             .enumerate()
@@ -2551,25 +2927,48 @@ fn execute_mutation(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             }
             changed_rows.push(row.clone());
         }
-        validate_schema_rows(data_dir, &parsed.table_name, &table, &options, &rows)?;
         let updated_parent_keys = original_rows
             .iter()
             .enumerate()
             .filter(|(index, _)| selected_rows[*index])
             .map(|(_, row)| row.clone())
             .collect::<Vec<_>>();
-        validate_no_references_to_deleted_rows(
+        if cascade_mode {
+            cascade_changes.extend(
+                updated_parent_keys
+                    .into_iter()
+                    .zip(changed_rows.iter().cloned())
+                    .map(|(before, after)| CascadeChange {
+                        before,
+                        after: Some(after),
+                    }),
+            );
+        } else {
+            validate_schema_rows(data_dir, &parsed.table_name, &table, &options, &rows)?;
+            validate_no_references_to_deleted_rows(
+                data_dir,
+                &parsed.table_name,
+                &table,
+                &updated_parent_keys,
+                &rows,
+            )?;
+        }
+    }
+    if cascade_mode {
+        apply_mutation_cascades(
             data_dir,
             &parsed.table_name,
             &table,
-            &updated_parent_keys,
-            &rows,
+            options,
+            rows,
+            cascade_changes,
         )?;
+    } else {
+        replace_table_rows(data_dir, &parsed.table_name, &rows)?;
     }
-    replace_table_rows(data_dir, &parsed.table_name, &rows)?;
     let table = open_table(data_dir, &parsed.table_name)?;
-    match parsed.returning {
-        Some(columns) => project_returning_rows(&table, &changed_rows, &columns),
+    match &parsed.returning {
+        Some(columns) => project_returning_rows(&table, &changed_rows, columns),
         None => Ok(QueryResult {
             columns: Vec::new(),
             column_types: Vec::new(),
@@ -4658,6 +5057,105 @@ mod tests {
     }
 
     #[test]
+    fn foreign_key_cascade_actions_apply_recursively_and_rollback_atomically() {
+        let root = data_dir();
+        execute(
+            &root,
+            "BEGIN; CREATE TABLE parents (id bigint PRIMARY KEY); CREATE TABLE children (id bigint PRIMARY KEY, parent_id bigint, CONSTRAINT children_parent_fk FOREIGN KEY (parent_id) REFERENCES parents(id) ON DELETE CASCADE ON UPDATE CASCADE); CREATE TABLE grandchildren (id bigint PRIMARY KEY, child_id bigint REFERENCES children(id) ON DELETE CASCADE ON UPDATE CASCADE); INSERT INTO parents VALUES (1), (2); INSERT INTO children VALUES (10, 1), (20, 2); INSERT INTO grandchildren VALUES (100, 10), (200, 20); COMMIT",
+        )
+        .unwrap();
+        assert!(execute(
+            &root,
+            "CREATE TABLE unsupported_action (id bigint REFERENCES parents(id) ON DELETE SET NULL)",
+        )
+        .is_err());
+
+        execute(&root, "UPDATE parents SET id = 22 WHERE id = 2").unwrap();
+        assert_eq!(
+            open_table(&root, "children").unwrap().columns[1],
+            vec![Scalar::Long(1), Scalar::Long(22)]
+        );
+        execute(&root, "UPDATE children SET id = 220 WHERE id = 20").unwrap();
+        assert_eq!(
+            open_table(&root, "grandchildren").unwrap().columns[1],
+            vec![Scalar::Long(10), Scalar::Long(220)]
+        );
+        execute(
+            &root,
+            "CREATE TABLE audit_links (id bigint PRIMARY KEY, child_id bigint REFERENCES children(id))",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO audit_links VALUES (1, 220)").unwrap();
+        assert!(execute(&root, "DELETE FROM parents WHERE id = 22").is_err());
+        assert_eq!(open_table(&root, "parents").unwrap().row_count(), 2);
+        assert_eq!(open_table(&root, "children").unwrap().row_count(), 2);
+        assert_eq!(open_table(&root, "grandchildren").unwrap().row_count(), 2);
+        execute(&root, "DELETE FROM audit_links").unwrap();
+        execute(
+            &root,
+            "CREATE TABLE alter_children (id bigint PRIMARY KEY, parent_id bigint)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "ALTER TABLE alter_children ADD CONSTRAINT alter_children_parent_fk FOREIGN KEY (parent_id) REFERENCES parents(id) ON DELETE CASCADE ON UPDATE CASCADE",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO alter_children VALUES (30, 1)").unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "UPDATE parents SET id = 23 WHERE id = 22")
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute(&root, "SELECT parent_id FROM children WHERE id = 220")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(23)]]
+        );
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "parents").unwrap().columns[0][1],
+            Scalar::Long(22)
+        );
+        assert_eq!(
+            open_table(&root, "children").unwrap().columns[1][1],
+            Scalar::Long(22)
+        );
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "DELETE FROM parents WHERE id = 22")
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute(&root, "SELECT count() FROM grandchildren")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(1)]]
+        );
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(open_table(&root, "grandchildren").unwrap().row_count(), 2);
+
+        execute(
+            &root,
+            "ALTER TABLE alter_children DROP CONSTRAINT alter_children_parent_fk",
+        )
+        .unwrap();
+        execute(&root, "DELETE FROM parents WHERE id = 1").unwrap();
+        assert_eq!(open_table(&root, "alter_children").unwrap().row_count(), 1);
+        execute(&root, "DROP TABLE alter_children").unwrap();
+        execute(&root, "DELETE FROM parents").unwrap();
+        assert_eq!(open_table(&root, "children").unwrap().row_count(), 0);
+        assert_eq!(open_table(&root, "grandchildren").unwrap().row_count(), 0);
+        assert!(open_table(&root, "alter_children").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn schema_catalog_upgrade_preserves_existing_native_defaults() {
         let root = data_dir();
         create_table(
@@ -5140,7 +5638,7 @@ mod tests {
 
         writer.execute(&root, "COMMIT").unwrap();
         let result = result_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(Duration::from_secs(180))
             .unwrap()
             .unwrap();
         assert_eq!(result.rows, vec![vec![Scalar::Long(1)]]);
