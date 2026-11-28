@@ -2292,3 +2292,10 @@ Límites: solo FK individuales; las acciones explícitas RESTRICT, SET NULL y SE
 Retiré el guard de 100.000 filas. La protección ahora identifica transiciones por tabla/columna de ambos lados y valores exactos (incluidos los bits de FLOAT/DOUBLE); si una FK vuelve a recorrer la misma transición y todavía encuentra filas, se trata como ciclo/conflicto y la operación staging se descarta. Esto mantiene el rechazo seguro de cascadas que no progresan sin limitar una cascada válida por su cardinalidad.
 
 `cascade_propagates_more_than_one_hundred_thousand_rows` verifica la propagación de 100.001 filas; la regresión recursiva sigue cubriendo rollback y no publicación ante restricciones. Verificación: pruebas CASCADE focalizadas, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`.
+
+
+## 2026-11-28 — claves y FK compuestas
+
+CREATE TABLE y ALTER TABLE ADD CONSTRAINT aceptan PRIMARY KEY, UNIQUE y FOREIGN KEY de varias columnas. Las FK validan la tupla completa con semántica MATCH SIMPLE (si algún componente es NULL, no se exige padre), y apuntan a una PK/UNIQUE compuesta compatible por posición y tipo. Las acciones CASCADE propagan o eliminan filas solo cuando coincide la tupla completa; DROP CONSTRAINT retira todos los miembros de la regla. El test `composite_foreign_keys_validate_tuples_and_cascade_as_a_unit` cubre solapamiento parcial de componentes, rechazo de tuplas inexistentes, UPDATE/DELETE CASCADE, ALTER y DROP.
+
+Verificación: regresión focalizada, `tools/check.sh` (55 servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. El catálogo sigue siendo privado y nativo QuestDB; esto no declara compatibilidad de escritura con QuestDB ni soporta acciones FK distintas de CASCADE.

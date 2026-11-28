@@ -863,9 +863,9 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     }
     let mut columns = Vec::new();
     let mut schema_options = Vec::new();
-    let mut primary_key_columns = Vec::<(String, Option<String>)>::new();
-    let mut unique_columns = Vec::<(String, Option<String>)>::new();
-    let mut foreign_keys = Vec::<(String, ReferenceDefinition, Option<String>)>::new();
+    let mut primary_key_columns = Vec::<(Vec<String>, Option<String>)>::new();
+    let mut unique_columns = Vec::<(Vec<String>, Option<String>)>::new();
+    let mut foreign_keys = Vec::<(Vec<String>, ReferenceDefinition, Option<String>)>::new();
     for definition in split_top_level(body, b',')? {
         let definition = definition.trim();
         let lower_definition = definition.to_ascii_lowercase();
@@ -876,22 +876,18 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         {
             let (constraint_name, body) = strip_constraint_name(definition)?;
             let mut recognized = false;
-            if let Some(column) = single_constraint_column(body, "primary key")? {
-                primary_key_columns.push((column.to_ascii_lowercase(), constraint_name.clone()));
+            if let Some(columns) = constraint_columns(body, "primary key")? {
+                primary_key_columns.push((columns, constraint_name.clone()));
                 recognized = true;
             }
-            if let Some(column) = single_constraint_column(body, "unique")? {
-                unique_columns.push((column.to_ascii_lowercase(), constraint_name.clone()));
+            if let Some(columns) = constraint_columns(body, "unique")? {
+                unique_columns.push((columns, constraint_name.clone()));
                 recognized = true;
             }
-            if let Some(column) = single_constraint_column(body, "foreign key")? {
+            if let Some(columns) = constraint_columns(body, "foreign key")? {
                 let reference = parse_references_clause(body)?
                     .ok_or_else(|| Error::new("FOREIGN KEY requires REFERENCES"))?;
-                foreign_keys.push((
-                    column.to_ascii_lowercase(),
-                    reference,
-                    constraint_name.clone(),
-                ));
+                foreign_keys.push((columns, reference, constraint_name.clone()));
                 recognized = true;
             }
             if !recognized {
@@ -958,38 +954,54 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             type_tag,
         });
     }
-    for (name, constraint_name) in unique_columns {
-        let index = columns
-            .iter()
-            .position(|column| column.name.eq_ignore_ascii_case(&name))
-            .ok_or_else(|| Error::new(format!("UNIQUE column `{name}` does not exist")))?;
-        schema_options[index].unique = true;
-        schema_options[index].unique_name = Some(
-            constraint_name
-                .unwrap_or_else(|| format!("{}_{}_key", table_name, columns[index].name)),
-        );
+    for (names, constraint_name) in unique_columns {
+        let name = names.join("_");
+        let constraint_name =
+            constraint_name.unwrap_or_else(|| format!("{}_{}_key", table_name, name));
+        for name in names {
+            let index = columns
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case(&name))
+                .ok_or_else(|| Error::new(format!("UNIQUE column `{name}` does not exist")))?;
+            schema_options[index].unique = true;
+            schema_options[index].unique_name = Some(constraint_name.clone());
+        }
     }
-    for (name, constraint_name) in primary_key_columns {
-        let index = columns
-            .iter()
-            .position(|column| column.name.eq_ignore_ascii_case(&name))
-            .ok_or_else(|| Error::new(format!("PRIMARY KEY column `{name}` does not exist")))?;
-        schema_options[index].primary_key = true;
-        schema_options[index].primary_key_name =
-            Some(constraint_name.unwrap_or_else(|| format!("{}_pkey", table_name)));
+    for (names, constraint_name) in primary_key_columns {
+        let constraint_name = constraint_name.unwrap_or_else(|| format!("{}_pkey", table_name));
+        for name in names {
+            let index = columns
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case(&name))
+                .ok_or_else(|| Error::new(format!("PRIMARY KEY column `{name}` does not exist")))?;
+            schema_options[index].primary_key = true;
+            schema_options[index].unique = true;
+            schema_options[index].primary_key_name = Some(constraint_name.clone());
+        }
     }
-    for (name, reference, constraint_name) in foreign_keys {
-        let index = columns
-            .iter()
-            .position(|column| column.name.eq_ignore_ascii_case(&name))
-            .ok_or_else(|| Error::new(format!("FOREIGN KEY column `{name}` does not exist")))?;
-        schema_options[index].reference = Some(reference.target);
-        schema_options[index].on_delete_cascade = reference.on_delete_cascade;
-        schema_options[index].on_update_cascade = reference.on_update_cascade;
-        schema_options[index].reference_name = Some(
-            constraint_name
-                .unwrap_or_else(|| format!("{}_{}_fkey", table_name, columns[index].name)),
-        );
+    for (names, reference, constraint_name) in foreign_keys {
+        let default_name = format!("{}_{}_fkey", table_name, names.join("_"));
+        let constraint_name = constraint_name.unwrap_or(default_name);
+        let (parent, target_cols) = reference
+            .target
+            .split_once('.')
+            .ok_or_else(|| Error::new("invalid native foreign-key reference"))?;
+        let targets = target_cols.split(',').collect::<Vec<_>>();
+        if names.len() != targets.len() {
+            return Err(Error::new(
+                "foreign-key column count does not match referenced column count",
+            ));
+        }
+        for (name, target) in names.iter().zip(targets) {
+            let index = columns
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| Error::new(format!("FOREIGN KEY column `{name}` does not exist")))?;
+            schema_options[index].reference = Some(format!("{parent}.{target}"));
+            schema_options[index].on_delete_cascade = reference.on_delete_cascade;
+            schema_options[index].on_update_cascade = reference.on_update_cascade;
+            schema_options[index].reference_name = Some(constraint_name.clone());
+        }
     }
     for (column, options) in columns.iter().zip(&mut schema_options) {
         if options.primary_key && options.primary_key_name.is_none() {
@@ -1002,47 +1014,100 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             options.reference_name = Some(format!("{}_{}_fkey", table_name, column.name));
         }
     }
-    for index in 0..schema_options.len() {
-        if let Some(reference) = schema_options[index].reference.clone() {
-            let (parent_name, parent_column) = reference
-                .split_once('.')
-                .ok_or_else(|| Error::new("invalid native foreign-key reference"))?;
-            let normalized_reference = if parent_name == table_name {
-                let parent_index = if parent_column == "*" {
-                    schema_options
-                        .iter()
-                        .position(|candidate| candidate.primary_key)
-                        .ok_or_else(|| {
-                            Error::new(
-                                "REFERENCES without a column requires a single-column PRIMARY KEY",
-                            )
-                        })?
-                } else {
-                    columns
-                        .iter()
-                        .position(|candidate| candidate.name == parent_column)
-                        .ok_or_else(|| {
-                            Error::new(format!(
-                                "referenced column `{parent_column}` does not exist"
-                            ))
-                        })?
-                };
-                if !schema_options[parent_index].unique && !schema_options[parent_index].primary_key
-                {
-                    return Err(Error::new(
-                        "referenced column must have a single-column UNIQUE or PRIMARY KEY constraint",
-                    ));
-                }
-                if columns[parent_index].type_tag != columns[index].type_tag {
-                    return Err(Error::new(
-                        "foreign-key columns must have the same QuestDB type",
-                    ));
-                }
-                format!("{}.{}", table_name, columns[parent_index].name)
+    let mut fk_groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, option) in schema_options.iter().enumerate() {
+        if option.reference.is_some() {
+            fk_groups
+                .entry(
+                    option
+                        .reference_name
+                        .clone()
+                        .unwrap_or_else(|| format!("column:{index}")),
+                )
+                .or_default()
+                .push(index);
+        }
+    }
+    for members in fk_groups.values() {
+        let first = schema_options[members[0]].reference.clone().unwrap();
+        let (parent_name, target_columns) = first
+            .split_once('.')
+            .ok_or_else(|| Error::new("invalid native foreign-key reference"))?;
+        let parent_name = parent_name.to_string();
+        let mut targets = if target_columns == "*" {
+            vec!["*".to_string()]
+        } else if members.len() == 1 {
+            target_columns
+                .split(',')
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        } else {
+            members
+                .iter()
+                .map(|member| {
+                    let reference = schema_options[*member].reference.as_deref().unwrap();
+                    reference
+                        .split_once('.')
+                        .map(|(_, col)| col.to_string())
+                        .ok_or_else(|| Error::new("invalid native foreign-key reference"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if targets == ["*"] {
+            if parent_name == table_name {
+                targets = schema_options
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, option)| option.primary_key)
+                    .map(|(idx, _)| columns[idx].name.clone())
+                    .collect();
             } else {
-                validate_reference_target(data_dir, &reference, columns[index].type_tag)?
+                let parent = open_table(data_dir, &parent_name)?;
+                let parent_options = load_schema_options(data_dir, &parent_name, &parent)?;
+                targets = parent_options
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, option)| option.primary_key)
+                    .map(|(idx, _)| parent.meta.columns[idx].name.clone())
+                    .collect();
+            }
+        }
+        if targets.len() != members.len() {
+            return Err(Error::new(
+                "foreign-key column count does not match referenced candidate key",
+            ));
+        }
+        if parent_name != table_name {
+            let child_types = members
+                .iter()
+                .map(|i| columns[*i].type_tag)
+                .collect::<Vec<_>>();
+            targets = validate_reference_columns(data_dir, &parent_name, &targets, &child_types)?;
+        }
+        for (member, target) in members.iter().zip(targets) {
+            let parent_index = columns.iter().position(|column| column.name == target);
+            let parent_type = if parent_name == table_name {
+                let parent_index = parent_index.ok_or_else(|| {
+                    Error::new(format!("referenced column `{target}` does not exist"))
+                })?;
+                parent_index
+            } else {
+                let parent = open_table(data_dir, &parent_name)?;
+                parent
+                    .column_index(&target)
+                    .ok_or_else(|| Error::new("referenced column does not exist"))?
             };
-            schema_options[index].reference = Some(normalized_reference);
+            let type_tag = if parent_name == table_name {
+                columns[parent_type].type_tag
+            } else {
+                open_table(data_dir, &parent_name)?.meta.columns[parent_type].tag
+            };
+            if columns[*member].type_tag != type_tag {
+                return Err(Error::new(
+                    "foreign-key columns must have the same QuestDB type",
+                ));
+            }
+            schema_options[*member].reference = Some(format!("{parent_name}.{target}"));
         }
     }
     let metadata = columns
@@ -1154,7 +1219,7 @@ fn execute_alter(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         })
         .collect::<Vec<_>>();
     definitions.push(column.clone());
-    let existing_options = schema_options(data_dir, &table_name, &table)?;
+    let existing_options = load_schema_options(data_dir, &table_name, &table)?;
     let mut options = existing_options;
     options.push(option.clone());
     let mut rows = (0..table.row_count())
@@ -1219,80 +1284,111 @@ fn execute_alter_add_constraint(
     let constraint = definition[skip_space(definition, constraint_end)..].trim();
     let constraint_lower = constraint.to_ascii_lowercase();
     let table = open_table(data_dir, table_name)?;
-    let mut options = schema_options(data_dir, table_name, &table)?;
+    let mut options = load_schema_options(data_dir, table_name, &table)?;
 
-    let (column_name, kind) = if constraint_lower.starts_with("primary key") {
+    let (column_names, kind) = if constraint_lower.starts_with("primary key") {
         ensure_constraint_has_no_tail(constraint, "primary key")?;
         (
-            single_constraint_column(constraint, "primary key")?
+            constraint_columns(constraint, "primary key")?
                 .ok_or_else(|| Error::new("unsupported ALTER TABLE constraint"))?,
             "primary key",
         )
     } else if constraint_lower.starts_with("unique") {
         ensure_constraint_has_no_tail(constraint, "unique")?;
         (
-            single_constraint_column(constraint, "unique")?
+            constraint_columns(constraint, "unique")?
                 .ok_or_else(|| Error::new("unsupported ALTER TABLE constraint"))?,
             "unique",
         )
     } else if constraint_lower.starts_with("foreign key") {
         (
-            single_constraint_column(constraint, "foreign key")?
+            constraint_columns(constraint, "foreign key")?
                 .ok_or_else(|| Error::new("unsupported ALTER TABLE constraint"))?,
             "foreign key",
         )
     } else {
         return Err(Error::new("unsupported ALTER TABLE constraint"));
     };
-    let column_index = table
-        .column_index(&column_name)
-        .ok_or_else(|| Error::new(format!("column `{column_name}` does not exist")))?;
+    let column_indexes = column_names
+        .iter()
+        .map(|name| {
+            table
+                .column_index(name)
+                .ok_or_else(|| Error::new(format!("column `{name}` does not exist")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     match kind {
         "primary key" => {
-            if options
-                .iter()
-                .enumerate()
-                .any(|(index, option)| index != column_index && option.primary_key)
-            {
-                return Err(Error::new(
-                    "composite PRIMARY KEY constraints are unsupported",
-                ));
+            for (index, name) in column_indexes.iter().zip(&column_names) {
+                if options[*index].primary_key {
+                    return Err(Error::new(format!(
+                        "column `{name}` already has a PRIMARY KEY constraint"
+                    )));
+                }
+                options[*index].primary_key = true;
+                options[*index].unique = true;
+                options[*index].primary_key_name = Some(constraint_name.clone());
             }
-            if options[column_index].primary_key {
-                return Err(Error::new(format!(
-                    "column `{column_name}` already has a PRIMARY KEY constraint"
-                )));
-            }
-            options[column_index].primary_key = true;
-            options[column_index].unique = true;
-            options[column_index].primary_key_name = Some(constraint_name.clone());
         }
         "unique" => {
-            if options[column_index].unique_name.is_some() {
-                return Err(Error::new(format!(
-                    "column `{column_name}` already has a UNIQUE constraint"
-                )));
+            for (index, name) in column_indexes.iter().zip(&column_names) {
+                if options[*index].unique_name.is_some() {
+                    return Err(Error::new(format!(
+                        "column `{name}` already has a UNIQUE constraint"
+                    )));
+                }
+                options[*index].unique = true;
+                options[*index].unique_name = Some(constraint_name.clone());
             }
-            options[column_index].unique = true;
-            options[column_index].unique_name = Some(constraint_name.clone());
         }
         "foreign key" => {
-            if options[column_index].reference.is_some() {
-                return Err(Error::new(format!(
-                    "column `{column_name}` already has a FOREIGN KEY constraint"
-                )));
+            for (index, name) in column_indexes.iter().zip(&column_names) {
+                if options[*index].reference.is_some() {
+                    return Err(Error::new(format!(
+                        "column `{name}` already has a FOREIGN KEY constraint"
+                    )));
+                }
             }
             let reference = parse_references_clause(constraint)?
                 .ok_or_else(|| Error::new("FOREIGN KEY requires REFERENCES"))?;
-            options[column_index].reference = Some(validate_reference_target(
-                data_dir,
-                &reference.target,
-                table.meta.columns[column_index].tag,
-            )?);
-            options[column_index].reference_name = Some(constraint_name.clone());
-            options[column_index].on_delete_cascade = reference.on_delete_cascade;
-            options[column_index].on_update_cascade = reference.on_update_cascade;
+            let (parent_name, target_names) = reference
+                .target
+                .split_once('.')
+                .ok_or_else(|| Error::new("invalid foreign-key reference"))?;
+            let mut target_names = target_names
+                .split(',')
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            if target_names == ["*"] {
+                let parent = open_table(data_dir, parent_name)?;
+                let parent_options = load_schema_options(data_dir, parent_name, &parent)?;
+                target_names = parent_options
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, option)| option.primary_key)
+                    .map(|(index, _)| parent.meta.columns[index].name.clone())
+                    .collect();
+            }
+            if target_names.len() != column_indexes.len() {
+                return Err(Error::new(
+                    "foreign-key column count does not match referenced column count",
+                ));
+            }
+            let types = column_indexes
+                .iter()
+                .map(|index| table.meta.columns[*index].tag)
+                .collect::<Vec<_>>();
+            let normalized =
+                validate_reference_columns(data_dir, parent_name, &target_names, &types)?;
+            for ((index, target), name) in column_indexes.iter().zip(normalized).zip(&column_names)
+            {
+                options[*index].reference = Some(format!("{parent_name}.{target}"));
+                options[*index].reference_name = Some(constraint_name.clone());
+                options[*index].on_delete_cascade = reference.on_delete_cascade;
+                options[*index].on_update_cascade = reference.on_update_cascade;
+                let _ = name;
+            }
         }
         _ => unreachable!(),
     }
@@ -1435,7 +1531,7 @@ fn parse_column_definition(definition: &str) -> Result<(ColumnDefinition, Schema
     ))
 }
 
-fn single_constraint_column(definition: &str, constraint: &str) -> Result<Option<String>, Error> {
+fn constraint_columns(definition: &str, constraint: &str) -> Result<Option<Vec<String>>, Error> {
     let Some(constraint_at) = find_keyword_outside(definition, 0, constraint) else {
         return Ok(None);
     };
@@ -1444,16 +1540,23 @@ fn single_constraint_column(definition: &str, constraint: &str) -> Result<Option
         return Err(Error::new(format!("{constraint} requires a column list")));
     }
     let (columns, _) = parenthesized(definition, open)?;
-    if columns.contains(',') {
+    let names = split_top_level(columns, b',')?
+        .into_iter()
+        .map(|part| {
+            let part = part.trim();
+            let (name, end) = read_identifier(part, 0)?;
+            if !part[end..].trim().is_empty() {
+                return Err(Error::new(format!("invalid {constraint} column list")));
+            }
+            Ok(name.to_ascii_lowercase())
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    if names.is_empty() {
         return Err(Error::new(format!(
-            "composite {constraint} constraints are unsupported"
+            "{constraint} requires at least one column"
         )));
     }
-    let (column, end) = read_identifier(columns.trim(), 0)?;
-    if !columns.trim()[end..].trim().is_empty() {
-        return Err(Error::new(format!("invalid {constraint} column list")));
-    }
-    Ok(Some(column))
+    Ok(Some(names))
 }
 
 fn strip_constraint_name(definition: &str) -> Result<(Option<String>, &str), Error> {
@@ -1494,28 +1597,30 @@ fn parse_references_clause(definition: &str) -> Result<Option<ReferenceDefinitio
     let tail = &definition[at + "references".len()..];
     let (table_name, end) = read_identifier(tail, skip_space(tail, 0))?;
     let target = skip_space(tail, end);
-    let (column_name, actions_start) = if tail.as_bytes().get(target) == Some(&b'(') {
+    let (column_names, actions_start) = if tail.as_bytes().get(target) == Some(&b'(') {
         let (columns, close) = parenthesized(tail, target)?;
-        if columns.contains(',') {
-            return Err(Error::new(
-                "composite FOREIGN KEY constraints are unsupported",
-            ));
-        }
-        let (column, end) = read_identifier(columns.trim(), 0)?;
-        if !columns.trim()[end..].trim().is_empty() {
-            return Err(Error::new("invalid REFERENCES column"));
-        }
-        (column, close)
+        let names = split_top_level(columns, b',')?
+            .into_iter()
+            .map(|part| {
+                let part = part.trim();
+                let (name, end) = read_identifier(part, 0)?;
+                if !part[end..].trim().is_empty() {
+                    return Err(Error::new("invalid REFERENCES column"));
+                }
+                Ok(name.to_ascii_lowercase())
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        (names, close)
     } else {
         // SQL defaults an omitted reference target to the referenced primary key.
-        ("*".to_string(), target)
+        (vec!["*".to_string()], target)
     };
     let (on_delete_cascade, on_update_cascade) = parse_foreign_key_actions(&tail[actions_start..])?;
     Ok(Some(ReferenceDefinition {
         target: format!(
             "{}.{}",
             table_name.to_ascii_lowercase(),
-            column_name.to_ascii_lowercase()
+            column_names.join(",")
         ),
         on_delete_cascade,
         on_update_cascade,
@@ -1561,7 +1666,7 @@ fn validate_reference_target(
         .split_once('.')
         .ok_or_else(|| Error::new("invalid native foreign-key reference"))?;
     let parent = open_table(data_dir, table_name)?;
-    let options = schema_options(data_dir, table_name, &parent)?;
+    let options = load_schema_options(data_dir, table_name, &parent)?;
     let column_index = if column_name == "*" {
         let keys = options
             .iter()
@@ -1594,6 +1699,74 @@ fn validate_reference_target(
         "{}.{}",
         table_name, parent.meta.columns[column_index].name
     ))
+}
+
+fn is_candidate_key(options: &[SchemaOptions], names: &[String], indexes: &[usize]) -> bool {
+    let groups = |key: fn(&SchemaOptions) -> (bool, Option<&String>)| {
+        let mut grouped: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, option) in options.iter().enumerate() {
+            let (enabled, name) = key(option);
+            if enabled {
+                grouped
+                    .entry(name.map_or_else(|| format!("single:{index}"), |name| name.clone()))
+                    .or_default()
+                    .push(index);
+            }
+        }
+        grouped.values().any(|columns| {
+            let mut columns = columns.clone();
+            let mut indexes = indexes.to_vec();
+            columns.sort_unstable();
+            indexes.sort_unstable();
+            columns == indexes
+        })
+    };
+    let _ = names;
+    groups(|o| (o.primary_key, o.primary_key_name.as_ref()))
+        || groups(|o| (o.unique, o.unique_name.as_ref()))
+}
+
+fn validate_reference_columns(
+    data_dir: &Path,
+    table_name: &str,
+    columns: &[String],
+    child_types: &[i32],
+) -> Result<Vec<String>, Error> {
+    let parent = open_table(data_dir, table_name)?;
+    let options = load_schema_options(data_dir, table_name, &parent)?;
+    let indexes = columns
+        .iter()
+        .map(|name| {
+            parent
+                .column_index(name)
+                .ok_or_else(|| Error::new(format!("referenced column `{name}` does not exist")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if !is_candidate_key(
+        &options,
+        &parent
+            .meta
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>(),
+        &indexes,
+    ) {
+        return Err(Error::new(
+            "referenced columns must match a PRIMARY KEY or UNIQUE constraint",
+        ));
+    }
+    for ((index, child_type), _) in indexes.iter().zip(child_types).zip(columns) {
+        if parent.meta.columns[*index].tag != *child_type {
+            return Err(Error::new(
+                "foreign-key columns must have the same QuestDB type",
+            ));
+        }
+    }
+    Ok(indexes
+        .into_iter()
+        .map(|index| parent.meta.columns[index].name.clone())
+        .collect())
 }
 
 fn persist_schema_options(
@@ -1841,7 +2014,7 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
     Ok((Some(expression.to_string()), None, None, None, false, false))
 }
 
-fn schema_options(
+fn load_schema_options(
     data_dir: &Path,
     target_name: &str,
     target: &Table,
@@ -1990,7 +2163,7 @@ fn execute_alter_drop_constraint(
     }
     let name = name.to_ascii_lowercase();
     let table = open_table(data_dir, table_name)?;
-    let mut options = schema_options(data_dir, table_name, &table)?;
+    let mut options = load_schema_options(data_dir, table_name, &table)?;
     let found = options.iter().enumerate().find_map(|(index, option)| {
         if option.primary_key_name.as_deref() == Some(&name) {
             Some((index, "primary key"))
@@ -2002,7 +2175,7 @@ fn execute_alter_drop_constraint(
             None
         }
     });
-    let Some((column_index, kind)) = found else {
+    let Some((_, kind)) = found else {
         if if_exists {
             return Ok(empty_result());
         }
@@ -2010,31 +2183,53 @@ fn execute_alter_drop_constraint(
             "constraint `{name}` does not exist on table `{table_name}`"
         )));
     };
-    match kind {
-        "primary key" => {
-            options[column_index].primary_key = false;
-            options[column_index].primary_key_name = None;
-            options[column_index].unique = options[column_index].unique_name.is_some();
+    let indexes = options
+        .iter()
+        .enumerate()
+        .filter_map(|(index, option)| {
+            let matches = match kind {
+                "primary key" => option.primary_key_name.as_deref() == Some(&name),
+                "unique" => option.unique_name.as_deref() == Some(&name),
+                _ => option.reference_name.as_deref() == Some(&name),
+            };
+            matches.then_some(index)
+        })
+        .collect::<Vec<_>>();
+    if kind != "foreign key" {
+        for index in &indexes {
+            let last_candidate = if kind == "primary key" {
+                options[*index].unique_name.is_none()
+            } else {
+                !options[*index].primary_key
+            };
+            if last_candidate {
+                ensure_no_foreign_keys_to_column(
+                    data_dir,
+                    table_name,
+                    &table.meta.columns[*index].name,
+                )?;
+            }
         }
-        "unique" => {
-            options[column_index].unique_name = None;
-            options[column_index].unique = options[column_index].primary_key;
-        }
-        "foreign key" => {
-            options[column_index].reference = None;
-            options[column_index].reference_name = None;
-            options[column_index].on_delete_cascade = false;
-            options[column_index].on_update_cascade = false;
-        }
-        _ => unreachable!(),
     }
-    if kind != "foreign key" && !options[column_index].unique && !options[column_index].primary_key
-    {
-        ensure_no_foreign_keys_to_column(
-            data_dir,
-            table_name,
-            &table.meta.columns[column_index].name,
-        )?;
+    for column_index in indexes {
+        match kind {
+            "primary key" => {
+                options[column_index].primary_key = false;
+                options[column_index].primary_key_name = None;
+                options[column_index].unique = options[column_index].unique_name.is_some();
+            }
+            "unique" => {
+                options[column_index].unique_name = None;
+                options[column_index].unique = options[column_index].primary_key;
+            }
+            "foreign key" => {
+                options[column_index].reference = None;
+                options[column_index].reference_name = None;
+                options[column_index].on_delete_cascade = false;
+                options[column_index].on_update_cascade = false;
+            }
+            _ => unreachable!(),
+        }
     }
 
     let metadata = table
@@ -2116,7 +2311,7 @@ fn execute_drop(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     }
     let table = open_table(data_dir, &table_name)?;
     ensure_no_foreign_key_targets(data_dir, &table_name)?;
-    let has_defaults = schema_options(data_dir, &table_name, &table)?
+    let has_defaults = load_schema_options(data_dir, &table_name, &table)?
         .iter()
         .any(|option| !option.is_empty());
     if has_defaults {
@@ -2284,7 +2479,7 @@ fn execute_insert(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     let values_sql = parsed.values;
     let returning = parsed.returning;
     let table = open_table(data_dir, &table_name)?;
-    let options = schema_options(data_dir, &table_name, &table)?;
+    let options = load_schema_options(data_dir, &table_name, &table)?;
     let supplied_columns = match columns {
         Some(columns) => columns,
         None if values_sql.is_some() => table
@@ -2489,17 +2684,17 @@ impl From<&Scalar> for CascadeValueKey {
 #[derive(Eq, Hash, PartialEq)]
 struct CascadeTransitionKey {
     parent_table: String,
-    parent_column: String,
+    parent_columns: Vec<String>,
     child_table: String,
-    child_column: String,
-    old_value: CascadeValueKey,
-    new_value: Option<CascadeValueKey>,
+    child_columns: Vec<String>,
+    old_values: Vec<CascadeValueKey>,
+    new_values: Option<Vec<CascadeValueKey>>,
 }
 
 struct IncomingForeignKey {
     child_table: String,
-    child_column: String,
-    parent_column: String,
+    child_columns: Vec<String>,
+    parent_columns: Vec<String>,
     on_delete_cascade: bool,
     on_update_cascade: bool,
 }
@@ -2694,7 +2889,7 @@ fn incoming_foreign_keys(
         return Ok(Vec::new());
     };
     let prefix = format!("{target_table}.");
-    let mut foreign_keys = Vec::new();
+    let mut grouped: HashMap<(String, String), IncomingForeignKey> = HashMap::new();
     for row_index in 0..catalog.row_count() {
         let Scalar::Text(reference) = &catalog.columns[reference_index][row_index] else {
             continue;
@@ -2717,16 +2912,30 @@ fn incoming_foreign_keys(
                 "native schema catalog has an invalid default_expr",
             ));
         };
-        let (_, _, _, _, on_delete_cascade, on_update_cascade) = decode_schema_options(metadata)?;
-        foreign_keys.push(IncomingForeignKey {
+        let (_, _, _, name, on_delete_cascade, on_update_cascade) =
+            decode_schema_options(metadata)?;
+        let key = (
+            child_table.clone(),
+            name.clone().unwrap_or_else(|| child_column.clone()),
+        );
+        let entry = grouped.entry(key).or_insert_with(|| IncomingForeignKey {
             child_table: child_table.clone(),
-            child_column: child_column.clone(),
-            parent_column: parent_column.to_string(),
+            child_columns: Vec::new(),
+            parent_columns: Vec::new(),
             on_delete_cascade,
             on_update_cascade,
         });
+        if entry.on_delete_cascade != on_delete_cascade
+            || entry.on_update_cascade != on_update_cascade
+        {
+            return Err(Error::new(
+                "inconsistent actions within composite foreign key",
+            ));
+        }
+        entry.child_columns.push(child_column.clone());
+        entry.parent_columns.push(parent_column.to_string());
     }
-    Ok(foreign_keys)
+    Ok(grouped.into_values().collect())
 }
 
 fn apply_mutation_cascades(
@@ -2755,12 +2964,18 @@ fn apply_mutation_cascades(
             .table
             .clone();
         for foreign_key in incoming_foreign_keys(data_dir, &parent_name)? {
-            let parent_column = parent_table
-                .column_index(&foreign_key.parent_column)
-                .ok_or_else(|| Error::new("foreign-key target column does not exist"))?;
+            let parent_columns = foreign_key
+                .parent_columns
+                .iter()
+                .map(|name| {
+                    parent_table
+                        .column_index(name)
+                        .ok_or_else(|| Error::new("foreign-key target column does not exist"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             if !working.contains_key(&foreign_key.child_table) {
                 let child = open_table(data_dir, &foreign_key.child_table)?;
-                let options = schema_options(data_dir, &foreign_key.child_table, &child)?;
+                let options = load_schema_options(data_dir, &foreign_key.child_table, &child)?;
                 let rows = (0..child.row_count())
                     .map(|row_index| {
                         child
@@ -2780,33 +2995,56 @@ fn apply_mutation_cascades(
                 );
             }
             let child = working.get_mut(&foreign_key.child_table).unwrap();
-            let child_column = child
-                .table
-                .column_index(&foreign_key.child_column)
-                .ok_or_else(|| Error::new("foreign-key column does not exist"))?;
+            let child_columns = foreign_key
+                .child_columns
+                .iter()
+                .map(|name| {
+                    child
+                        .table
+                        .column_index(name)
+                        .ok_or_else(|| Error::new("foreign-key column does not exist"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let mut child_changes = Vec::new();
             let mut removed_rows = vec![false; child.rows.len()];
-            let child_values_before = child
-                .rows
-                .iter()
-                .map(|row| row[child_column].clone())
-                .collect::<Vec<_>>();
             for change in &changes {
-                let old_value = &change.before[parent_column];
-                if old_value.is_null() {
-                    continue;
-                }
-                let new_value = change.after.as_ref().map(|row| &row[parent_column]);
-                if new_value.is_some_and(|value| scalar_equal(value, old_value)) {
-                    continue;
-                }
-                if !child_values_before
+                let old_values = parent_columns
                     .iter()
-                    .any(|value| scalar_equal(value, old_value))
-                {
+                    .map(|index| change.before[*index].clone())
+                    .collect::<Vec<_>>();
+                if old_values.iter().any(Scalar::is_null) {
                     continue;
                 }
-                let cascade = if new_value.is_some() {
+                let new_values = change.after.as_ref().map(|row| {
+                    parent_columns
+                        .iter()
+                        .map(|index| row[*index].clone())
+                        .collect::<Vec<_>>()
+                });
+                if new_values.as_ref().is_some_and(|values| {
+                    values
+                        .iter()
+                        .zip(&old_values)
+                        .all(|(a, b)| scalar_equal(a, b))
+                }) {
+                    continue;
+                }
+                let matching = child
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| {
+                        child_columns
+                            .iter()
+                            .zip(&old_values)
+                            .all(|(index, value)| scalar_equal(&row[*index], value))
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                if matching.is_empty() {
+                    continue;
+                }
+                let cascade = if new_values.is_some() {
                     foreign_key.on_update_cascade
                 } else {
                     foreign_key.on_delete_cascade
@@ -2819,28 +3057,41 @@ fn apply_mutation_cascades(
                 }
                 let transition = CascadeTransitionKey {
                     parent_table: parent_name.clone(),
-                    parent_column: foreign_key.parent_column.clone(),
+                    parent_columns: foreign_key.parent_columns.clone(),
                     child_table: foreign_key.child_table.clone(),
-                    child_column: foreign_key.child_column.clone(),
-                    old_value: CascadeValueKey::from(old_value),
-                    new_value: new_value.map(CascadeValueKey::from),
+                    child_columns: foreign_key.child_columns.clone(),
+                    old_values: old_values.iter().map(CascadeValueKey::from).collect(),
+                    new_values: new_values
+                        .as_ref()
+                        .map(|values| values.iter().map(CascadeValueKey::from).collect()),
                 };
                 if !visited_transitions.insert(transition) {
                     return Err(Error::new(format!(
-                        "cyclic foreign-key cascade revisited `{parent_name}.{}` → `{}.{}`",
-                        foreign_key.parent_column,
+                        "cyclic foreign-key cascade revisited `{parent_name}` → `{}`",
                         foreign_key.child_table,
-                        foreign_key.child_column
                     )));
                 }
-                child_changes.extend(apply_cascade_to_matching_rows(
-                    &mut child.rows,
-                    &child_values_before,
-                    &mut removed_rows,
-                    child_column,
-                    old_value,
-                    new_value,
-                ));
+                for row_index in matching {
+                    if removed_rows[row_index] {
+                        continue;
+                    }
+                    let before = child.rows[row_index].clone();
+                    if let Some(values) = &new_values {
+                        for (index, value) in child_columns.iter().zip(values) {
+                            child.rows[row_index][*index] = value.clone();
+                        }
+                        child_changes.push(CascadeChange {
+                            before,
+                            after: Some(child.rows[row_index].clone()),
+                        });
+                    } else {
+                        removed_rows[row_index] = true;
+                        child_changes.push(CascadeChange {
+                            before,
+                            after: None,
+                        });
+                    }
+                }
             }
             if removed_rows.iter().any(|removed| *removed) {
                 let mut index = 0;
@@ -2870,6 +3121,7 @@ fn apply_mutation_cascades(
     Ok(())
 }
 
+#[cfg(test)]
 fn apply_cascade_to_matching_rows(
     rows: &mut [Vec<Scalar>],
     values_before: &[Scalar],
@@ -2907,7 +3159,7 @@ fn execute_mutation_parsed(
     cascade_mode: bool,
 ) -> Result<QueryResult, Error> {
     let table = open_table(data_dir, &parsed.table_name)?;
-    let options = schema_options(data_dir, &parsed.table_name, &table)?;
+    let options = load_schema_options(data_dir, &parsed.table_name, &table)?;
     let predicate = if parsed.predicate.is_empty() {
         String::new()
     } else {
@@ -3058,6 +3310,7 @@ fn validate_schema_rows(
     options: &[SchemaOptions],
     rows: &[Vec<Scalar>],
 ) -> Result<(), Error> {
+    let mut key_groups: HashMap<String, (Vec<usize>, bool)> = HashMap::new();
     for (column_index, option) in options.iter().enumerate() {
         let column = &table.meta.columns[column_index];
         if (option.not_null || option.primary_key)
@@ -3068,57 +3321,110 @@ fn validate_schema_rows(
                 column.name
             )));
         }
-        if option.unique || option.primary_key {
-            for row_index in 0..rows.len() {
-                if rows[row_index][column_index].is_null() {
-                    continue;
-                }
-                if rows[..row_index]
+        if option.primary_key {
+            key_groups
+                .entry(
+                    option
+                        .primary_key_name
+                        .clone()
+                        .unwrap_or_else(|| format!("pk:{column_index}")),
+                )
+                .or_insert_with(|| (Vec::new(), true))
+                .0
+                .push(column_index);
+        } else if option.unique {
+            key_groups
+                .entry(
+                    option
+                        .unique_name
+                        .clone()
+                        .unwrap_or_else(|| format!("uq:{column_index}")),
+                )
+                .or_insert_with(|| (Vec::new(), false))
+                .0
+                .push(column_index);
+        }
+    }
+    for (indexes, primary) in key_groups.into_values() {
+        for row_index in 0..rows.len() {
+            let values = indexes
+                .iter()
+                .map(|index| &rows[row_index][*index])
+                .collect::<Vec<_>>();
+            if !primary && values.iter().any(|value| value.is_null()) {
+                continue;
+            }
+            if rows[..row_index].iter().any(|prior| {
+                indexes
                     .iter()
-                    .any(|prior| scalar_equal(&prior[column_index], &rows[row_index][column_index]))
-                {
-                    return Err(Error::new(format!(
-                        "duplicate value in {} column `{}`",
-                        if option.primary_key {
-                            "primary key"
-                        } else {
-                            "unique"
-                        },
-                        column.name
-                    )));
-                }
+                    .all(|index| scalar_equal(&prior[*index], &rows[row_index][*index]))
+            }) {
+                return Err(Error::new(format!(
+                    "duplicate value violates {} constraint",
+                    if primary { "primary key" } else { "unique" }
+                )));
             }
         }
+    }
+    let mut fk_groups: HashMap<(String, String), Vec<(usize, String)>> = HashMap::new();
+    for (index, option) in options.iter().enumerate() {
         if let Some(reference) = &option.reference {
-            let (parent_name, parent_column) = reference
+            let (parent, column) = reference
                 .split_once('.')
                 .ok_or_else(|| Error::new("invalid native foreign-key reference"))?;
-            let parent_index = if parent_name == table_name {
-                table.column_index(parent_column)
-            } else {
-                open_table(data_dir, parent_name)?.column_index(parent_column)
-            }
-            .ok_or_else(|| Error::new("foreign-key target column does not exist"))?;
-            let parent_values = if parent_name == table_name {
-                rows.iter()
-                    .map(|row| row[parent_index].clone())
-                    .collect::<Vec<_>>()
-            } else {
-                let parent = open_table(data_dir, parent_name)?;
-                parent.columns[parent_index].clone()
-            };
-            for row in rows {
-                let value = &row[column_index];
-                if !value.is_null()
-                    && !parent_values
-                        .iter()
-                        .any(|candidate| scalar_equal(candidate, value))
-                {
-                    return Err(Error::new(format!(
-                        "foreign key on column `{}` has no matching row in `{parent_name}`",
-                        column.name
-                    )));
+            fk_groups
+                .entry((
+                    option
+                        .reference_name
+                        .clone()
+                        .unwrap_or_else(|| format!("{table_name}:{index}")),
+                    parent.to_string(),
+                ))
+                .or_default()
+                .push((index, column.to_string()));
+        }
+    }
+    for ((_, parent_name), members) in fk_groups {
+        let parent_table = if parent_name == table_name {
+            None
+        } else {
+            Some(open_table(data_dir, &parent_name)?)
+        };
+        let parent_indexes = members
+            .iter()
+            .map(|(_, column)| {
+                if let Some(parent) = &parent_table {
+                    parent.column_index(column)
+                } else {
+                    table.column_index(column)
                 }
+                .ok_or_else(|| Error::new("foreign-key target column does not exist"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let parent_rows = if let Some(parent) = &parent_table {
+            (0..parent.row_count())
+                .map(|r| parent.columns.iter().map(|c| c[r].clone()).collect())
+                .collect::<Vec<Vec<Scalar>>>()
+        } else {
+            rows.to_vec()
+        };
+        for row in rows {
+            let child_values = members
+                .iter()
+                .map(|(index, _)| &row[*index])
+                .collect::<Vec<_>>();
+            if child_values.iter().any(|value| value.is_null()) {
+                continue;
+            }
+            if !parent_rows.iter().any(|parent_row| {
+                parent_indexes
+                    .iter()
+                    .zip(&child_values)
+                    .all(|(index, value)| scalar_equal(&parent_row[*index], value))
+            }) {
+                return Err(Error::new(format!(
+                    "foreign key has no matching row in `{parent_name}`"
+                )));
             }
         }
     }
@@ -5225,6 +5531,44 @@ mod tests {
         assert_eq!(open_table(&root, "children").unwrap().row_count(), 0);
         assert_eq!(open_table(&root, "grandchildren").unwrap().row_count(), 0);
         assert!(open_table(&root, "alter_children").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn composite_foreign_keys_validate_tuples_and_cascade_as_a_unit() {
+        let root = data_dir();
+        execute(&root, "BEGIN; CREATE TABLE composite_parent (a bigint, b bigint, label text, CONSTRAINT composite_parent_pk PRIMARY KEY (a, b)); CREATE TABLE composite_child (id bigint PRIMARY KEY, x bigint, y bigint, CONSTRAINT composite_child_fk FOREIGN KEY (x, y) REFERENCES composite_parent(a, b) ON DELETE CASCADE ON UPDATE CASCADE); INSERT INTO composite_parent VALUES (1, 10, 'one'), (1, 20, 'two'), (2, 10, 'three'); INSERT INTO composite_child VALUES (100, 1, 10), (200, 1, 20), (300, 2, 10); COMMIT").unwrap();
+        assert!(execute(&root, "INSERT INTO composite_child VALUES (400, 1, 30)").is_err());
+        execute(
+            &root,
+            "UPDATE composite_parent SET b = 11 WHERE a = 1 AND b = 10",
+        )
+        .unwrap();
+        assert_eq!(
+            open_table(&root, "composite_child").unwrap().columns[2],
+            vec![Scalar::Long(11), Scalar::Long(20), Scalar::Long(10)]
+        );
+        execute(&root, "DELETE FROM composite_parent WHERE a = 1 AND b = 20").unwrap();
+        let child = open_table(&root, "composite_child").unwrap();
+        assert_eq!(child.columns[0], vec![Scalar::Long(100), Scalar::Long(300)]);
+        assert_eq!(child.columns[1], vec![Scalar::Long(1), Scalar::Long(2)]);
+
+        execute(&root, "CREATE TABLE altered_parent (a bigint, b bigint)").unwrap();
+        execute(&root, "INSERT INTO altered_parent VALUES (5, 6)").unwrap();
+        execute(
+            &root,
+            "ALTER TABLE altered_parent ADD CONSTRAINT altered_parent_pk PRIMARY KEY (a, b)",
+        )
+        .unwrap();
+        execute(&root, "CREATE TABLE altered_child (x bigint, y bigint)").unwrap();
+        execute(&root, "ALTER TABLE altered_child ADD CONSTRAINT altered_child_fk FOREIGN KEY (x, y) REFERENCES altered_parent(a, b)").unwrap();
+        execute(&root, "INSERT INTO altered_child VALUES (5, 6)").unwrap();
+        assert!(execute(&root, "INSERT INTO altered_child VALUES (5, 7)").is_err());
+        execute(
+            &root,
+            "ALTER TABLE altered_child DROP CONSTRAINT altered_child_fk",
+        )
+        .unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
