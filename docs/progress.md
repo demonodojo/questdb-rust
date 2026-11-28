@@ -2296,6 +2296,13 @@ Retiré el guard de 100.000 filas. La protección ahora identifica transiciones 
 
 ## 2026-11-28 — claves y FK compuestas
 
-CREATE TABLE y ALTER TABLE ADD CONSTRAINT aceptan PRIMARY KEY, UNIQUE y FOREIGN KEY de varias columnas. Las FK validan la tupla completa con semántica MATCH SIMPLE (si algún componente es NULL, no se exige padre), y apuntan a una PK/UNIQUE compuesta compatible por posición y tipo. Las acciones CASCADE propagan o eliminan filas solo cuando coincide la tupla completa; DROP CONSTRAINT retira todos los miembros de la regla. El test `composite_foreign_keys_validate_tuples_and_cascade_as_a_unit` cubre solapamiento parcial de componentes, rechazo de tuplas inexistentes, UPDATE/DELETE CASCADE, ALTER y DROP.
+CREATE TABLE y ALTER TABLE ADD CONSTRAINT aceptan PRIMARY KEY, UNIQUE y FOREIGN KEY de varias columnas. Las FK validan la tupla completa con semántica MATCH SIMPLE (si algún componente es NULL, no se exige padre), y apuntan a una PK/UNIQUE compuesta compatible por posición y tipo. Las acciones CASCADE propagan o eliminan filas solo cuando coincide la tupla completa; DROP CONSTRAINT retira todos los miembros de la regla. El test `composite_foreign_keys_validate_tuples_and_cascade_as_a_unit` cubre solapamiento parcial de componentes, rechazo de tuplas inexistentes, UPDATE/DELETE CASCADE, ALTER y DROP; también confirma rollback de una cascada compuesta y de una inserción inválida dentro de una Session.
 
 Verificación: regresión focalizada, `tools/check.sh` (55 servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. El catálogo sigue siendo privado y nativo QuestDB; esto no declara compatibilidad de escritura con QuestDB ni soporta acciones FK distintas de CASCADE.
+
+
+## 2026-11-28 — recuperación transaccional del protocolo extendido
+
+Los errores al decodificar Parse ahora marcan la transacción PostgreSQL como abortada hasta ROLLBACK. Close de sentencia/portal inexistentes es un no-op, como `PGConnectionContext.msgClose` del upstream fijado `e11c837f8a169b533540bd6fa57ef3d520b68ad9`; cerrar una sentencia también descarta sus portales ligados. Los nombres preparados duplicados se rechazan sin reemplazar el statement o portal anterior. `invalid_bind_aborts_open_transaction_until_rollback` verifica errores de Bind y Parse estructural, nombres de statement duplicados, estado `E`, Close de portal inexistente conservando `T` y recuperación mediante ROLLBACK; `close_of_missing_names_is_a_noop_and_statement_close_discards_its_portals` cubre la limpieza asociada.
+
+Verificación: `tools/check.sh` (56 servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), pruebas focalizadas, formato y diff-check. El árbol de referencia confirma el Close no-op; no se recompiló upstream Java.

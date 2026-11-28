@@ -5539,6 +5539,36 @@ mod tests {
         let root = data_dir();
         execute(&root, "BEGIN; CREATE TABLE composite_parent (a bigint, b bigint, label text, CONSTRAINT composite_parent_pk PRIMARY KEY (a, b)); CREATE TABLE composite_child (id bigint PRIMARY KEY, x bigint, y bigint, CONSTRAINT composite_child_fk FOREIGN KEY (x, y) REFERENCES composite_parent(a, b) ON DELETE CASCADE ON UPDATE CASCADE); INSERT INTO composite_parent VALUES (1, 10, 'one'), (1, 20, 'two'), (2, 10, 'three'); INSERT INTO composite_child VALUES (100, 1, 10), (200, 1, 20), (300, 2, 10); COMMIT").unwrap();
         assert!(execute(&root, "INSERT INTO composite_child VALUES (400, 1, 30)").is_err());
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE composite_parent SET b = 11 WHERE a = 1 AND b = 10",
+            )
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute(&root, "SELECT y FROM composite_child WHERE id = 100")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(11)]]
+        );
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "composite_child").unwrap().columns[2][0],
+            Scalar::Long(10)
+        );
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        assert!(transaction
+            .execute(&root, "INSERT INTO composite_child VALUES (400, 1, 30)")
+            .is_err());
+        assert_eq!(transaction.status(), b'E');
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(open_table(&root, "composite_child").unwrap().row_count(), 3);
+
         execute(
             &root,
             "UPDATE composite_parent SET b = 11 WHERE a = 1 AND b = 10",

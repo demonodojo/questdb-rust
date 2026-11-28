@@ -19,6 +19,7 @@ struct PreparedStatement {
 
 #[derive(Clone)]
 struct BoundPortal {
+    statement_name: String,
     query: String,
     parameters: Vec<Option<String>>,
     parameter_types: Vec<i32>,
@@ -135,16 +136,30 @@ fn connection_loop(stream: &mut TcpStream, data_dir: &Path) -> std::io::Result<(
             }
             b'P' => match parse_message(&body) {
                 Ok((name, statement)) => {
+                    if !name.is_empty() && statements.contains_key(&name) {
+                        session.fail_transaction();
+                        send_error(stream, &Error::new("prepared statement already exists"))?;
+                        ignore_until_sync = true;
+                        continue;
+                    }
+                    portals.retain(|_, portal| portal.statement_name != name);
                     statements.insert(name, statement);
                     send_message(stream, b'1', &[])?;
                 }
                 Err(error) => {
+                    session.fail_transaction();
                     send_error(stream, &error)?;
                     ignore_until_sync = true;
                 }
             },
             b'B' => match bind_message(&body, &statements) {
                 Ok((name, portal)) => {
+                    if !name.is_empty() && portals.contains_key(&name) {
+                        session.fail_transaction();
+                        send_error(stream, &Error::new("portal already exists"))?;
+                        ignore_until_sync = true;
+                        continue;
+                    }
                     portals.insert(name, portal);
                     send_message(stream, b'2', &[])?;
                 }
@@ -176,6 +191,7 @@ fn connection_loop(stream: &mut TcpStream, data_dir: &Path) -> std::io::Result<(
             b'C' => match close_message(&body, &mut statements, &mut portals) {
                 Ok(()) => send_message(stream, b'3', &[])?,
                 Err(error) => {
+                    session.fail_transaction();
                     send_error(stream, &error)?;
                     ignore_until_sync = true;
                 }
@@ -184,11 +200,12 @@ fn connection_loop(stream: &mut TcpStream, data_dir: &Path) -> std::io::Result<(
             b'H' => stream.flush()?,
             b'X' => return Ok(()),
             _ => {
+                session.fail_transaction();
                 send_error(
                     stream,
                     &Error::new("only PostgreSQL simple-query messages are supported"),
                 )?;
-                send_message(stream, b'Z', &[session.status()])?;
+                ignore_until_sync = true;
             }
         }
     }
@@ -445,6 +462,7 @@ fn bind_message(
         portal_name,
         BoundPortal {
             query: statement.query.clone(),
+            statement_name,
             parameters,
             parameter_types: statement.parameter_types.clone(),
             executed_query: None,
@@ -584,14 +602,11 @@ fn close_message(
     ensure_consumed(rest, at)?;
     match target {
         b'S' => {
-            if statements.remove(&name).is_none() {
-                return Err(Error::new("prepared statement does not exist"));
-            }
+            statements.remove(&name);
+            portals.retain(|_, portal| portal.statement_name != name);
         }
         b'P' => {
-            if portals.remove(&name).is_none() {
-                return Err(Error::new("portal does not exist"));
-            }
+            portals.remove(&name);
         }
         _ => return Err(Error::new("invalid PostgreSQL Close target")),
     }
@@ -1171,6 +1186,43 @@ mod tests {
         assert_eq!(name, "portal");
         assert_eq!(portal.parameters, vec![Some("1".into())]);
         assert_eq!(portal.result_formats, vec![1]);
+    }
+
+    #[test]
+    fn close_of_missing_names_is_a_noop_and_statement_close_discards_its_portals() {
+        let mut statements = HashMap::from([(
+            "stmt".to_string(),
+            PreparedStatement {
+                query: "SELECT 1".into(),
+                parameter_types: Vec::new(),
+            },
+        )]);
+        let portal = BoundPortal {
+            statement_name: "stmt".into(),
+            query: "SELECT 1".into(),
+            parameters: Vec::new(),
+            parameter_types: Vec::new(),
+            executed_query: None,
+            result: None,
+            next_row: 0,
+            result_formats: Vec::new(),
+        };
+        let mut portals = HashMap::from([("portal".to_string(), portal)]);
+
+        let mut close_missing = vec![b'S'];
+        put_cstr(&mut close_missing, "missing");
+        close_message(&close_missing, &mut statements, &mut portals).unwrap();
+        assert_eq!(portals.len(), 1);
+
+        let mut close_statement = vec![b'S'];
+        put_cstr(&mut close_statement, "stmt");
+        close_message(&close_statement, &mut statements, &mut portals).unwrap();
+        assert!(statements.is_empty());
+        assert!(portals.is_empty());
+
+        let mut close_missing_portal = vec![b'P'];
+        put_cstr(&mut close_missing_portal, "missing");
+        close_message(&close_missing_portal, &mut statements, &mut portals).unwrap();
     }
 
     #[test]
@@ -2191,6 +2243,65 @@ mod tests {
         assert!(rolled_back
             .iter()
             .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+
+        let mut close_missing = vec![b'S'];
+        put_cstr(&mut close_missing, "unknown_statement");
+        send_message(&mut client, b'C', &close_missing).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let closed = read_until_ready(&mut client);
+        assert_eq!(
+            closed.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            vec![b'3', b'Z']
+        );
+        assert_eq!(closed.last().unwrap().1, [b'I']);
+
+        let mut begin = Vec::new();
+        put_cstr(&mut begin, "BEGIN");
+        send_message(&mut client, b'Q', &begin).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'T']);
+        let mut close_missing_portal = vec![b'P'];
+        put_cstr(&mut close_missing_portal, "missing_portal");
+        send_message(&mut client, b'C', &close_missing_portal).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let closed_in_transaction = read_until_ready(&mut client);
+        assert_eq!(
+            closed_in_transaction
+                .iter()
+                .map(|(kind, _)| *kind)
+                .collect::<Vec<_>>(),
+            vec![b'3', b'Z']
+        );
+        assert_eq!(closed_in_transaction.last().unwrap().1, [b'T']);
+        send_message(&mut client, b'P', b"malformed-parse").unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let parse_error = read_until_ready(&mut client);
+        assert!(parse_error.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(parse_error.last().unwrap().1, [b'E']);
+        let mut rollback = Vec::new();
+        put_cstr(&mut rollback, "ROLLBACK");
+        send_message(&mut client, b'Q', &rollback).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'I']);
+
+        let mut begin = Vec::new();
+        put_cstr(&mut begin, "BEGIN");
+        send_message(&mut client, b'Q', &begin).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'T']);
+        let mut named_parse = Vec::new();
+        put_cstr(&mut named_parse, "duplicate_name");
+        put_cstr(&mut named_parse, "SELECT id FROM items");
+        put_i16(&mut named_parse, 0);
+        send_message(&mut client, b'P', &named_parse).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'T']);
+        send_message(&mut client, b'P', &named_parse).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let duplicate_error = read_until_ready(&mut client);
+        assert!(duplicate_error.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(duplicate_error.last().unwrap().1, [b'E']);
+        let mut rollback = Vec::new();
+        put_cstr(&mut rollback, "ROLLBACK");
+        send_message(&mut client, b'Q', &rollback).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'I']);
 
         client.shutdown(std::net::Shutdown::Both).unwrap();
         server.join().unwrap();
