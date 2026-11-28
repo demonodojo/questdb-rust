@@ -12,10 +12,12 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static TABLE_LOCK: RwLock<()> = RwLock::new(());
+static ACTIVE_TRANSACTIONS: Mutex<usize> = Mutex::new(0);
+static ACTIVE_TRANSACTIONS_CHANGED: Condvar = Condvar::new();
 const SCHEMA_DEFAULTS_TABLE: &str = "_qdb_rust_defaults";
 
 #[derive(Clone, Default)]
@@ -79,12 +81,14 @@ enum TransactionIsolation {
 struct TransactionDefaults {
     isolation: TransactionIsolation,
     read_only: bool,
+    deferrable: bool,
 }
 
 #[derive(Clone, Copy)]
 struct TransactionOptions {
     isolation: Option<TransactionIsolation>,
     read_only: Option<bool>,
+    deferrable: Option<bool>,
 }
 
 pub struct SimpleQueryMessageResult {
@@ -120,9 +124,11 @@ fn parse_transaction_begin(sql: &str) -> Option<TransactionOptions> {
     let mut options = TransactionOptions {
         isolation: None,
         read_only: None,
+        deferrable: None,
     };
     let mut isolation_seen = false;
     let mut access_seen = false;
+    let mut deferrable_seen = false;
     while let Some(word) = words.get(index).copied() {
         index += 1;
         match word {
@@ -165,8 +171,15 @@ fn parse_transaction_begin(sql: &str) -> Option<TransactionOptions> {
                 });
                 access_seen = true;
             }
-            "not" if words.get(index) == Some(&"deferrable") => index += 1,
-            "deferrable" => {}
+            "not" if !deferrable_seen && words.get(index) == Some(&"deferrable") => {
+                index += 1;
+                options.deferrable = Some(false);
+                deferrable_seen = true;
+            }
+            "deferrable" if !deferrable_seen => {
+                options.deferrable = Some(true);
+                deferrable_seen = true;
+            }
             _ => return None,
         }
     }
@@ -943,6 +956,9 @@ pub struct Session {
     base_entries: Option<HashMap<OsString, u64>>,
     isolation: TransactionIsolation,
     read_only: bool,
+    deferrable: bool,
+    safe_snapshot_acquired: bool,
+    active_transaction_registered: bool,
     default_transaction: TransactionDefaults,
     pending_default_transaction: Option<TransactionDefaults>,
     transaction_started: bool,
@@ -967,9 +983,13 @@ impl Session {
             base_entries: None,
             isolation: TransactionIsolation::ReadCommitted,
             read_only: false,
+            deferrable: false,
+            safe_snapshot_acquired: false,
+            active_transaction_registered: false,
             default_transaction: TransactionDefaults {
                 isolation: TransactionIsolation::ReadCommitted,
                 read_only: false,
+                deferrable: false,
             },
             pending_default_transaction: None,
             transaction_started: false,
@@ -1038,6 +1058,9 @@ impl Session {
                             }
                             if let Some(read_only) = options.read_only {
                                 self.read_only = read_only;
+                            }
+                            if let Some(deferrable) = options.deferrable {
+                                self.deferrable = deferrable;
                             }
                         }
                     }
@@ -1177,7 +1200,35 @@ impl Session {
         }
         if self.transaction_root.is_none() && is_transaction_begin(statements[0]) {
             let options = parse_transaction_begin(statements[0]).unwrap();
-            let (root, stage_lock, base_entries) = {
+            let isolation = options
+                .isolation
+                .unwrap_or(self.default_transaction.isolation);
+            let read_only = options
+                .read_only
+                .unwrap_or(self.default_transaction.read_only);
+            let deferrable = options
+                .deferrable
+                .unwrap_or(self.default_transaction.deferrable);
+            let wait_for_safe_snapshot =
+                deferrable && isolation == TransactionIsolation::Serializable && read_only;
+            let mut active_transactions = ACTIVE_TRANSACTIONS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut safe_snapshot_gate = if wait_for_safe_snapshot {
+                let mut active_transactions = active_transactions;
+                while *active_transactions != 0 {
+                    active_transactions = ACTIVE_TRANSACTIONS_CHANGED
+                        .wait(active_transactions)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                Some(active_transactions)
+            } else {
+                *active_transactions += 1;
+                self.active_transaction_registered = true;
+                drop(active_transactions);
+                None
+            };
+            let staged = (|| {
                 let _guard = TABLE_LOCK
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1186,18 +1237,30 @@ impl Session {
                 let fingerprints = native_database_fingerprints(data_dir)?;
                 let root = create_staging_database(data_dir)?;
                 let stage_lock = qdb_storage::DatabaseLock::exclusive(&root)?;
-                (root, stage_lock, fingerprints)
+                Ok((root, stage_lock, fingerprints))
+            })();
+            let (root, stage_lock, base_entries) = match staged {
+                Ok(staged) => staged,
+                Err(error) => {
+                    if self.active_transaction_registered {
+                        self.release_active_transaction();
+                    }
+                    return Err(error);
+                }
             };
+            if let Some(mut active_transactions) = safe_snapshot_gate.take() {
+                *active_transactions += 1;
+                self.active_transaction_registered = true;
+                drop(active_transactions);
+            }
             self.transaction_root = Some(root);
             self.stage_lock = Some(stage_lock);
             self.savepoints.clear();
             self.base_entries = Some(base_entries);
-            self.isolation = options
-                .isolation
-                .unwrap_or(self.default_transaction.isolation);
-            self.read_only = options
-                .read_only
-                .unwrap_or(self.default_transaction.read_only);
+            self.isolation = isolation;
+            self.read_only = read_only;
+            self.deferrable = deferrable;
+            self.safe_snapshot_acquired = wait_for_safe_snapshot;
             self.pending_default_transaction = None;
             self.transaction_started = false;
             self.dirty = false;
@@ -1246,12 +1309,35 @@ impl Session {
                 if let Some(read_only) = options.read_only {
                     self.default_transaction.read_only = read_only;
                 }
+                if let Some(deferrable) = options.deferrable {
+                    self.default_transaction.deferrable = deferrable;
+                }
                 return Ok(empty_result());
             }
             if is_transaction_control(statements[0]) {
                 return execute(data_dir, sql);
             }
             if !is_transactional_write(statements[0]) {
+                if self.default_transaction.isolation == TransactionIsolation::Serializable
+                    && self.default_transaction.read_only
+                    && self.default_transaction.deferrable
+                {
+                    let mut active_transactions = ACTIVE_TRANSACTIONS
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    while *active_transactions != 0 {
+                        active_transactions = ACTIVE_TRANSACTIONS_CHANGED
+                            .wait(active_transactions)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    *active_transactions += 1;
+                    self.active_transaction_registered = true;
+                    let result = execute(data_dir, sql);
+                    *active_transactions = active_transactions.saturating_sub(1);
+                    self.active_transaction_registered = false;
+                    ACTIVE_TRANSACTIONS_CHANGED.notify_all();
+                    return result;
+                }
                 return execute(data_dir, sql);
             }
             if self.default_transaction.read_only {
@@ -1319,6 +1405,7 @@ impl Session {
                 if &current_entries != self.base_entries.as_ref().unwrap() {
                     let root = self.transaction_root.take().unwrap();
                     let _ = fs::remove_dir_all(root);
+                    self.release_active_transaction();
                     self.stage_lock.take();
                     self.base_entries = None;
                     self.savepoints.clear();
@@ -1376,6 +1463,7 @@ impl Session {
             {
                 let root = self.transaction_root.take().unwrap();
                 let _ = fs::remove_dir_all(root);
+                self.release_active_transaction();
                 self.stage_lock.take();
                 self.base_entries = None;
                 self.savepoints.clear();
@@ -1394,6 +1482,7 @@ impl Session {
                 return Ok(empty_result());
             }
             let root = self.transaction_root.take().unwrap();
+            self.release_active_transaction();
             self.stage_lock.take();
             let result = publish_staged_database(data_dir, &root);
             drop(database_guard);
@@ -1428,6 +1517,9 @@ impl Session {
             }
             if let Some(read_only) = options.read_only {
                 defaults.read_only = read_only;
+            }
+            if let Some(deferrable) = options.deferrable {
+                defaults.deferrable = deferrable;
             }
             self.pending_default_transaction = Some(defaults);
             return Ok(empty_result());
@@ -1465,11 +1557,27 @@ impl Session {
                 self.failed = true;
                 return Err(Error::new("invalid SET TRANSACTION characteristics"));
             };
+            let next_isolation = options.isolation.unwrap_or(self.isolation);
+            let next_read_only = options.read_only.unwrap_or(self.read_only);
+            let next_deferrable = options.deferrable.unwrap_or(self.deferrable);
+            if next_isolation == TransactionIsolation::Serializable
+                && next_read_only
+                && next_deferrable
+                && !self.safe_snapshot_acquired
+            {
+                if let Err(error) = self.establish_safe_snapshot(data_dir) {
+                    self.failed = true;
+                    return Err(error);
+                }
+            }
             if let Some(isolation) = options.isolation {
                 self.isolation = isolation;
             }
             if let Some(read_only) = options.read_only {
                 self.read_only = read_only;
+            }
+            if let Some(deferrable) = options.deferrable {
+                self.deferrable = deferrable;
             }
             return Ok(empty_result());
         }
@@ -1682,6 +1790,73 @@ impl Session {
         }
     }
 
+    fn establish_safe_snapshot(&mut self, data_dir: &Path) -> Result<(), Error> {
+        if self.transaction_started || self.dirty || !self.savepoints.is_empty() {
+            return Err(Error::new(
+                "DEFERRABLE must be selected before transaction statements",
+            ));
+        }
+        self.release_active_transaction();
+        let mut active_transactions = ACTIVE_TRANSACTIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *active_transactions != 0 {
+            active_transactions = ACTIVE_TRANSACTIONS_CHANGED
+                .wait(active_transactions)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        let staged = (|| {
+            let _guard = TABLE_LOCK
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _database_guard = qdb_storage::DatabaseLock::exclusive(data_dir)?;
+            recover_server_state(data_dir)?;
+            let fingerprints = native_database_fingerprints(data_dir)?;
+            let root = create_staging_database(data_dir)?;
+            let stage_lock = match qdb_storage::DatabaseLock::exclusive(&root) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    let _ = fs::remove_dir_all(root);
+                    return Err(error);
+                }
+            };
+            Ok((root, stage_lock, fingerprints))
+        })();
+        let (root, stage_lock, fingerprints) = match staged {
+            Ok(staged) => staged,
+            Err(error) => {
+                *active_transactions += 1;
+                self.active_transaction_registered = true;
+                drop(active_transactions);
+                return Err(error);
+            }
+        };
+        self.stage_lock.take();
+        if let Some(previous_root) = self.transaction_root.replace(root) {
+            let _ = fs::remove_dir_all(previous_root);
+        }
+        self.stage_lock = Some(stage_lock);
+        self.base_entries = Some(fingerprints);
+        self.dirty = false;
+        *active_transactions += 1;
+        self.active_transaction_registered = true;
+        drop(active_transactions);
+        self.safe_snapshot_acquired = true;
+        Ok(())
+    }
+
+    fn release_active_transaction(&mut self) {
+        if !self.active_transaction_registered {
+            return;
+        }
+        let mut active_transactions = ACTIVE_TRANSACTIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active_transactions = active_transactions.saturating_sub(1);
+        self.active_transaction_registered = false;
+        ACTIVE_TRANSACTIONS_CHANGED.notify_all();
+    }
+
     fn discard_transaction(&mut self) -> Result<(), Error> {
         let cleanup = self
             .transaction_root
@@ -1689,11 +1864,14 @@ impl Session {
             .map(fs::remove_dir_all)
             .transpose()
             .map_err(|error| Error::new(format!("cannot discard transaction snapshot: {error}")));
+        self.release_active_transaction();
         self.stage_lock.take();
         self.base_entries = None;
         self.dirty = false;
         self.isolation = TransactionIsolation::ReadCommitted;
         self.read_only = false;
+        self.deferrable = false;
+        self.safe_snapshot_acquired = false;
         self.transaction_started = false;
         self.pending_default_transaction = None;
         self.failed = false;
@@ -1713,6 +1891,7 @@ impl Drop for Session {
         if let Some(root) = self.transaction_root.take() {
             let _ = fs::remove_dir_all(root);
         }
+        self.release_active_transaction();
         self.stage_lock.take();
         self.base_entries = None;
         self.savepoints.clear();
@@ -8143,6 +8322,115 @@ mod tests {
             .unwrap();
         serializable.execute(&root, "COMMIT").unwrap();
         assert_eq!(open_table(&root, "mode_rows").unwrap().row_count(), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_read_only_deferrable_waits_for_active_transactions() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = data_dir();
+        execute(&root, "CREATE TABLE safe_snapshot_rows (id bigint)").unwrap();
+        let mut active = Session::new();
+        active.execute(&root, "BEGIN").unwrap();
+
+        let thread_root = root.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let deferrable = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let mut session = Session::new();
+            let result = session
+                .execute(
+                    &thread_root,
+                    "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE",
+                )
+                .map(|_| session.status());
+            result_tx.send(result).unwrap();
+            if session.status() == b'T' {
+                session.execute(&thread_root, "ROLLBACK").unwrap();
+            }
+        });
+        started_rx.recv().unwrap();
+        assert!(matches!(
+            result_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        active.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            result_rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap()
+                .unwrap(),
+            b'T'
+        );
+        deferrable.join().unwrap();
+
+        let mut defaults = Session::new();
+        defaults
+            .execute(
+                &root,
+                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE",
+            )
+            .unwrap();
+        defaults.execute(&root, "BEGIN").unwrap();
+        assert!(matches!(
+            defaults.isolation,
+            TransactionIsolation::Serializable
+        ));
+        assert!(defaults.read_only);
+        assert!(defaults.deferrable);
+        defaults.execute(&root, "ROLLBACK").unwrap();
+
+        let mut configured = Session::new();
+        configured.execute(&root, "BEGIN").unwrap();
+        configured
+            .execute(
+                &root,
+                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE",
+            )
+            .unwrap();
+        assert!(configured.safe_snapshot_acquired);
+        configured.execute(&root, "ROLLBACK").unwrap();
+
+        let mut writer = Session::new();
+        writer.execute(&root, "BEGIN").unwrap();
+        writer
+            .execute(&root, "INSERT INTO safe_snapshot_rows VALUES (1)")
+            .unwrap();
+        let mut reader = Session::new();
+        reader
+            .execute(
+                &root,
+                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE",
+            )
+            .unwrap();
+        let reader_root = root.clone();
+        let (read_started_tx, read_started_rx) = mpsc::channel();
+        let (read_result_tx, read_result_rx) = mpsc::channel();
+        let reader_thread = std::thread::spawn(move || {
+            read_started_tx.send(()).unwrap();
+            read_result_tx
+                .send(reader.execute(&reader_root, "SELECT count(*) FROM safe_snapshot_rows"))
+                .unwrap();
+        });
+        read_started_rx.recv().unwrap();
+        assert!(matches!(
+            read_result_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        writer.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            read_result_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(1)]]
+        );
+        reader_thread.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
