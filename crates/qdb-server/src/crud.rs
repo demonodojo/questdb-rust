@@ -7,6 +7,7 @@ use qdb_storage::{
 };
 use qdb_types::{Error, Scalar, TAG_INT};
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
@@ -329,50 +330,6 @@ fn restore_savepoint_snapshot(transaction_root: &Path, snapshot: &Path) -> Resul
         .map_err(|error| Error::new(format!("cannot clean SAVEPOINT staging state: {error}")))
 }
 
-fn refresh_read_committed_snapshot(transaction_root: &Path, data_dir: &Path) -> Result<(), Error> {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| Error::new(format!("system clock before Unix epoch: {error}")))?
-        .as_nanos();
-    let refresh = transaction_root.join(format!(".qdb-rust-refresh-{nonce}"));
-    let current = transaction_root.join("db");
-    let previous = transaction_root.join(format!(".qdb-rust-refresh-old-{nonce}"));
-    fs::create_dir_all(&refresh).map_err(|error| {
-        Error::new(format!("cannot prepare transaction read snapshot: {error}"))
-    })?;
-    if data_dir.join("db").exists() {
-        if let Err(error) = copy_native_tree(&data_dir.join("db"), &refresh.join("db")) {
-            let _ = fs::remove_dir_all(&refresh);
-            return Err(error);
-        }
-    } else {
-        fs::create_dir_all(refresh.join("db")).map_err(|error| {
-            Error::new(format!(
-                "cannot create empty transaction read snapshot: {error}"
-            ))
-        })?;
-    }
-    fs::rename(&current, &previous).map_err(|error| {
-        Error::new(format!(
-            "cannot preserve transaction read snapshot: {error}"
-        ))
-    })?;
-    if let Err(error) = fs::rename(refresh.join("db"), &current) {
-        let _ = fs::rename(&previous, &current);
-        let _ = fs::remove_dir_all(&refresh);
-        return Err(Error::new(format!(
-            "cannot publish transaction read snapshot: {error}"
-        )));
-    }
-    fs::remove_dir_all(&previous).map_err(|error| {
-        Error::new(format!(
-            "cannot clean prior transaction read snapshot: {error}"
-        ))
-    })?;
-    fs::remove_dir_all(&refresh)
-        .map_err(|error| Error::new(format!("cannot clean transaction read staging: {error}")))
-}
-
 fn execute_transaction_batch(data_dir: &Path, statements: &[&str]) -> Result<QueryResult, Error> {
     if statements[1..statements.len() - 1]
         .iter()
@@ -557,7 +514,7 @@ fn copy_native_tree(source: &Path, target: &Path) -> Result<(), Error> {
     sync_directory(target)
 }
 
-fn native_database_fingerprint(data_dir: &Path) -> Result<u64, Error> {
+fn fingerprint_tree(root: &Path) -> Result<u64, Error> {
     fn collect(root: &Path, current: &Path, entries: &mut Vec<PathBuf>) -> Result<(), Error> {
         for item in fs::read_dir(current)
             .map_err(|error| Error::new(format!("cannot scan transaction database: {error}")))?
@@ -579,10 +536,25 @@ fn native_database_fingerprint(data_dir: &Path) -> Result<u64, Error> {
         }
         Ok(())
     }
-    let root = data_dir.join("db");
+    if root.is_file() {
+        let mut hasher = DefaultHasher::new();
+        let mut file = fs::File::open(root)
+            .map_err(|error| Error::new(format!("cannot read transaction entry: {error}")))?;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let count = file.read(&mut buffer).map_err(|error| {
+                Error::new(format!("cannot fingerprint transaction entry: {error}"))
+            })?;
+            if count == 0 {
+                break;
+            }
+            hasher.write(&buffer[..count]);
+        }
+        return Ok(hasher.finish());
+    }
     let mut entries = Vec::new();
     if root.exists() {
-        collect(&root, &root, &mut entries)?;
+        collect(root, root, &mut entries)?;
     }
     entries.sort();
     let mut hasher = DefaultHasher::new();
@@ -609,6 +581,135 @@ fn native_database_fingerprint(data_dir: &Path) -> Result<u64, Error> {
         }
     }
     Ok(hasher.finish())
+}
+
+fn native_database_fingerprints(data_dir: &Path) -> Result<HashMap<OsString, u64>, Error> {
+    let root = data_dir.join("db");
+    let mut fingerprints = HashMap::new();
+    if !root.exists() {
+        return Ok(fingerprints);
+    }
+    for entry in fs::read_dir(&root)
+        .map_err(|error| Error::new(format!("cannot scan transaction database: {error}")))?
+    {
+        let entry = entry
+            .map_err(|error| Error::new(format!("cannot inspect transaction database: {error}")))?;
+        fingerprints.insert(entry.file_name(), fingerprint_tree(&entry.path())?);
+    }
+    Ok(fingerprints)
+}
+
+fn copy_native_entry(source: &Path, destination: &Path) -> Result<(), Error> {
+    let file_type = fs::symlink_metadata(source)
+        .map_err(|error| Error::new(format!("cannot inspect transaction entry: {error}")))?
+        .file_type();
+    if file_type.is_dir() {
+        copy_native_tree(source, destination)
+    } else if file_type.is_file() {
+        fs::copy(source, destination)
+            .and_then(|_| fs::File::open(destination)?.sync_all())
+            .map(|_| ())
+            .map_err(|error| Error::new(format!("cannot copy transaction entry: {error}")))
+    } else {
+        Err(Error::new(
+            "transaction snapshot refuses non-regular database entries",
+        ))
+    }
+}
+
+fn changed_database_entries(
+    staged: &HashMap<OsString, u64>,
+    base: &HashMap<OsString, u64>,
+) -> HashSet<OsString> {
+    staged
+        .keys()
+        .chain(base.keys())
+        .filter(|name| staged.get(*name) != base.get(*name))
+        .cloned()
+        .collect()
+}
+
+fn merge_read_committed_snapshot(
+    transaction_root: &Path,
+    data_dir: &Path,
+    base_entries: &mut HashMap<OsString, u64>,
+) -> Result<(), Error> {
+    let committed_entries = native_database_fingerprints(data_dir)?;
+    let staged_db = transaction_root.join("db");
+    let staged_entries = native_database_fingerprints(transaction_root)?;
+    let local_changes = changed_database_entries(&staged_entries, base_entries);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| Error::new(format!("system clock before Unix epoch: {error}")))?
+        .as_nanos();
+    let refresh = transaction_root.join(format!(".qdb-rust-refresh-{nonce}"));
+    let next_db = refresh.join("db");
+    fs::create_dir_all(&refresh).map_err(|error| {
+        Error::new(format!("cannot prepare transaction read snapshot: {error}"))
+    })?;
+    let committed_db = data_dir.join("db");
+    if committed_db.exists() {
+        if let Err(error) = copy_native_tree(&committed_db, &next_db) {
+            let _ = fs::remove_dir_all(&refresh);
+            return Err(error);
+        }
+    } else if let Err(error) = fs::create_dir_all(&next_db) {
+        let _ = fs::remove_dir_all(&refresh);
+        return Err(Error::new(format!(
+            "cannot create empty transaction read snapshot: {error}"
+        )));
+    }
+
+    for name in &local_changes {
+        let source = staged_db.join(name);
+        let destination = next_db.join(name);
+        if destination.exists() {
+            let remove = if destination.is_dir() {
+                fs::remove_dir_all(&destination)
+            } else {
+                fs::remove_file(&destination)
+            };
+            if let Err(error) = remove {
+                let _ = fs::remove_dir_all(&refresh);
+                return Err(Error::new(format!(
+                    "cannot merge transaction snapshot: {error}"
+                )));
+            }
+        }
+        if source.exists() {
+            if let Err(error) = copy_native_entry(&source, &destination) {
+                let _ = fs::remove_dir_all(&refresh);
+                return Err(error);
+            }
+        }
+    }
+
+    let previous = transaction_root.join(format!(".qdb-rust-refresh-old-{nonce}"));
+    fs::rename(&staged_db, &previous)
+        .map_err(|error| Error::new(format!("cannot preserve transaction snapshot: {error}")))?;
+    if let Err(error) = fs::rename(&next_db, &staged_db) {
+        let _ = fs::rename(&previous, &staged_db);
+        let _ = fs::remove_dir_all(&refresh);
+        return Err(Error::new(format!(
+            "cannot refresh transaction snapshot: {error}"
+        )));
+    }
+    fs::remove_dir_all(&previous)
+        .and_then(|_| fs::remove_dir_all(&refresh))
+        .map_err(|error| {
+            Error::new(format!(
+                "cannot clean refreshed transaction snapshot: {error}"
+            ))
+        })?;
+
+    for name in committed_entries.keys() {
+        if !local_changes.contains(name) {
+            base_entries.insert(name.clone(), committed_entries[name]);
+        }
+    }
+    base_entries
+        .retain(|name, _| local_changes.contains(name) || committed_entries.contains_key(name));
+    Ok(())
 }
 
 fn sync_directory(path: &Path) -> Result<(), Error> {
@@ -724,7 +825,7 @@ pub struct Session {
     transaction_root: Option<PathBuf>,
     stage_lock: Option<qdb_storage::DatabaseLock>,
     savepoints: Vec<Savepoint>,
-    base_fingerprint: Option<u64>,
+    base_entries: Option<HashMap<OsString, u64>>,
     isolation: TransactionIsolation,
     read_only: bool,
     dirty: bool,
@@ -735,6 +836,7 @@ struct Savepoint {
     name: String,
     snapshot: PathBuf,
     dirty: bool,
+    base_entries: HashMap<OsString, u64>,
 }
 
 impl Session {
@@ -743,7 +845,7 @@ impl Session {
             transaction_root: None,
             stage_lock: None,
             savepoints: Vec::new(),
-            base_fingerprint: None,
+            base_entries: None,
             isolation: TransactionIsolation::ReadCommitted,
             read_only: false,
             dirty: false,
@@ -779,21 +881,21 @@ impl Session {
         }
         if self.transaction_root.is_none() && is_transaction_begin(statements[0]) {
             let options = parse_transaction_begin(statements[0]).unwrap();
-            let (root, stage_lock, base_fingerprint) = {
+            let (root, stage_lock, base_entries) = {
                 let _guard = TABLE_LOCK
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let _database_guard = qdb_storage::DatabaseLock::exclusive(data_dir)?;
                 recover_server_state(data_dir)?;
-                let fingerprint = native_database_fingerprint(data_dir)?;
+                let fingerprints = native_database_fingerprints(data_dir)?;
                 let root = create_staging_database(data_dir)?;
                 let stage_lock = qdb_storage::DatabaseLock::exclusive(&root)?;
-                (root, stage_lock, fingerprint)
+                (root, stage_lock, fingerprints)
             };
             self.transaction_root = Some(root);
             self.stage_lock = Some(stage_lock);
             self.savepoints.clear();
-            self.base_fingerprint = Some(base_fingerprint);
+            self.base_entries = Some(base_entries);
             self.isolation = options.isolation;
             self.read_only = options.read_only;
             self.dirty = false;
@@ -854,18 +956,63 @@ impl Session {
                 self.failed = true;
                 return Err(error);
             }
-            let current_fingerprint = match native_database_fingerprint(data_dir) {
-                Ok(fingerprint) => fingerprint,
+            if self.isolation == TransactionIsolation::Serializable {
+                let current_entries = match native_database_fingerprints(data_dir) {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        self.failed = true;
+                        return Err(error);
+                    }
+                };
+                if &current_entries != self.base_entries.as_ref().unwrap() {
+                    let root = self.transaction_root.take().unwrap();
+                    let _ = fs::remove_dir_all(root);
+                    self.stage_lock.take();
+                    self.base_entries = None;
+                    self.savepoints.clear();
+                    self.failed = false;
+                    drop(database_guard);
+                    drop(guard);
+                    return Err(Error::new(
+                        "could not serialize transaction because the database changed concurrently",
+                    ));
+                }
+            } else {
+                let root = self.transaction_root.as_ref().unwrap();
+                if let Err(error) = merge_read_committed_snapshot(
+                    root,
+                    data_dir,
+                    self.base_entries.as_mut().unwrap(),
+                ) {
+                    self.failed = true;
+                    return Err(error);
+                }
+            }
+            let current_entries = match native_database_fingerprints(data_dir) {
+                Ok(entries) => entries,
                 Err(error) => {
                     self.failed = true;
                     return Err(error);
                 }
             };
-            if Some(current_fingerprint) != self.base_fingerprint {
+            let staged_entries =
+                match native_database_fingerprints(self.transaction_root.as_ref().unwrap()) {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        self.failed = true;
+                        return Err(error);
+                    }
+                };
+            let base_entries = self.base_entries.as_ref().unwrap();
+            let local_changes = changed_database_entries(&staged_entries, base_entries);
+            if local_changes
+                .iter()
+                .any(|name| current_entries.get(name) != base_entries.get(name))
+            {
                 let root = self.transaction_root.take().unwrap();
                 let _ = fs::remove_dir_all(root);
                 self.stage_lock.take();
-                self.base_fingerprint = None;
+                self.base_entries = None;
                 self.savepoints.clear();
                 self.failed = false;
                 drop(database_guard);
@@ -874,12 +1021,18 @@ impl Session {
                     "could not serialize transaction because the database changed concurrently",
                 ));
             }
+            if local_changes.is_empty() {
+                self.discard_transaction()?;
+                drop(database_guard);
+                drop(guard);
+                return Ok(empty_result());
+            }
             let root = self.transaction_root.take().unwrap();
             self.stage_lock.take();
             let result = publish_staged_database(data_dir, &root);
             drop(database_guard);
             drop(guard);
-            self.base_fingerprint = None;
+            self.base_entries = None;
             self.failed = false;
             self.savepoints.clear();
             return result.map(|()| empty_result());
@@ -900,11 +1053,18 @@ impl Session {
                         }
                     };
                     let root = self.transaction_root.as_ref().unwrap().clone();
-                    let restore = if self.savepoints[index].dirty
-                        || self.isolation != TransactionIsolation::ReadCommitted
-                    {
+                    let saved_dirty = self.savepoints[index].dirty;
+                    let saved_base = self.savepoints[index].base_entries.clone();
+                    if let Err(error) =
                         restore_savepoint_snapshot(&root, &self.savepoints[index].snapshot)
-                    } else {
+                    {
+                        self.failed = true;
+                        return Err(error);
+                    }
+                    self.base_entries = Some(saved_base);
+                    let refresh = if !saved_dirty
+                        && self.isolation == TransactionIsolation::ReadCommitted
+                    {
                         let _guard = TABLE_LOCK
                             .read()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -915,13 +1075,15 @@ impl Session {
                                 return Err(error);
                             }
                         };
-                        refresh_read_committed_snapshot(&root, data_dir).and_then(|()| {
-                            native_database_fingerprint(data_dir).map(|fingerprint| {
-                                self.base_fingerprint = Some(fingerprint);
-                            })
-                        })
+                        merge_read_committed_snapshot(
+                            &root,
+                            data_dir,
+                            self.base_entries.as_mut().unwrap(),
+                        )
+                    } else {
+                        Ok(())
                     };
-                    if let Err(error) = restore {
+                    if let Err(error) = refresh {
                         self.failed = true;
                         return Err(error);
                     }
@@ -933,7 +1095,7 @@ impl Session {
                             )));
                         }
                     }
-                    self.dirty = self.savepoints[index].dirty;
+                    self.dirty = saved_dirty;
                     self.failed = false;
                     return Ok(empty_result());
                 }
@@ -953,6 +1115,7 @@ impl Session {
                         name,
                         snapshot,
                         dirty: self.dirty,
+                        base_entries: self.base_entries.as_ref().unwrap().clone(),
                     });
                     return Ok(empty_result());
                 }
@@ -1009,7 +1172,7 @@ impl Session {
             ));
         }
         let root = self.transaction_root.as_ref().unwrap().clone();
-        if !self.dirty && self.isolation == TransactionIsolation::ReadCommitted {
+        if self.isolation == TransactionIsolation::ReadCommitted {
             let _guard = TABLE_LOCK
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1020,11 +1183,8 @@ impl Session {
                     return Err(error);
                 }
             };
-            let refresh = refresh_read_committed_snapshot(&root, data_dir).and_then(|()| {
-                native_database_fingerprint(data_dir).map(|fingerprint| {
-                    self.base_fingerprint = Some(fingerprint);
-                })
-            });
+            let refresh =
+                merge_read_committed_snapshot(&root, data_dir, self.base_entries.as_mut().unwrap());
             if let Err(error) = refresh {
                 self.failed = true;
                 return Err(error);
@@ -1053,12 +1213,16 @@ impl Session {
             return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
         }
         if let Some(root) = self.transaction_root.clone() {
-            if !self.dirty && self.isolation == TransactionIsolation::ReadCommitted {
+            if self.isolation == TransactionIsolation::ReadCommitted {
                 let _guard = TABLE_LOCK
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let _database_guard = qdb_storage::DatabaseLock::shared(data_dir)?;
-                if let Err(error) = refresh_read_committed_snapshot(&root, data_dir) {
+                if let Err(error) = merge_read_committed_snapshot(
+                    &root,
+                    data_dir,
+                    self.base_entries.as_mut().unwrap(),
+                ) {
                     self.failed = true;
                     return Err(error);
                 }
@@ -1083,7 +1247,7 @@ impl Session {
             .transpose()
             .map_err(|error| Error::new(format!("cannot discard transaction snapshot: {error}")));
         self.stage_lock.take();
-        self.base_fingerprint = None;
+        self.base_entries = None;
         self.dirty = false;
         self.isolation = TransactionIsolation::ReadCommitted;
         self.read_only = false;
@@ -1105,7 +1269,7 @@ impl Drop for Session {
             let _ = fs::remove_dir_all(root);
         }
         self.stage_lock.take();
-        self.base_fingerprint = None;
+        self.base_entries = None;
         self.savepoints.clear();
     }
 }
@@ -6731,6 +6895,11 @@ mod tests {
             "CREATE TABLE concurrent_rows (id bigint PRIMARY KEY)",
         )
         .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE independent_rows (id bigint PRIMARY KEY)",
+        )
+        .unwrap();
         let mut first = Session::new();
         let mut second = Session::new();
         first.execute(&root, "BEGIN").unwrap();
@@ -6775,14 +6944,35 @@ mod tests {
             .execute(&root, "INSERT INTO concurrent_rows VALUES (4)")
             .unwrap();
         writer_after_begin.execute(&root, "COMMIT").unwrap();
+
+        let mut writes_first_table = Session::new();
+        writes_first_table.execute(&root, "BEGIN").unwrap();
+        writes_first_table
+            .execute(&root, "INSERT INTO concurrent_rows VALUES (5)")
+            .unwrap();
+        execute(&root, "INSERT INTO independent_rows VALUES (10)").unwrap();
+        assert_eq!(
+            writes_first_table
+                .execute(&root, "SELECT count(*) FROM independent_rows")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(1)]]
+        );
+        execute(&root, "INSERT INTO independent_rows VALUES (11)").unwrap();
+        writes_first_table.execute(&root, "COMMIT").unwrap();
         assert_eq!(
             open_table(&root, "concurrent_rows").unwrap().columns[0],
             vec![
                 Scalar::Long(1),
                 Scalar::Long(2),
                 Scalar::Long(3),
-                Scalar::Long(4)
+                Scalar::Long(4),
+                Scalar::Long(5)
             ]
+        );
+        assert_eq!(
+            open_table(&root, "independent_rows").unwrap().columns[0],
+            vec![Scalar::Long(10), Scalar::Long(11)]
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -6791,7 +6981,13 @@ mod tests {
     fn transaction_modes_keep_repeatable_snapshot_and_enforce_read_only() {
         let root = data_dir();
         execute(&root, "CREATE TABLE mode_rows (id bigint PRIMARY KEY)").unwrap();
+        execute(
+            &root,
+            "CREATE TABLE mode_other_rows (id bigint PRIMARY KEY)",
+        )
+        .unwrap();
         execute(&root, "INSERT INTO mode_rows VALUES (1)").unwrap();
+        execute(&root, "INSERT INTO mode_other_rows VALUES (1)").unwrap();
 
         let mut reader = Session::new();
         reader
@@ -6818,6 +7014,31 @@ mod tests {
         assert_eq!(reader.status(), b'E');
         reader.execute(&root, "ROLLBACK").unwrap();
 
+        let mut repeatable_writer = Session::new();
+        repeatable_writer
+            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE")
+            .unwrap();
+        assert_eq!(
+            repeatable_writer
+                .execute(&root, "SELECT count(*) FROM mode_other_rows")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(1)]]
+        );
+        execute(&root, "INSERT INTO mode_other_rows VALUES (2)").unwrap();
+        repeatable_writer
+            .execute(&root, "INSERT INTO mode_rows VALUES (3)")
+            .unwrap();
+        assert_eq!(
+            repeatable_writer
+                .execute(&root, "SELECT count(*) FROM mode_other_rows")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(1)]]
+        );
+        repeatable_writer.execute(&root, "COMMIT").unwrap();
+        assert_eq!(open_table(&root, "mode_other_rows").unwrap().row_count(), 2);
+
         let mut serializable = Session::new();
         serializable
             .execute(
@@ -6826,10 +7047,10 @@ mod tests {
             )
             .unwrap();
         serializable
-            .execute(&root, "INSERT INTO mode_rows VALUES (3)")
+            .execute(&root, "INSERT INTO mode_rows VALUES (4)")
             .unwrap();
         serializable.execute(&root, "COMMIT").unwrap();
-        assert_eq!(open_table(&root, "mode_rows").unwrap().row_count(), 3);
+        assert_eq!(open_table(&root, "mode_rows").unwrap().row_count(), 4);
         fs::remove_dir_all(root).unwrap();
     }
 }
