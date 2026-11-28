@@ -1828,6 +1828,11 @@ mod tests {
         for (query, expected_tag, expected_status) in [
             ("BEGIN", "BEGIN", b'T'),
             (
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ WRITE",
+                "SET",
+                b'T',
+            ),
+            (
                 "CREATE TABLE tx_posts (id bigserial, title text)",
                 "CREATE TABLE",
                 b'T',
@@ -1873,6 +1878,24 @@ mod tests {
             .iter()
             .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
         assert_eq!(committed.last().unwrap().1, [b'I']);
+
+        for (query, expected_status, expect_error) in [
+            ("BEGIN", b'T', false),
+            ("SELECT count() FROM tx_posts", b'T', false),
+            ("SET TRANSACTION READ ONLY", b'E', true),
+            ("ROLLBACK", b'I', false),
+        ] {
+            let mut body = Vec::new();
+            put_cstr(&mut body, query);
+            send_message(&mut client, b'Q', &body).unwrap();
+            let messages = read_until_ready(&mut client);
+            assert_eq!(messages.last().unwrap().1, [expected_status], "{query}");
+            assert_eq!(
+                messages.iter().any(|(kind, _)| *kind == b'E'),
+                expect_error,
+                "{query}"
+            );
+        }
 
         for (query, expected_status) in [
             ("CREATE TABLE tx_unique (id bigint UNIQUE)", b'I'),

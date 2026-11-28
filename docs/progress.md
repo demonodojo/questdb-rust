@@ -2334,6 +2334,6 @@ Límite: la unidad de conflicto es una entrada de primer nivel (normalmente una 
 
 ## 2026-11-28 — SET TRANSACTION antes de la primera consulta
 
-La sesión PostgreSQL acepta `SET TRANSACTION ISOLATION LEVEL ...` y `SET TRANSACTION READ ONLY/READ WRITE` antes de ejecutar una consulta o mutación. Los ajustes parciales conservan las demás características; un intento tardío aborta la transacción y requiere ROLLBACK. El command tag PostgreSQL es `SET`. `transaction_modes_keep_repeatable_snapshot_and_enforce_read_only` también cubre configuración previa y rechazo tardío.
+La sesión PostgreSQL acepta `SET TRANSACTION ISOLATION LEVEL ...` y `SET TRANSACTION READ ONLY/READ WRITE` antes de ejecutar una consulta o mutación. Los ajustes parciales conservan las demás características; un intento tardío aborta la transacción y requiere ROLLBACK. El command tag PostgreSQL es `SET`. `transaction_modes_keep_repeatable_snapshot_and_enforce_read_only` cubre configuración previa y rechazo tardío en Session; `simple_query_transaction_spans_commands_and_publishes_on_commit` verifica tags y estado `T/E/I` de SET por PostgreSQL Wire.
 
-Verificación focalizada: test de modos y `cargo check -p qdb-server`. Falta verificar este ciclo por PostgreSQL Wire y sigue pendiente `SET SESSION CHARACTERISTICS`.
+Verificación focalizada: test de modos y `cargo check -p qdb-server`. Sigue pendiente `SET SESSION CHARACTERISTICS`.
