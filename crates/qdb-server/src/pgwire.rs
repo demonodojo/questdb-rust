@@ -323,6 +323,8 @@ fn send_command_complete(
         || upper.starts_with("SET SESSION CHARACTERISTICS")
     {
         "SET".to_string()
+    } else if upper.starts_with("SET CONSTRAINTS") {
+        "SET CONSTRAINTS".to_string()
     } else {
         "OK".to_string()
     };
@@ -1969,6 +1971,27 @@ mod tests {
                 "INSERT 0 1",
                 b'T',
             ),
+            (
+                "CREATE TABLE tx_fk_parent (id bigint PRIMARY KEY)",
+                "CREATE TABLE",
+                b'T',
+            ),
+            (
+                "CREATE TABLE tx_fk_child (id bigint PRIMARY KEY, parent_id bigint, CONSTRAINT tx_fk_child_parent_fk FOREIGN KEY (parent_id) REFERENCES tx_fk_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+                "CREATE TABLE",
+                b'T',
+            ),
+            (
+                "INSERT INTO tx_fk_child VALUES (1, 42)",
+                "INSERT 0 1",
+                b'T',
+            ),
+            (
+                "INSERT INTO tx_fk_parent VALUES (42)",
+                "INSERT 0 1",
+                b'T',
+            ),
+            ("SET CONSTRAINTS tx_fk_child_parent_fk IMMEDIATE", "SET CONSTRAINTS", b'T'),
             ("SAVEPOINT tx_mark", "SAVEPOINT", b'T'),
             (
                 "INSERT INTO tx_posts (title) VALUES ('rolled back to savepoint')",

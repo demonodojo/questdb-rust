@@ -2372,3 +2372,10 @@ Verificación focalizada: test de PostgreSQL Wire. Pendientes transaccionales: a
 El resultado de un mensaje simple conserva la pareja sentencia/resultado de cada comando completado. PostgreSQL Wire emite cada `CommandComplete` y filas en orden; si una sentencia falla, envía los completados previos antes del `ErrorResponse`. La regresión de transacciones simples verifica tags por comando y el orden de respuesta en fallo implícito y explícito.
 
 Verificación: `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`.
+
+
+## 2026-11-28 — timing diferible para claves foráneas
+
+Se implementa `DEFERRABLE INITIALLY IMMEDIATE/DEFERRED` para FOREIGN KEY simples y compuestas, y `SET CONSTRAINTS ALL/nombre DEFERRED/IMMEDIATE` dentro de transacciones. El modo diferido vive en el catálogo QuestDB nativo de la copia transaccional; `SET ... IMMEDIATE` valida retroactivamente antes de cambiar modo, COMMIT valida todas las filas y restablece los modos iniciales antes de publicar. Un error diferido al confirmar descarta el staging y devuelve la sesión a idle. `initially_deferred_foreign_keys_validate_at_transaction_commit` cubre insertar hijo antes de padre y rollback por huérfano; `set_constraints_changes_fk_timing_and_checks_deferred_rows_retroactively` cubre cambios de modo, retroactividad y reset entre transacciones; `simple_query_transaction_spans_commands_and_publishes_on_commit` lo verifica por PostgreSQL Wire.
+
+`DEFERRABLE` para PRIMARY KEY/UNIQUE se rechaza explícitamente porque todavía se valida inmediatamente; tampoco se admiten nombres cualificados de constraint en `SET CONSTRAINTS`. Próxima brecha: SSI para `SERIALIZABLE`, actualmente sustituido por detección conservadora de cambios de base/tabla.

@@ -30,6 +30,9 @@ struct SchemaOptions {
     reference_name: Option<String>,
     on_delete_cascade: bool,
     on_update_cascade: bool,
+    reference_deferrable: bool,
+    reference_initially_deferred: bool,
+    reference_deferred: bool,
 }
 
 impl SchemaOptions {
@@ -44,6 +47,9 @@ impl SchemaOptions {
             && self.reference_name.is_none()
             && !self.on_delete_cascade
             && !self.on_update_cascade
+            && !self.reference_deferrable
+            && !self.reference_initially_deferred
+            && !self.reference_deferred
     }
 }
 
@@ -51,6 +57,8 @@ struct ReferenceDefinition {
     target: String,
     on_delete_cascade: bool,
     on_update_cascade: bool,
+    deferrable: bool,
+    initially_deferred: bool,
 }
 
 fn is_transaction_batch(statements: &[&str]) -> bool {
@@ -173,6 +181,58 @@ fn is_set_transaction(sql: &str) -> bool {
     sql.trim_start()
         .to_ascii_lowercase()
         .starts_with("set transaction")
+}
+
+fn is_set_constraints(sql: &str) -> bool {
+    sql.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("set constraints")
+}
+
+fn parse_set_constraints(sql: &str) -> Result<Option<ParsedSetConstraints>, Error> {
+    const PREFIX: &str = "set constraints";
+    let normalized = sql.trim().trim_end_matches(';').trim();
+    if normalized.len() < PREFIX.len()
+        || !normalized
+            .get(..PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+    {
+        return Ok(None);
+    }
+    let suffix = normalized[PREFIX.len()..].trim();
+    let (targets, timing) = suffix
+        .rsplit_once(char::is_whitespace)
+        .ok_or_else(|| Error::new("SET CONSTRAINTS requires DEFERRED or IMMEDIATE"))?;
+    let timing = if timing.eq_ignore_ascii_case("deferred") {
+        ConstraintTiming::Deferred
+    } else if timing.eq_ignore_ascii_case("immediate") {
+        ConstraintTiming::Immediate
+    } else {
+        return Err(Error::new("SET CONSTRAINTS requires DEFERRED or IMMEDIATE"));
+    };
+    if targets.eq_ignore_ascii_case("all") {
+        return Ok(Some(ParsedSetConstraints {
+            targets: None,
+            timing,
+        }));
+    }
+    let names = split_top_level(targets, b',')?
+        .into_iter()
+        .map(|target| {
+            let (name, end) = read_identifier(target.trim(), 0)?;
+            if !target.trim()[end..].trim().is_empty() {
+                return Err(Error::new("invalid SET CONSTRAINTS name"));
+            }
+            Ok(name.to_ascii_lowercase())
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    if names.is_empty() {
+        return Err(Error::new("SET CONSTRAINTS requires a constraint name"));
+    }
+    Ok(Some(ParsedSetConstraints {
+        targets: Some(names),
+        timing,
+    }))
 }
 
 fn parse_set_transaction(sql: &str) -> Option<TransactionOptions> {
@@ -1025,7 +1085,8 @@ impl Session {
             if self.transaction_root.is_none()
                 && (!is_transaction_control(statement)
                     || is_set_session_characteristics(statement)
-                    || is_set_transaction(statement))
+                    || is_set_transaction(statement)
+                    || is_set_constraints(statement))
             {
                 if let Err(error) = self.execute(data_dir, "BEGIN") {
                     return Ok(SimpleQueryMessageResult {
@@ -1169,6 +1230,10 @@ impl Session {
             if is_set_transaction(statements[0]) {
                 return Err(Error::new("SET TRANSACTION requires an active transaction"));
             }
+            if is_set_constraints(statements[0]) {
+                parse_set_constraints(statements[0])?;
+                return Ok(empty_result());
+            }
             if is_set_session_characteristics(statements[0]) {
                 let Some(options) = parse_set_session_characteristics(statements[0]) else {
                     return Err(Error::new(
@@ -1276,6 +1341,18 @@ impl Session {
                     return Err(error);
                 }
             }
+            if let Err(error) =
+                validate_database_constraints(self.transaction_root.as_ref().unwrap(), None)
+            {
+                self.discard_transaction()?;
+                drop(database_guard);
+                drop(guard);
+                return Err(error);
+            }
+            if let Err(error) = reset_constraint_modes(self.transaction_root.as_ref().unwrap()) {
+                self.failed = true;
+                return Err(error);
+            }
             let current_entries = match native_database_fingerprints(data_dir) {
                 Ok(entries) => entries,
                 Err(error) => {
@@ -1353,6 +1430,25 @@ impl Session {
                 defaults.read_only = read_only;
             }
             self.pending_default_transaction = Some(defaults);
+            return Ok(empty_result());
+        }
+        if statements.len() == 1 && is_set_constraints(statements[0]) {
+            if self.failed {
+                return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
+            }
+            let Some(constraints) = parse_set_constraints(statements[0])? else {
+                self.failed = true;
+                return Err(Error::new("invalid SET CONSTRAINTS command"));
+            };
+            let transaction_data_dir = self.transaction_root.as_deref().unwrap();
+            if let Err(error) = set_constraint_timing(
+                transaction_data_dir,
+                constraints.targets.as_deref(),
+                constraints.timing,
+            ) {
+                self.failed = true;
+                return Err(error);
+            }
             return Ok(empty_result());
         }
         if statements.len() == 1 && is_set_transaction(statements[0]) {
@@ -1938,6 +2034,20 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         let primary_key = find_keyword_outside(definition, 0, "primary key").is_some();
         let unique = find_keyword_outside(definition, 0, "unique").is_some();
         let reference = parse_references_clause(definition)?;
+        if let Some(deferrable_at) = find_keyword_outside(definition, 0, "deferrable") {
+            let key_at = ["primary key", "unique"]
+                .iter()
+                .filter_map(|keyword| find_keyword_outside(definition, 0, keyword))
+                .min();
+            let reference_at = find_keyword_outside(definition, 0, "references");
+            if key_at.is_some_and(|key_at| {
+                deferrable_at > key_at && reference_at.is_none_or(|ref_at| deferrable_at < ref_at)
+            }) {
+                return Err(Error::new(
+                    "DEFERRABLE PRIMARY KEY/UNIQUE constraints are not supported",
+                ));
+            }
+        }
         let not_null = find_keyword_outside(definition, 0, "not null").is_some();
         let primary_key_name = named_inline_constraint(definition, "primary key")?;
         let unique_name = if primary_key {
@@ -1961,6 +2071,15 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             on_update_cascade: reference
                 .as_ref()
                 .is_some_and(|reference| reference.on_update_cascade),
+            reference_deferrable: reference
+                .as_ref()
+                .is_some_and(|reference| reference.deferrable),
+            reference_initially_deferred: reference
+                .as_ref()
+                .is_some_and(|reference| reference.initially_deferred),
+            reference_deferred: reference
+                .as_ref()
+                .is_some_and(|reference| reference.initially_deferred),
         });
         columns.push(ColumnDefinition {
             name: column_name.to_ascii_lowercase(),
@@ -2013,6 +2132,9 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             schema_options[index].reference = Some(format!("{parent}.{target}"));
             schema_options[index].on_delete_cascade = reference.on_delete_cascade;
             schema_options[index].on_update_cascade = reference.on_update_cascade;
+            schema_options[index].reference_deferrable = reference.deferrable;
+            schema_options[index].reference_initially_deferred = reference.initially_deferred;
+            schema_options[index].reference_deferred = reference.initially_deferred;
             schema_options[index].reference_name = Some(constraint_name.clone());
         }
     }
@@ -2267,7 +2389,7 @@ fn execute_alter(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             .map(|row| row[table.meta.columns.len()].clone())
             .collect(),
     );
-    validate_schema_rows(data_dir, &table_name, &validation_table, &options, &rows)?;
+    validate_schema_rows_immediate(data_dir, &table_name, &validation_table, &options, &rows)?;
 
     let staging_root = create_staging_database(data_dir)?;
     let staged_result = replace_table_schema(&staging_root, &table_name, &definitions, &rows)
@@ -2400,6 +2522,9 @@ fn execute_alter_add_constraint(
                 options[*index].reference_name = Some(constraint_name.clone());
                 options[*index].on_delete_cascade = reference.on_delete_cascade;
                 options[*index].on_update_cascade = reference.on_update_cascade;
+                options[*index].reference_deferrable = reference.deferrable;
+                options[*index].reference_initially_deferred = reference.initially_deferred;
+                options[*index].reference_deferred = reference.initially_deferred;
                 let _ = name;
             }
         }
@@ -2415,7 +2540,7 @@ fn execute_alter_add_constraint(
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    validate_schema_rows(data_dir, table_name, &table, &options, &rows)?;
+    validate_schema_rows_immediate(data_dir, table_name, &table, &options, &rows)?;
 
     let staging_root = create_staging_database(data_dir)?;
     let metadata = table
@@ -2516,6 +2641,20 @@ fn parse_column_definition(definition: &str) -> Result<(ColumnDefinition, Schema
     let unique = find_keyword_outside(definition, 0, "unique").is_some();
     let not_null = find_keyword_outside(definition, 0, "not null").is_some();
     let reference = parse_references_clause(definition)?;
+    if let Some(deferrable_at) = find_keyword_outside(definition, 0, "deferrable") {
+        let key_at = ["primary key", "unique"]
+            .iter()
+            .filter_map(|keyword| find_keyword_outside(definition, 0, keyword))
+            .min();
+        let reference_at = find_keyword_outside(definition, 0, "references");
+        if key_at.is_some_and(|key_at| {
+            deferrable_at > key_at && reference_at.is_none_or(|ref_at| deferrable_at < ref_at)
+        }) {
+            return Err(Error::new(
+                "DEFERRABLE PRIMARY KEY/UNIQUE constraints are not supported",
+            ));
+        }
+    }
     Ok((
         ColumnDefinition {
             name: column_name.to_ascii_lowercase(),
@@ -2540,6 +2679,15 @@ fn parse_column_definition(definition: &str) -> Result<(ColumnDefinition, Schema
             on_update_cascade: reference
                 .as_ref()
                 .is_some_and(|reference| reference.on_update_cascade),
+            reference_deferrable: reference
+                .as_ref()
+                .is_some_and(|reference| reference.deferrable),
+            reference_initially_deferred: reference
+                .as_ref()
+                .is_some_and(|reference| reference.initially_deferred),
+            reference_deferred: reference
+                .as_ref()
+                .is_some_and(|reference| reference.initially_deferred),
         },
     ))
 }
@@ -2552,7 +2700,12 @@ fn constraint_columns(definition: &str, constraint: &str) -> Result<Option<Vec<S
     if definition.as_bytes().get(open) != Some(&b'(') {
         return Err(Error::new(format!("{constraint} requires a column list")));
     }
-    let (columns, _) = parenthesized(definition, open)?;
+    let (columns, close) = parenthesized(definition, open)?;
+    if constraint != "foreign key" && !definition[close..].trim().is_empty() {
+        return Err(Error::new(format!(
+            "unsupported {constraint} constraint clause"
+        )));
+    }
     let names = split_top_level(columns, b',')?
         .into_iter()
         .map(|part| {
@@ -2628,7 +2781,8 @@ fn parse_references_clause(definition: &str) -> Result<Option<ReferenceDefinitio
         // SQL defaults an omitted reference target to the referenced primary key.
         (vec!["*".to_string()], target)
     };
-    let (on_delete_cascade, on_update_cascade) = parse_foreign_key_actions(&tail[actions_start..])?;
+    let (on_delete_cascade, on_update_cascade, deferrable, initially_deferred) =
+        parse_foreign_key_actions(&tail[actions_start..])?;
     Ok(Some(ReferenceDefinition {
         target: format!(
             "{}.{}",
@@ -2637,37 +2791,79 @@ fn parse_references_clause(definition: &str) -> Result<Option<ReferenceDefinitio
         ),
         on_delete_cascade,
         on_update_cascade,
+        deferrable,
+        initially_deferred,
     }))
 }
 
-fn parse_foreign_key_actions(tail: &str) -> Result<(bool, bool), Error> {
+fn parse_foreign_key_actions(tail: &str) -> Result<(bool, bool, bool, bool), Error> {
     let tokens = tail.split_whitespace().collect::<Vec<_>>();
-    if tokens.is_empty() {
-        return Ok((false, false));
-    }
     let mut on_delete_cascade = false;
     let mut on_update_cascade = false;
+    let mut deferrable = false;
+    let mut initially_deferred = false;
     let mut at = 0;
     while at < tokens.len() {
-        if at + 2 >= tokens.len() || !tokens[at].eq_ignore_ascii_case("on") {
-            return Err(Error::new("unsupported FOREIGN KEY action"));
+        if tokens[at].eq_ignore_ascii_case("on") {
+            if at + 2 >= tokens.len() {
+                return Err(Error::new("unsupported FOREIGN KEY action"));
+            }
+            let action = if tokens[at + 1].eq_ignore_ascii_case("delete") {
+                &mut on_delete_cascade
+            } else if tokens[at + 1].eq_ignore_ascii_case("update") {
+                &mut on_update_cascade
+            } else {
+                return Err(Error::new("unsupported FOREIGN KEY action"));
+            };
+            if !tokens[at + 2].eq_ignore_ascii_case("cascade") || *action {
+                return Err(Error::new(
+                    "only one ON DELETE/UPDATE CASCADE action is supported",
+                ));
+            }
+            *action = true;
+            at += 3;
+            continue;
         }
-        let action = if tokens[at + 1].eq_ignore_ascii_case("delete") {
-            &mut on_delete_cascade
-        } else if tokens[at + 1].eq_ignore_ascii_case("update") {
-            &mut on_update_cascade
-        } else {
-            return Err(Error::new("unsupported FOREIGN KEY action"));
-        };
-        if !tokens[at + 2].eq_ignore_ascii_case("cascade") || *action {
-            return Err(Error::new(
-                "only one ON DELETE/UPDATE CASCADE action is supported",
-            ));
+        if tokens[at].eq_ignore_ascii_case("deferrable") {
+            deferrable = true;
+            at += 1;
+            continue;
         }
-        *action = true;
-        at += 3;
+        if tokens[at].eq_ignore_ascii_case("not")
+            && tokens
+                .get(at + 1)
+                .is_some_and(|token| token.eq_ignore_ascii_case("deferrable"))
+        {
+            deferrable = false;
+            initially_deferred = false;
+            at += 2;
+            continue;
+        }
+        if tokens[at].eq_ignore_ascii_case("initially") {
+            let Some(value) = tokens.get(at + 1) else {
+                return Err(Error::new("INITIALLY requires DEFERRED or IMMEDIATE"));
+            };
+            if value.eq_ignore_ascii_case("deferred") {
+                initially_deferred = true;
+            } else if value.eq_ignore_ascii_case("immediate") {
+                initially_deferred = false;
+            } else {
+                return Err(Error::new("INITIALLY requires DEFERRED or IMMEDIATE"));
+            }
+            at += 2;
+            continue;
+        }
+        return Err(Error::new("unsupported FOREIGN KEY action"));
     }
-    Ok((on_delete_cascade, on_update_cascade))
+    if initially_deferred && !deferrable {
+        return Err(Error::new("INITIALLY DEFERRED requires DEFERRABLE"));
+    }
+    Ok((
+        on_delete_cascade,
+        on_update_cascade,
+        deferrable,
+        initially_deferred,
+    ))
 }
 
 fn validate_reference_target(
@@ -2912,7 +3108,74 @@ fn encode_schema_options(options: &SchemaOptions) -> String {
     let has_names = options.primary_key_name.is_some()
         || options.unique_name.is_some()
         || options.reference_name.is_some();
-    if has_cascade_action {
+    if options.reference_deferrable
+        && options.reference_deferred != options.reference_initially_deferred
+    {
+        let fields = [
+            options.default_expr.as_deref().unwrap_or(""),
+            options.primary_key_name.as_deref().unwrap_or(""),
+            options.unique_name.as_deref().unwrap_or(""),
+            options.reference_name.as_deref().unwrap_or(""),
+            if options.on_delete_cascade {
+                "CASCADE"
+            } else {
+                ""
+            },
+            if options.on_update_cascade {
+                "CASCADE"
+            } else {
+                ""
+            },
+            "DEFERRABLE",
+            if options.reference_initially_deferred {
+                "DEFERRED"
+            } else {
+                "IMMEDIATE"
+            },
+            if options.reference_deferred {
+                "DEFERRED"
+            } else {
+                "IMMEDIATE"
+            },
+        ];
+        let mut encoded = String::from("@QDBMETA5|");
+        for field in fields {
+            encoded.push_str(&field.len().to_string());
+            encoded.push(':');
+            encoded.push_str(field);
+        }
+        encoded
+    } else if options.reference_deferrable {
+        let fields = [
+            options.default_expr.as_deref().unwrap_or(""),
+            options.primary_key_name.as_deref().unwrap_or(""),
+            options.unique_name.as_deref().unwrap_or(""),
+            options.reference_name.as_deref().unwrap_or(""),
+            if options.on_delete_cascade {
+                "CASCADE"
+            } else {
+                ""
+            },
+            if options.on_update_cascade {
+                "CASCADE"
+            } else {
+                ""
+            },
+            "DEFERRABLE",
+            if options.reference_initially_deferred {
+                "DEFERRED"
+            } else {
+                "IMMEDIATE"
+            },
+        ];
+        let mut encoded = String::from("@QDBMETA4|");
+        for field in fields {
+            encoded.push_str(&field.len().to_string());
+            encoded.push(':');
+            encoded.push_str(field);
+        }
+        encoded
+    } else if has_cascade_action {
         let fields = [
             options.default_expr.as_deref().unwrap_or(""),
             options.primary_key_name.as_deref().unwrap_or(""),
@@ -2965,9 +3228,109 @@ type DecodedSchemaMetadata = (
     Option<String>,
     bool,
     bool,
+    bool,
+    bool,
+    bool,
 );
+type ForeignKeyMembers = (Vec<(usize, String)>, bool);
 
 fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Error> {
+    if let Some(mut tail) = expression.strip_prefix("@QDBMETA5|") {
+        let mut fields = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let colon = tail
+                .find(':')
+                .ok_or_else(|| Error::new("native schema metadata is truncated"))?;
+            let length = tail[..colon]
+                .parse::<usize>()
+                .map_err(|_| Error::new("native schema metadata has an invalid length"))?;
+            tail = &tail[colon + 1..];
+            let value = tail
+                .get(..length)
+                .ok_or_else(|| Error::new("native schema metadata is truncated"))?;
+            fields.push(value.to_string());
+            tail = &tail[length..];
+        }
+        if !tail.is_empty() {
+            return Err(Error::new("native schema metadata has trailing bytes"));
+        }
+        let mut fields = fields.into_iter();
+        let default = fields.next().unwrap();
+        let primary_key = fields.next().unwrap();
+        let unique = fields.next().unwrap();
+        let reference = fields.next().unwrap();
+        let on_delete = fields.next().unwrap();
+        let on_update = fields.next().unwrap();
+        let deferrability = fields.next().unwrap();
+        let initially = fields.next().unwrap();
+        let current = fields.next().unwrap();
+        if (!on_delete.is_empty() && on_delete != "CASCADE")
+            || (!on_update.is_empty() && on_update != "CASCADE")
+            || deferrability != "DEFERRABLE"
+            || !matches!(initially.as_str(), "DEFERRED" | "IMMEDIATE")
+            || !matches!(current.as_str(), "DEFERRED" | "IMMEDIATE")
+        {
+            return Err(Error::new("native schema metadata has invalid options"));
+        }
+        return Ok((
+            (!default.is_empty()).then_some(default),
+            (!primary_key.is_empty()).then_some(primary_key),
+            (!unique.is_empty()).then_some(unique),
+            (!reference.is_empty()).then_some(reference),
+            on_delete == "CASCADE",
+            on_update == "CASCADE",
+            true,
+            initially == "DEFERRED",
+            current == "DEFERRED",
+        ));
+    }
+    if let Some(mut tail) = expression.strip_prefix("@QDBMETA4|") {
+        let mut fields = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let colon = tail
+                .find(':')
+                .ok_or_else(|| Error::new("native schema metadata is truncated"))?;
+            let length = tail[..colon]
+                .parse::<usize>()
+                .map_err(|_| Error::new("native schema metadata has an invalid length"))?;
+            tail = &tail[colon + 1..];
+            let value = tail
+                .get(..length)
+                .ok_or_else(|| Error::new("native schema metadata is truncated"))?;
+            fields.push(value.to_string());
+            tail = &tail[length..];
+        }
+        if !tail.is_empty() {
+            return Err(Error::new("native schema metadata has trailing bytes"));
+        }
+        let mut fields = fields.into_iter();
+        let default = fields.next().unwrap();
+        let primary_key = fields.next().unwrap();
+        let unique = fields.next().unwrap();
+        let reference = fields.next().unwrap();
+        let on_delete = fields.next().unwrap();
+        let on_update = fields.next().unwrap();
+        let deferrability = fields.next().unwrap();
+        let initially = fields.next().unwrap();
+        if (!on_delete.is_empty() && on_delete != "CASCADE")
+            || (!on_update.is_empty() && on_update != "CASCADE")
+            || deferrability != "DEFERRABLE"
+            || !matches!(initially.as_str(), "DEFERRED" | "IMMEDIATE")
+        {
+            return Err(Error::new("native schema metadata has invalid options"));
+        }
+        return Ok((
+            (!default.is_empty()).then_some(default),
+            (!primary_key.is_empty()).then_some(primary_key),
+            (!unique.is_empty()).then_some(unique),
+            (!reference.is_empty()).then_some(reference),
+            on_delete == "CASCADE",
+            on_update == "CASCADE",
+            true,
+            initially == "DEFERRED",
+            initially == "DEFERRED",
+        ));
+    }
     if let Some(mut tail) = expression
         .strip_prefix("@QDBMETA3|")
         .or_else(|| expression.strip_prefix("@QDBMETA2|"))
@@ -3012,6 +3375,9 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
             (!reference.is_empty()).then_some(reference),
             on_delete == "CASCADE",
             on_update == "CASCADE",
+            false,
+            false,
+            false,
         ));
     }
     if let Some(value) = expression.strip_prefix("@QDBMETA1|") {
@@ -3022,9 +3388,22 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
             None,
             false,
             false,
+            false,
+            false,
+            false,
         ));
     }
-    Ok((Some(expression.to_string()), None, None, None, false, false))
+    Ok((
+        Some(expression.to_string()),
+        None,
+        None,
+        None,
+        false,
+        false,
+        false,
+        false,
+        false,
+    ))
 }
 
 fn load_schema_options(
@@ -3075,6 +3454,9 @@ fn load_schema_options(
             reference_name,
             on_delete_cascade,
             on_update_cascade,
+            reference_deferrable,
+            reference_initially_deferred,
+            reference_deferred,
         ) = match &table.columns[expression_index][row_index] {
             Scalar::Text(expression) => decode_schema_options(expression)?,
             _ => {
@@ -3129,6 +3511,9 @@ fn load_schema_options(
             reference_name,
             on_delete_cascade,
             on_update_cascade,
+            reference_deferrable,
+            reference_initially_deferred,
+            reference_deferred,
         };
         if options[index].primary_key && options[index].primary_key_name.is_none() {
             options[index].primary_key_name = Some(format!("{target_name}_pkey"));
@@ -3384,6 +3769,9 @@ fn validate_no_references_to_deleted_rows(
     let Some(reference_index) = catalog.column_index("reference") else {
         return Ok(());
     };
+    let Some(expression_index) = catalog.column_index("default_expr") else {
+        return Ok(());
+    };
     for row_index in 0..catalog.row_count() {
         let Scalar::Text(reference) = &catalog.columns[reference_index][row_index] else {
             continue;
@@ -3392,6 +3780,13 @@ fn validate_no_references_to_deleted_rows(
             continue;
         };
         if referenced_table != target_table {
+            continue;
+        }
+        let Scalar::Text(metadata) = &catalog.columns[expression_index][row_index] else {
+            continue;
+        };
+        let (_, _, _, _, _, _, deferrable, _, deferred) = decode_schema_options(metadata)?;
+        if deferrable && deferred {
             continue;
         }
         let Scalar::Text(child_table_name) = &catalog.columns[table_index][row_index] else {
@@ -3712,6 +4107,17 @@ struct IncomingForeignKey {
     on_update_cascade: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ConstraintTiming {
+    Immediate,
+    Deferred,
+}
+
+struct ParsedSetConstraints {
+    targets: Option<Vec<String>>,
+    timing: ConstraintTiming,
+}
+
 struct WorkingTable {
     table: Table,
     options: Vec<SchemaOptions>,
@@ -3925,7 +4331,7 @@ fn incoming_foreign_keys(
                 "native schema catalog has an invalid default_expr",
             ));
         };
-        let (_, _, _, name, on_delete_cascade, on_update_cascade) =
+        let (_, _, _, name, on_delete_cascade, on_update_cascade, _, _, _) =
             decode_schema_options(metadata)?;
         let key = (
             child_table.clone(),
@@ -4379,13 +4785,13 @@ fn validate_schema_rows(
             }
         }
     }
-    let mut fk_groups: HashMap<(String, String), Vec<(usize, String)>> = HashMap::new();
+    let mut fk_groups: HashMap<(String, String), ForeignKeyMembers> = HashMap::new();
     for (index, option) in options.iter().enumerate() {
         if let Some(reference) = &option.reference {
             let (parent, column) = reference
                 .split_once('.')
                 .ok_or_else(|| Error::new("invalid native foreign-key reference"))?;
-            fk_groups
+            let (members, deferred) = fk_groups
                 .entry((
                     option
                         .reference_name
@@ -4393,11 +4799,15 @@ fn validate_schema_rows(
                         .unwrap_or_else(|| format!("{table_name}:{index}")),
                     parent.to_string(),
                 ))
-                .or_default()
-                .push((index, column.to_string()));
+                .or_insert_with(|| (Vec::new(), false));
+            members.push((index, column.to_string()));
+            *deferred |= option.reference_deferrable && option.reference_deferred;
         }
     }
-    for ((_, parent_name), members) in fk_groups {
+    for ((_, parent_name), (members, deferred)) in fk_groups {
+        if deferred {
+            continue;
+        }
         let parent_table = if parent_name == table_name {
             None
         } else {
@@ -4439,6 +4849,175 @@ fn validate_schema_rows(
                     "foreign key has no matching row in `{parent_name}`"
                 )));
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_schema_rows_immediate(
+    data_dir: &Path,
+    table_name: &str,
+    table: &Table,
+    options: &[SchemaOptions],
+    rows: &[Vec<Scalar>],
+) -> Result<(), Error> {
+    let mut immediate = options.to_vec();
+    for option in &mut immediate {
+        option.reference_deferred = false;
+    }
+    validate_schema_rows(data_dir, table_name, table, &immediate, rows)
+}
+
+fn validate_database_constraints(
+    data_dir: &Path,
+    constraints_to_check: Option<&HashSet<String>>,
+) -> Result<(), Error> {
+    let db_dir = data_dir.join("db");
+    for entry in fs::read_dir(&db_dir)
+        .map_err(|error| Error::new(format!("cannot read native database: {error}")))?
+    {
+        let entry =
+            entry.map_err(|error| Error::new(format!("cannot read native table: {error}")))?;
+        let path = entry.path();
+        if !path.is_dir() || !path.join("_meta").is_file() {
+            continue;
+        }
+        let Some(table_name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err(Error::new("native table name is not valid UTF-8"));
+        };
+        if table_name == SCHEMA_DEFAULTS_TABLE {
+            continue;
+        }
+        let table = open_table(data_dir, table_name)?;
+        let mut options = load_schema_options(data_dir, table_name, &table)?;
+        for option in &mut options {
+            let name = option
+                .reference_name
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if constraints_to_check.is_none_or(|constraints| constraints.contains(&name)) {
+                option.reference_deferred = false;
+            }
+        }
+        let rows = (0..table.row_count())
+            .map(|row_index| {
+                table
+                    .columns
+                    .iter()
+                    .map(|column| column[row_index].clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        validate_schema_rows(data_dir, table_name, &table, &options, &rows)?;
+    }
+    Ok(())
+}
+
+fn native_constraint_table_names(data_dir: &Path) -> Result<Vec<String>, Error> {
+    let db_dir = data_dir.join("db");
+    let mut tables = Vec::new();
+    for entry in fs::read_dir(db_dir)
+        .map_err(|error| Error::new(format!("cannot read native database: {error}")))?
+    {
+        let entry =
+            entry.map_err(|error| Error::new(format!("cannot read native table: {error}")))?;
+        let path = entry.path();
+        if !path.is_dir() || !path.join("_meta").is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err(Error::new("native table name is not valid UTF-8"));
+        };
+        if name != SCHEMA_DEFAULTS_TABLE {
+            tables.push(name.to_string());
+        }
+    }
+    Ok(tables)
+}
+
+fn set_constraint_timing(
+    data_dir: &Path,
+    targets: Option<&[String]>,
+    timing: ConstraintTiming,
+) -> Result<(), Error> {
+    let target_names = targets.map(|targets| targets.iter().cloned().collect::<HashSet<_>>());
+    if matches!(timing, ConstraintTiming::Immediate) {
+        validate_database_constraints(data_dir, target_names.as_ref())?;
+    }
+    let defer = matches!(timing, ConstraintTiming::Deferred);
+    let mut matched = HashSet::new();
+    for table_name in native_constraint_table_names(data_dir)? {
+        let table = open_table(data_dir, &table_name)?;
+        let mut options = load_schema_options(data_dir, &table_name, &table)?;
+        let mut changed = false;
+        for (index, option) in options.iter_mut().enumerate() {
+            if !option.reference_deferrable || option.reference.is_none() {
+                continue;
+            }
+            let name = option
+                .reference_name
+                .clone()
+                .unwrap_or_else(|| format!("{table_name}:{index}"));
+            let folded = name.to_ascii_lowercase();
+            if target_names
+                .as_ref()
+                .is_some_and(|targets| !targets.contains(&folded))
+            {
+                continue;
+            }
+            matched.insert(folded);
+            if option.reference_deferred != defer {
+                option.reference_deferred = defer;
+                changed = true;
+            }
+        }
+        if changed {
+            let metadata = table
+                .meta
+                .columns
+                .iter()
+                .zip(&options)
+                .filter(|(_, option)| !option.is_empty())
+                .map(|(column, option)| (column.name.clone(), option.clone()))
+                .collect::<Vec<_>>();
+            replace_schema_catalog_options(data_dir, &table_name, &metadata)?;
+        }
+    }
+    if let Some(target_names) = target_names {
+        if let Some(missing) = target_names
+            .iter()
+            .find(|target| !matched.contains(*target))
+        {
+            return Err(Error::new(format!(
+                "constraint `{missing}` does not exist or is not deferrable"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn reset_constraint_modes(data_dir: &Path) -> Result<(), Error> {
+    for table_name in native_constraint_table_names(data_dir)? {
+        let table = open_table(data_dir, &table_name)?;
+        let mut options = load_schema_options(data_dir, &table_name, &table)?;
+        let mut changed = false;
+        for option in &mut options {
+            if option.reference_deferred != option.reference_initially_deferred {
+                option.reference_deferred = option.reference_initially_deferred;
+                changed = true;
+            }
+        }
+        if changed {
+            let metadata = table
+                .meta
+                .columns
+                .iter()
+                .zip(&options)
+                .filter(|(_, option)| !option.is_empty())
+                .map(|(column, option)| (column.name.clone(), option.clone()))
+                .collect::<Vec<_>>();
+            replace_schema_catalog_options(data_dir, &table_name, &metadata)?;
         }
     }
     Ok(())
@@ -5317,6 +5896,7 @@ fn is_transaction_control(sql: &str) -> bool {
     ) || parse_savepoint_command(sql).ok().flatten().is_some()
         || is_set_transaction(sql)
         || is_set_session_characteristics(sql)
+        || is_set_constraints(sql)
 }
 
 fn is_transactional_write(sql: &str) -> bool {
@@ -6345,6 +6925,11 @@ mod tests {
     #[test]
     fn native_unique_constraint_validates_inserts_and_updates_but_allows_nulls() {
         let root = data_dir();
+        assert!(execute(
+            &root,
+            "CREATE TABLE unsupported_deferred_unique (id bigint, CONSTRAINT deferred_key UNIQUE (id) DEFERRABLE INITIALLY DEFERRED)"
+        )
+        .is_err());
         execute(
             &root,
             "CREATE TABLE accounts (id bigint PRIMARY KEY, email text UNIQUE)",
@@ -6476,6 +7061,106 @@ mod tests {
         transaction.execute(&root, "COMMIT").unwrap();
         assert_eq!(open_table(&root, "tx_parents").unwrap().row_count(), 1);
         assert_eq!(open_table(&root, "tx_children").unwrap().row_count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn initially_deferred_foreign_keys_validate_at_transaction_commit() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE deferred_parents (id bigint PRIMARY KEY)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE deferred_children (id bigint PRIMARY KEY, parent_id bigint, CONSTRAINT deferred_children_parent_fk FOREIGN KEY (parent_id) REFERENCES deferred_parents(id) DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "INSERT INTO deferred_children VALUES (1, 42)")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO deferred_parents VALUES (42)")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(transaction.status(), b'I');
+        assert_eq!(
+            open_table(&root, "deferred_children").unwrap().row_count(),
+            1
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "INSERT INTO deferred_children VALUES (2, 99)")
+            .unwrap();
+        assert!(transaction.execute(&root, "COMMIT").is_err());
+        assert_eq!(transaction.status(), b'I');
+        assert_eq!(
+            open_table(&root, "deferred_children").unwrap().row_count(),
+            1
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn set_constraints_changes_fk_timing_and_checks_deferred_rows_retroactively() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE timing_parents (id bigint PRIMARY KEY)").unwrap();
+        execute(
+            &root,
+            "CREATE TABLE timing_children (id bigint PRIMARY KEY, parent_id bigint, CONSTRAINT timing_children_parent_fk FOREIGN KEY (parent_id) REFERENCES timing_parents(id) DEFERRABLE INITIALLY IMMEDIATE)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "SET CONSTRAINTS timing_children_parent_fk DEFERRED")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO timing_children VALUES (1, 42)")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO timing_parents VALUES (42)")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(open_table(&root, "timing_children").unwrap().row_count(), 1);
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        assert!(transaction
+            .execute(&root, "INSERT INTO timing_children VALUES (2, 99)")
+            .is_err());
+        transaction.execute(&root, "ROLLBACK").unwrap();
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "SET CONSTRAINTS ALL DEFERRED")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO timing_children VALUES (2, 99)")
+            .unwrap();
+        let timing_table = open_table(
+            transaction.transaction_root.as_ref().unwrap(),
+            "timing_children",
+        )
+        .unwrap();
+        let timing_options = load_schema_options(
+            transaction.transaction_root.as_ref().unwrap(),
+            "timing_children",
+            &timing_table,
+        )
+        .unwrap();
+        assert!(timing_options[1].reference_deferred);
+        let immediate =
+            transaction.execute(&root, "SET CONSTRAINTS timing_children_parent_fk IMMEDIATE");
+        assert!(immediate.is_err(), "{immediate:?}");
+        assert_eq!(transaction.status(), b'E');
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(open_table(&root, "timing_children").unwrap().row_count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 
