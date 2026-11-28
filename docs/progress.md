@@ -2386,3 +2386,10 @@ Se implementa `DEFERRABLE INITIALLY IMMEDIATE/DEFERRED` para FOREIGN KEY simples
 `BEGIN ... ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE` reconoce el modo y espera a que finalicen las transacciones activas del servidor antes de copiar la base, manteniendo la compuerta durante la captura del snapshot. `SET TRANSACTION ... DEFERRABLE` puede establecerlo antes de la primera consulta y refresca el snapshot de forma segura; los defaults `SET SESSION CHARACTERISTICS` aplican también al BEGIN explícito y a la lectura autocommit. La regresión `serializable_read_only_deferrable_waits_for_active_transactions` comprueba la espera, los defaults y la transición previa a la primera consulta.
 
 Verificación: `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. Esta implementación conservadora de safe snapshot no implementa SSI. Sigue pendiente el aislamiento `SERIALIZABLE` completo de PostgreSQL, además de `DEFERRABLE` para PRIMARY KEY/UNIQUE y nombres cualificados en `SET CONSTRAINTS`.
+
+
+## 2026-11-28 — nombres cualificados en SET CONSTRAINTS
+
+`SET CONSTRAINTS` acepta también `public.nombre_constraint`, equivalente al nombre sin cualificar en el único esquema emulado. Rechaza explícitamente otros esquemas en vez de resolverlos como si fueran `public`. La regresión `set_constraints_changes_fk_timing_and_checks_deferred_rows_retroactively` ahora cubre el nombre cualificado y el rechazo de un esquema inexistente.
+
+Verificación: `tools/check.sh` (65 tests del servidor, 422 SQL y el resto de crates), `cargo fmt --all -- --check` y `git diff --check`. Siguen pendientes las claves PRIMARY KEY/UNIQUE diferibles y SSI.

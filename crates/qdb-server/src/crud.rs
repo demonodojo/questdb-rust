@@ -232,8 +232,21 @@ fn parse_set_constraints(sql: &str) -> Result<Option<ParsedSetConstraints>, Erro
     let names = split_top_level(targets, b',')?
         .into_iter()
         .map(|target| {
-            let (name, end) = read_identifier(target.trim(), 0)?;
-            if !target.trim()[end..].trim().is_empty() {
+            let target = target.trim();
+            let (first, mut end) = read_identifier(target, 0)?;
+            let name = if target.as_bytes().get(end) == Some(&b'.') {
+                if !first.eq_ignore_ascii_case("public") {
+                    return Err(Error::new(format!(
+                        "schema `{first}` does not exist in SET CONSTRAINTS"
+                    )));
+                }
+                let (name, name_end) = read_identifier(target, end + 1)?;
+                end = name_end;
+                name
+            } else {
+                first
+            };
+            if !target[end..].trim().is_empty() {
                 return Err(Error::new("invalid SET CONSTRAINTS name"));
             }
             Ok(name.to_ascii_lowercase())
@@ -1528,9 +1541,16 @@ impl Session {
             if self.failed {
                 return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
             }
-            let Some(constraints) = parse_set_constraints(statements[0])? else {
-                self.failed = true;
-                return Err(Error::new("invalid SET CONSTRAINTS command"));
+            let constraints = match parse_set_constraints(statements[0]) {
+                Ok(Some(constraints)) => constraints,
+                Ok(None) => {
+                    self.failed = true;
+                    return Err(Error::new("invalid SET CONSTRAINTS command"));
+                }
+                Err(error) => {
+                    self.failed = true;
+                    return Err(error);
+                }
             };
             let transaction_data_dir = self.transaction_root.as_deref().unwrap();
             if let Err(error) = set_constraint_timing(
@@ -7298,7 +7318,10 @@ mod tests {
         let mut transaction = Session::new();
         transaction.execute(&root, "BEGIN").unwrap();
         transaction
-            .execute(&root, "SET CONSTRAINTS timing_children_parent_fk DEFERRED")
+            .execute(
+                &root,
+                "SET CONSTRAINTS public.timing_children_parent_fk DEFERRED",
+            )
             .unwrap();
         transaction
             .execute(&root, "INSERT INTO timing_children VALUES (1, 42)")
@@ -7340,6 +7363,15 @@ mod tests {
         assert_eq!(transaction.status(), b'E');
         transaction.execute(&root, "ROLLBACK").unwrap();
         assert_eq!(open_table(&root, "timing_children").unwrap().row_count(), 1);
+        transaction.execute(&root, "BEGIN").unwrap();
+        assert!(transaction
+            .execute(
+                &root,
+                "SET CONSTRAINTS other_schema.timing_children_parent_fk DEFERRED",
+            )
+            .is_err());
+        assert_eq!(transaction.status(), b'E');
+        transaction.execute(&root, "ROLLBACK").unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
