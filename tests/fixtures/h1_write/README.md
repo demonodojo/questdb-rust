@@ -32,3 +32,9 @@ H1/H2 query fixtures.
 `string_probe` and `varchar_probe` were opened cross-engine after Rust appended
 Unicode text, empty text, and NULL. The VARCHAR fixture also crosses the 9-byte
 inline boundary. QuestDB responses are captured under `oracle/`.
+
+`multi_values/db/comments` is a native table written by the Rust server from a
+single two-row `INSERT ... VALUES (...), (...)` statement. QuestDB 10.1.0
+opened an isolated copy and returned both rows, including the UTF-8 text with a
+comma. The complete `/exec` response is `multi_values_oracle.json`; its SQL is
+`SELECT id, article_id, body FROM comments ORDER BY id`.

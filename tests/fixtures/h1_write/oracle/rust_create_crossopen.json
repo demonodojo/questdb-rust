@@ -1,0 +1,19 @@
+{
+  "oracle": {
+    "version": "10.1.0",
+    "commit": "e11c837f8a169b533540bd6fa57ef3d520b68ad9"
+  },
+  "sql": "SELECT id, title, body, created_at FROM rust_posts",
+  "response": {
+    "query": "SELECT id, title, body, created_at FROM rust_posts",
+    "columns": [
+      { "name": "id", "type": "LONG" },
+      { "name": "title", "type": "STRING" },
+      { "name": "body", "type": "STRING" },
+      { "name": "created_at", "type": "TIMESTAMP" }
+    ],
+    "timestamp": -1,
+    "dataset": [[1, "title from Rust", "body from Rust", "2023-11-14T22:13:20.000000Z"]],
+    "count": 1
+  }
+}

@@ -4,6 +4,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod crud;
 mod http;
 mod ilp;
 mod pgwire;
@@ -59,7 +60,7 @@ fn run(args: Vec<String>) -> Result<(), Error> {
     if args.first().map(String::as_str) != Some("query") {
         return Err(Error::new(
             "usage: qdb query --data-dir DIR --sql SQL | qdb serve --data-dir DIR [--http-bind HOST:PORT] [--ilp-bind HOST:PORT] [--pg-bind HOST:PORT]\n\
-             query reads a PARTITION BY NONE or DAY table; serve provides HTTP /exec, optional ILP/TCP append, and PostgreSQL Wire simple and extended queries",
+             query reads a PARTITION BY NONE or DAY table; serve provides HTTP /exec, optional ILP/TCP append, and PostgreSQL Wire queries with native CREATE TABLE, multi-row INSERT RETURNING, UPDATE, DELETE and transactions for the supported subset",
         ));
     }
     let mut data_dir: Option<PathBuf> = None;

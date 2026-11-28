@@ -1,0 +1,8 @@
+.git
+.agents
+.freebuff
+target
+reference
+docs
+tests
+*.log

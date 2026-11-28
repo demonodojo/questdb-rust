@@ -1,0 +1,1 @@
+{"query":"SELECT count() FROM crosscheck","columns":[{"name":"count()","type":"LONG"}],"timestamp":-1,"dataset":[[0]],"count":1}

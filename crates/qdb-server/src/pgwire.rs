@@ -1,4 +1,5 @@
-use qdb_sql::{execute, QueryResult};
+use crate::crud::Session;
+use qdb_sql::QueryResult;
 use qdb_types::{Error, Scalar};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -60,6 +61,7 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path) {
 fn connection_loop(stream: &mut TcpStream, data_dir: &Path) -> std::io::Result<()> {
     let mut statements = HashMap::<String, PreparedStatement>::new();
     let mut portals = HashMap::<String, BoundPortal>::new();
+    let mut session = Session::new();
     let mut ignore_until_sync = false;
     loop {
         let length = read_i32(stream)? as usize;
@@ -112,7 +114,7 @@ fn connection_loop(stream: &mut TcpStream, data_dir: &Path) -> std::io::Result<(
         if ignore_until_sync {
             if kind[0] == b'S' {
                 ignore_until_sync = false;
-                send_message(stream, b'Z', b"I")?;
+                send_message(stream, b'Z', &[session.status()])?;
             } else if kind[0] == b'X' {
                 return Ok(());
             }
@@ -124,12 +126,12 @@ fn connection_loop(stream: &mut TcpStream, data_dir: &Path) -> std::io::Result<(
                 if query.trim().is_empty() {
                     send_message(stream, b'I', &[0])?;
                 } else {
-                    match execute(data_dir, query) {
+                    match session.execute(data_dir, query) {
                         Ok(result) => send_result(stream, query, &result)?,
                         Err(error) => send_error(stream, &error)?,
                     }
                 }
-                send_message(stream, b'Z', b"I")?;
+                send_message(stream, b'Z', &[session.status()])?;
             }
             b'P' => match parse_message(&body) {
                 Ok((name, statement)) => {
@@ -147,20 +149,26 @@ fn connection_loop(stream: &mut TcpStream, data_dir: &Path) -> std::io::Result<(
                     send_message(stream, b'2', &[])?;
                 }
                 Err(error) => {
+                    session.fail_transaction();
                     send_error(stream, &error)?;
                     ignore_until_sync = true;
                 }
             },
-            b'D' => match describe_message(stream, data_dir, &body, &statements, &portals) {
-                Ok(()) => {}
-                Err(error) => {
-                    send_error(stream, &error)?;
-                    ignore_until_sync = true;
+            b'D' => {
+                match describe_message(stream, data_dir, &body, &statements, &portals, &mut session)
+                {
+                    Ok(()) => {}
+                    Err(error) => {
+                        session.fail_transaction();
+                        send_error(stream, &error)?;
+                        ignore_until_sync = true;
+                    }
                 }
-            },
-            b'E' => match execute_portal(stream, data_dir, &body, &mut portals) {
+            }
+            b'E' => match execute_portal(stream, data_dir, &body, &mut portals, &mut session) {
                 Ok(()) => {}
                 Err(error) => {
+                    session.fail_transaction();
                     send_error(stream, &error)?;
                     ignore_until_sync = true;
                 }
@@ -172,7 +180,7 @@ fn connection_loop(stream: &mut TcpStream, data_dir: &Path) -> std::io::Result<(
                     ignore_until_sync = true;
                 }
             },
-            b'S' => send_message(stream, b'Z', b"I")?,
+            b'S' => send_message(stream, b'Z', &[session.status()])?,
             b'H' => stream.flush()?,
             b'X' => return Ok(()),
             _ => {
@@ -180,14 +188,16 @@ fn connection_loop(stream: &mut TcpStream, data_dir: &Path) -> std::io::Result<(
                     stream,
                     &Error::new("only PostgreSQL simple-query messages are supported"),
                 )?;
-                send_message(stream, b'Z', b"I")?;
+                send_message(stream, b'Z', &[session.status()])?;
             }
         }
     }
 }
 
 fn send_result(stream: &mut TcpStream, query: &str, result: &QueryResult) -> std::io::Result<()> {
-    send_row_description(stream, result, &[])?;
+    if !result.columns.is_empty() {
+        send_row_description(stream, result, &[])?;
+    }
     send_rows_and_complete(stream, query, result, &[])
 }
 
@@ -197,8 +207,10 @@ fn send_rows_and_complete(
     result: &QueryResult,
     formats: &[i16],
 ) -> std::io::Result<()> {
-    for row in &result.rows {
-        send_data_row(stream, row, &result.column_types, formats)?;
+    if !result.columns.is_empty() {
+        for row in &result.rows {
+            send_data_row(stream, row, &result.column_types, formats)?;
+        }
     }
     send_command_complete(stream, query, result.rows.len())
 }
@@ -249,12 +261,34 @@ fn send_command_complete(
     query: &str,
     row_count: usize,
 ) -> std::io::Result<()> {
-    let command = if query
+    let upper = crate::crud::final_statement(query)
+        .unwrap_or(query)
         .trim_start()
-        .to_ascii_uppercase()
-        .starts_with("SELECT")
-    {
+        .to_ascii_uppercase();
+    let command = if upper.starts_with("SELECT") {
         format!("SELECT {row_count}")
+    } else if upper.starts_with("INSERT")
+        || upper.starts_with("WITH INS AS (")
+        || upper.starts_with("WITH W AS (INSERT")
+    {
+        format!("INSERT 0 {}", row_count.max(1))
+    } else if upper.starts_with("UPDATE")
+        || upper.starts_with("WITH UPD AS (")
+        || upper.starts_with("WITH W AS (UPDATE")
+    {
+        format!("UPDATE {row_count}")
+    } else if upper.starts_with("DELETE") || upper.starts_with("WITH D AS (") {
+        format!("DELETE {row_count}")
+    } else if upper.starts_with("CREATE TABLE") {
+        "CREATE TABLE".to_string()
+    } else if upper.starts_with("DROP TABLE") {
+        "DROP TABLE".to_string()
+    } else if upper.starts_with("BEGIN") {
+        "BEGIN".to_string()
+    } else if upper.starts_with("COMMIT") {
+        "COMMIT".to_string()
+    } else if upper.starts_with("ROLLBACK") {
+        "ROLLBACK".to_string()
     } else {
         "OK".to_string()
     };
@@ -268,6 +302,12 @@ fn send_row_description(
     result: &QueryResult,
     formats: &[i16],
 ) -> std::io::Result<()> {
+    if !formats.is_empty() && formats.len() != 1 && formats.len() != result.columns.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "PostgreSQL result format count does not match result columns",
+        ));
+    }
     let mut description = Vec::new();
     put_i16(&mut description, result.columns.len() as i16);
     for (index, name) in result.columns.iter().enumerate() {
@@ -278,7 +318,10 @@ fn send_row_description(
             &mut description,
             pg_oid(result.column_types.get(index).copied().unwrap_or(0)),
         );
-        put_i16(&mut description, -1);
+        put_i16(
+            &mut description,
+            pg_type_size(result.column_types.get(index).copied().unwrap_or(0)),
+        );
         put_i32(&mut description, -1);
         put_i16(
             &mut description,
@@ -418,8 +461,8 @@ fn describe_message(
     body: &[u8],
     statements: &HashMap<String, PreparedStatement>,
     portals: &HashMap<String, BoundPortal>,
+    session: &mut Session,
 ) -> Result<(), Error> {
-    eprintln!("DEBUG describe {:?}", body);
     let (&target, rest) = body
         .split_first()
         .ok_or_else(|| Error::new("empty PostgreSQL Describe message"))?;
@@ -459,12 +502,11 @@ fn describe_message(
         }
         _ => return Err(Error::new("invalid PostgreSQL Describe target")),
     };
-    match execute_bound(data_dir, &query, &parameters, &parameter_types) {
-        Ok(result) => {
-            eprintln!("DEBUG describe result {} {:?}", result.columns.len(), result_formats);
-            send_row_description(stream, &result, &result_formats)
-                .map_err(|error| Error::new(format!("cannot write PostgreSQL response: {error}")))
-        }
+    match describe_bound(session, data_dir, &query, &parameters, &parameter_types) {
+        Ok(result) if result.columns.is_empty() => send_message(stream, b'n', &[])
+            .map_err(|error| Error::new(format!("cannot write PostgreSQL response: {error}"))),
+        Ok(result) => send_row_description(stream, &result, &result_formats)
+            .map_err(|error| Error::new(format!("cannot write PostgreSQL response: {error}"))),
         Err(_) if target == b'S' => send_message(stream, b'n', &[])
             .map_err(|error| Error::new(format!("cannot write PostgreSQL response: {error}"))),
         Err(error) => Err(error),
@@ -476,6 +518,7 @@ fn execute_portal(
     data_dir: &Path,
     body: &[u8],
     portals: &mut HashMap<String, BoundPortal>,
+    session: &mut Session,
 ) -> Result<(), Error> {
     let mut at = 0;
     let name = read_cstr(body, &mut at)?;
@@ -494,10 +537,15 @@ fn execute_portal(
             .map(|parameter| parameter.as_deref())
             .collect::<Vec<_>>();
         let sql = substitute_parameters(&portal.query, &prepared)?;
-        portal.result = Some(execute(data_dir, &sql)?);
+        portal.result = Some(session.execute(data_dir, &sql)?);
         portal.executed_query = Some(sql);
     }
     let result = portal.result.as_ref().unwrap();
+    if result.columns.is_empty() {
+        let query = portal.executed_query.as_deref().unwrap_or(&portal.query);
+        return send_command_complete(stream, query, result.rows.len())
+            .map_err(|error| Error::new(format!("cannot write PostgreSQL response: {error}")));
+    }
     let total_rows = result.rows.len();
     let start = portal.next_row;
     let end = if max_rows == 0 {
@@ -505,9 +553,12 @@ fn execute_portal(
     } else {
         start.saturating_add(max_rows as usize).min(total_rows)
     };
-    for row in &result.rows[start..end] {
-        send_data_row(stream, row, &result.column_types, &portal.result_formats)
-            .map_err(|error| Error::new(format!("cannot write PostgreSQL response: {error}")))?;
+    if !result.columns.is_empty() {
+        for row in &result.rows[start..end] {
+            send_data_row(stream, row, &result.column_types, &portal.result_formats).map_err(
+                |error| Error::new(format!("cannot write PostgreSQL response: {error}")),
+            )?;
+        }
     }
     portal.next_row = end;
     if end < total_rows {
@@ -547,7 +598,8 @@ fn close_message(
     Ok(())
 }
 
-fn execute_bound(
+fn describe_bound(
+    session: &mut Session,
     data_dir: &Path,
     query: &str,
     parameters: &[Option<String>],
@@ -557,7 +609,7 @@ fn execute_bound(
         .iter()
         .map(|parameter| parameter.as_deref())
         .collect::<Vec<_>>();
-    execute(data_dir, &substitute_parameters(query, &params)?)
+    session.describe(data_dir, &substitute_parameters(query, &params)?)
 }
 
 fn substitute_parameters(query: &str, parameters: &[Option<&str>]) -> Result<String, Error> {
@@ -858,6 +910,16 @@ fn pg_oid(tag: i32) -> i32 {
     }
 }
 
+fn pg_type_size(tag: i32) -> i16 {
+    match qdb_types::type_tag(tag) {
+        qdb_types::TAG_BOOLEAN => 1,
+        qdb_types::TAG_BYTE | qdb_types::TAG_SHORT => 2,
+        qdb_types::TAG_INT | qdb_types::TAG_FLOAT | qdb_types::TAG_DATE => 4,
+        qdb_types::TAG_LONG | qdb_types::TAG_DOUBLE | qdb_types::TAG_TIMESTAMP => 8,
+        _ => -1,
+    }
+}
+
 fn value_binary(value: &Scalar, tag: i32) -> Result<Vec<u8>, Error> {
     use qdb_types::*;
     let bytes = match (type_tag(tag), value) {
@@ -880,6 +942,11 @@ fn value_binary(value: &Scalar, tag: i32) -> Result<Vec<u8>, Error> {
                 .ok_or_else(|| Error::new("TIMESTAMP is outside PostgreSQL binary range"))?;
             micros.to_be_bytes().to_vec()
         }
+        (_, Scalar::Char(0)) => Vec::new(),
+        (_, Scalar::Char(value)) => char::from_u32(u32::from(*value))
+            .ok_or_else(|| Error::new("invalid CHAR value in PostgreSQL binary result"))?
+            .to_string()
+            .into_bytes(),
         (_, Scalar::Text(value)) => value.as_bytes().to_vec(),
         _ => {
             return Err(Error::new(format!(
@@ -941,7 +1008,9 @@ fn send_error(stream: &mut TcpStream, error: &Error) -> std::io::Result<()> {
     body.push(b'V');
     put_cstr(&mut body, "ERROR");
     body.push(b'C');
-    put_cstr(&mut body, "42601");
+    // QuestDB 10.1.0 emits successful_completion (00000) for SQL errors
+    // unless the error is a stale-plan revalidation.
+    put_cstr(&mut body, "00000");
     body.push(b'M');
     put_cstr(&mut body, &error.message);
     if let Some(position) = error.position {
@@ -991,6 +1060,22 @@ mod tests {
     use std::net::TcpListener;
     use std::path::PathBuf;
 
+    fn read_until_ready(stream: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut messages = Vec::new();
+        loop {
+            let mut kind = [0];
+            stream.read_exact(&mut kind).unwrap();
+            let length = read_i32(stream).unwrap() as usize;
+            let mut body = vec![0; length - 4];
+            stream.read_exact(&mut body).unwrap();
+            let ready = kind[0] == b'Z';
+            messages.push((kind[0], body));
+            if ready {
+                return messages;
+            }
+        }
+    }
+
     #[test]
     fn parameter_literals_cannot_inject_sql() {
         assert_eq!(parameter_literal(23, "-1.25e+2").unwrap(), "-1.25e+2");
@@ -1026,7 +1111,66 @@ mod tests {
             value_binary(&Scalar::Byte(-2), qdb_types::TAG_BYTE).unwrap(),
             [0xff, 0xfe]
         );
+        assert_eq!(
+            value_binary(&Scalar::Boolean(true), qdb_types::TAG_BOOLEAN).unwrap(),
+            [1]
+        );
+        assert_eq!(
+            value_binary(&Scalar::Float(1.5), qdb_types::TAG_FLOAT).unwrap(),
+            1.5_f32.to_bits().to_be_bytes()
+        );
+        assert_eq!(
+            value_binary(&Scalar::Double(-2.5), qdb_types::TAG_DOUBLE).unwrap(),
+            (-2.5_f64).to_bits().to_be_bytes()
+        );
+        assert_eq!(
+            value_binary(
+                &Scalar::Timestamp(946_684_800_000_000),
+                qdb_types::TAG_TIMESTAMP
+            )
+            .unwrap(),
+            [0; 8]
+        );
+        assert_eq!(
+            i32::from_be_bytes(
+                value_binary(&Scalar::Date(0), qdb_types::TAG_DATE)
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            ),
+            -10_957
+        );
         assert_eq!(pg_oid(qdb_types::TAG_DATE), 1082);
+        assert_eq!(pg_type_size(qdb_types::TAG_BOOLEAN), 1);
+        assert_eq!(pg_type_size(qdb_types::TAG_LONG), 8);
+        assert_eq!(pg_type_size(qdb_types::TAG_VARCHAR), -1);
+    }
+
+    #[test]
+    fn bind_decodes_binary_int4_and_keeps_binary_result_format() {
+        let mut statements = HashMap::new();
+        statements.insert(
+            "stmt".into(),
+            PreparedStatement {
+                query: "SELECT id FROM sensors WHERE id = $1".into(),
+                parameter_types: vec![23],
+            },
+        );
+        let mut body = Vec::new();
+        put_cstr(&mut body, "portal");
+        put_cstr(&mut body, "stmt");
+        put_i16(&mut body, 1);
+        put_i16(&mut body, 1);
+        put_i16(&mut body, 1);
+        put_i32(&mut body, 4);
+        body.extend_from_slice(&1_i32.to_be_bytes());
+        put_i16(&mut body, 1);
+        put_i16(&mut body, 1);
+
+        let (name, portal) = bind_message(&body, &statements).unwrap();
+        assert_eq!(name, "portal");
+        assert_eq!(portal.parameters, vec![Some("1".into())]);
+        assert_eq!(portal.result_formats, vec![1]);
     }
 
     #[test]
@@ -1082,6 +1226,592 @@ mod tests {
         assert!(saw_row);
         client.shutdown(std::net::Shutdown::Both).unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn extended_query_creates_native_table_and_inserts_once_with_returning() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-crud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            connection_loop(&mut stream, &server_root).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut startup = Vec::new();
+        put_i32(&mut startup, PROTOCOL_V3);
+        startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+        let mut packet = Vec::new();
+        put_i32(&mut packet, startup.len() as i32 + 4);
+        packet.extend_from_slice(&startup);
+        client.write_all(&packet).unwrap();
+        read_until_ready(&mut client);
+
+        let mut create = Vec::new();
+        put_cstr(
+            &mut create,
+            "CREATE TABLE posts (id bigserial PRIMARY KEY, title text NOT NULL, body text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now())",
+        );
+        send_message(&mut client, b'Q', &create).unwrap();
+        let create_messages = read_until_ready(&mut client);
+        assert!(create_messages
+            .iter()
+            .any(|(kind, body)| { *kind == b'C' && cstr(body) == Some("CREATE TABLE") }));
+        assert!(!create_messages.iter().any(|(kind, _)| *kind == b'T'));
+
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "schema");
+        put_cstr(&mut parse, "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position");
+        put_i16(&mut parse, 0);
+        send_message(&mut client, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "schema_portal");
+        put_cstr(&mut bind, "schema");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 1);
+        put_i32(&mut bind, 5);
+        bind.extend_from_slice(b"posts");
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut describe = vec![b'P'];
+        put_cstr(&mut describe, "schema_portal");
+        send_message(&mut client, b'D', &describe).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "schema_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let schema = read_until_ready(&mut client);
+        assert!(schema.iter().any(|(kind, body)| {
+            if *kind != b'D' || body.len() < 2 {
+                return false;
+            }
+            let fields = i16::from_be_bytes(body[..2].try_into().unwrap());
+            if fields != 2 {
+                return false;
+            }
+            let first_len = i32::from_be_bytes(body[2..6].try_into().unwrap());
+            if first_len < 0 || body.len() < 6 + first_len as usize + 4 {
+                return false;
+            }
+            let first_len = first_len as usize;
+            let first = &body[6..6 + first_len];
+            let second_len_at = 6 + first_len;
+            let second_len =
+                i32::from_be_bytes(body[second_len_at..second_len_at + 4].try_into().unwrap());
+            if second_len < 0 || body.len() < second_len_at + 4 + second_len as usize {
+                return false;
+            }
+            let second_len = second_len as usize;
+            first == b"id" && body[second_len_at + 4..second_len_at + 4 + second_len] == *b"bigint"
+        }));
+        assert!(schema
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("SELECT 4")));
+
+        let mut create_values = Vec::new();
+        put_cstr(
+            &mut create_values,
+            "CREATE TABLE rec_values (id bigserial, amount double, note text)",
+        );
+        send_message(&mut client, b'Q', &create_values).unwrap();
+        let created_values = read_until_ready(&mut client);
+        assert!(created_values
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("CREATE TABLE")));
+
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "null_and_empty");
+        put_cstr(
+            &mut parse,
+            "WITH ins AS (INSERT INTO rec_values (amount, note) VALUES ($1, $2) RETURNING *) SELECT to_jsonb(ins)::text FROM ins",
+        );
+        put_i16(&mut parse, 0);
+        send_message(&mut client, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "null_and_empty_portal");
+        put_cstr(&mut bind, "null_and_empty");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 2);
+        put_i32(&mut bind, -1); // SQL NULL for the non-text numeric value.
+        put_i32(&mut bind, 0); // Empty text remains an empty string.
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut describe = vec![b'P'];
+        put_cstr(&mut describe, "null_and_empty_portal");
+        send_message(&mut client, b'D', &describe).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "null_and_empty_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let null_and_empty = read_until_ready(&mut client);
+        assert_eq!(null_and_empty.last().unwrap().1, [b'I']);
+        let row = null_and_empty
+            .iter()
+            .find(|(kind, _)| *kind == b'D')
+            .unwrap();
+        let field_len = i32::from_be_bytes(row.1[2..6].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&row.1[6..6 + field_len]).unwrap();
+        assert_eq!(json, "{\"id\":1,\"amount\":null,\"note\":\"\"}");
+
+        let sql = "WITH ins AS (INSERT INTO \"posts\" (\"title\", \"body\") VALUES ($1, $2) RETURNING *) SELECT to_jsonb(ins)::text FROM ins";
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "");
+        put_cstr(&mut parse, sql);
+        put_i16(&mut parse, 0);
+        send_message(&mut client, b'P', &parse).unwrap();
+
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "");
+        put_cstr(&mut bind, "");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 2);
+        for value in ["Seawater's post", "Persisted body"] {
+            put_i32(&mut bind, value.len() as i32);
+            bind.extend_from_slice(value.as_bytes());
+        }
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut describe = vec![b'P'];
+        put_cstr(&mut describe, "");
+        send_message(&mut client, b'D', &describe).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let messages = read_until_ready(&mut client);
+        let kinds = messages.iter().map(|(kind, _)| *kind).collect::<Vec<_>>();
+        assert_eq!(kinds, vec![b'1', b'2', b'T', b'D', b'C', b'Z']);
+        let row = messages.iter().find(|(kind, _)| *kind == b'D').unwrap();
+        let field_len = i32::from_be_bytes(row.1[2..6].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&row.1[6..6 + field_len]).unwrap();
+        assert!(json.contains("\"id\":1"), "{json}");
+        assert!(json.contains("\"title\":\"Seawater's post\""), "{json}");
+        assert!(json.contains("\"body\":\"Persisted body\""), "{json}");
+        assert!(messages
+            .iter()
+            .any(|(kind, body)| { *kind == b'C' && cstr(body) == Some("INSERT 0 1") }));
+
+        let mut begin = Vec::new();
+        put_cstr(&mut begin, "BEGIN");
+        send_message(&mut client, b'Q', &begin).unwrap();
+        let begun = read_until_ready(&mut client);
+        assert!(begun
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("BEGIN")));
+        assert_eq!(begun.last().unwrap().1, [b'T']);
+
+        let update_sql = "WITH upd AS (UPDATE posts SET title = $1 WHERE id = $2 RETURNING *) SELECT to_jsonb(upd)::text FROM upd";
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "upd");
+        put_cstr(&mut parse, update_sql);
+        put_i16(&mut parse, 0);
+        send_message(&mut client, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "upd_portal");
+        put_cstr(&mut bind, "upd");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 2);
+        for value in ["Updated through Bind", "1"] {
+            put_i32(&mut bind, value.len() as i32);
+            bind.extend_from_slice(value.as_bytes());
+        }
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut describe = vec![b'P'];
+        put_cstr(&mut describe, "upd_portal");
+        send_message(&mut client, b'D', &describe).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "upd_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let updated = read_until_ready(&mut client);
+        assert_eq!(updated.last().unwrap().1, [b'T']);
+        assert!(updated
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let row = updated.iter().find(|(kind, _)| *kind == b'D').unwrap();
+        let field_len = i32::from_be_bytes(row.1[2..6].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&row.1[6..6 + field_len]).unwrap();
+        assert!(json.contains("Updated through Bind"));
+
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "find_record");
+        put_cstr(
+            &mut parse,
+            "SELECT to_jsonb(t)::text FROM (SELECT * FROM posts WHERE id = $1) t LIMIT 1",
+        );
+        put_i16(&mut parse, 0);
+        send_message(&mut client, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "find_record_portal");
+        put_cstr(&mut bind, "find_record");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 1);
+        put_i32(&mut bind, 1);
+        bind.extend_from_slice(b"1");
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut describe = vec![b'P'];
+        put_cstr(&mut describe, "find_record_portal");
+        send_message(&mut client, b'D', &describe).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "find_record_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let found = read_until_ready(&mut client);
+        assert_eq!(found.last().unwrap().1, [b'T']);
+        assert!(found
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("SELECT 1")));
+        let row = found.iter().find(|(kind, _)| *kind == b'D').unwrap();
+        let field_len = i32::from_be_bytes(row.1[2..6].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&row.1[6..6 + field_len]).unwrap();
+        assert!(json.contains("\"id\":1"), "{json}");
+        assert!(
+            json.contains("\"title\":\"Updated through Bind\""),
+            "{json}"
+        );
+
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "find_by_title");
+        put_cstr(
+            &mut parse,
+            "SELECT to_jsonb(t)::text FROM (SELECT * FROM posts WHERE title = $1) t LIMIT 1",
+        );
+        put_i16(&mut parse, 0);
+        send_message(&mut client, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "find_by_title_portal");
+        put_cstr(&mut bind, "find_by_title");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 1);
+        let value = "Updated through Bind";
+        put_i32(&mut bind, value.len() as i32);
+        bind.extend_from_slice(value.as_bytes());
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut describe = vec![b'P'];
+        put_cstr(&mut describe, "find_by_title_portal");
+        send_message(&mut client, b'D', &describe).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "find_by_title_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let found_by_title = read_until_ready(&mut client);
+        assert_eq!(found_by_title.last().unwrap().1, [b'T']);
+        let row = found_by_title
+            .iter()
+            .find(|(kind, _)| *kind == b'D')
+            .unwrap();
+        let field_len = i32::from_be_bytes(row.1[2..6].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&row.1[6..6 + field_len]).unwrap();
+        assert!(json.contains("\"id\":1"), "{json}");
+        assert!(
+            json.contains("\"title\":\"Updated through Bind\""),
+            "{json}"
+        );
+
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "where_title");
+        put_cstr(
+            &mut parse,
+            "SELECT coalesce(jsonb_agg(t), '[]'::jsonb)::text FROM (SELECT * FROM posts WHERE title = $1) t",
+        );
+        put_i16(&mut parse, 0);
+        send_message(&mut client, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "where_title_portal");
+        put_cstr(&mut bind, "where_title");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 1);
+        let value = "Updated through Bind";
+        put_i32(&mut bind, value.len() as i32);
+        bind.extend_from_slice(value.as_bytes());
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut describe = vec![b'P'];
+        put_cstr(&mut describe, "where_title_portal");
+        send_message(&mut client, b'D', &describe).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "where_title_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let where_title = read_until_ready(&mut client);
+        assert_eq!(where_title.last().unwrap().1, [b'T']);
+        let row = where_title.iter().find(|(kind, _)| *kind == b'D').unwrap();
+        let field_len = i32::from_be_bytes(row.1[2..6].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&row.1[6..6 + field_len]).unwrap();
+        assert!(json.starts_with("[{\"id\":1"), "{json}");
+
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "where_missing_portal");
+        put_cstr(&mut bind, "where_title");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 1);
+        let value = "no such title";
+        put_i32(&mut bind, value.len() as i32);
+        bind.extend_from_slice(value.as_bytes());
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut describe = vec![b'P'];
+        put_cstr(&mut describe, "where_missing_portal");
+        send_message(&mut client, b'D', &describe).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "where_missing_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let where_missing = read_until_ready(&mut client);
+        assert_eq!(where_missing.last().unwrap().1, [b'T']);
+        let row = where_missing
+            .iter()
+            .find(|(kind, _)| *kind == b'D')
+            .unwrap();
+        let field_len = i32::from_be_bytes(row.1[2..6].try_into().unwrap()) as usize;
+        assert_eq!(&row.1[6..6 + field_len], b"[]");
+
+        let uniqueness_sql = "SELECT 1 FROM posts WHERE title = $1 AND id <> $2 LIMIT 1";
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "unique_title");
+        put_cstr(&mut parse, uniqueness_sql);
+        put_i16(&mut parse, 0);
+        send_message(&mut client, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "unique_self_portal");
+        put_cstr(&mut bind, "unique_title");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 2);
+        for value in ["Updated through Bind", "1"] {
+            put_i32(&mut bind, value.len() as i32);
+            bind.extend_from_slice(value.as_bytes());
+        }
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut describe = vec![b'P'];
+        put_cstr(&mut describe, "unique_self_portal");
+        send_message(&mut client, b'D', &describe).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "unique_self_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let unique_self = read_until_ready(&mut client);
+        assert_eq!(unique_self.last().unwrap().1, [b'T']);
+        assert!(!unique_self.iter().any(|(kind, _)| *kind == b'D'));
+        assert!(unique_self
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("SELECT 0")));
+
+        let mut insert_second = Vec::new();
+        put_cstr(
+            &mut insert_second,
+            "INSERT INTO posts (title) VALUES ('Updated through Bind')",
+        );
+        send_message(&mut client, b'Q', &insert_second).unwrap();
+        let inserted_second = read_until_ready(&mut client);
+        assert_eq!(inserted_second.last().unwrap().1, [b'T']);
+        assert!(inserted_second
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 1")));
+
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "unique_duplicate_portal");
+        put_cstr(&mut bind, "unique_title");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 2);
+        for value in ["Updated through Bind", "1"] {
+            put_i32(&mut bind, value.len() as i32);
+            bind.extend_from_slice(value.as_bytes());
+        }
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut describe = vec![b'P'];
+        put_cstr(&mut describe, "unique_duplicate_portal");
+        send_message(&mut client, b'D', &describe).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "unique_duplicate_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let duplicate = read_until_ready(&mut client);
+        assert_eq!(duplicate.last().unwrap().1, [b'T']);
+        assert!(duplicate
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("SELECT 1")));
+        let row = duplicate.iter().find(|(kind, _)| *kind == b'D').unwrap();
+        assert_eq!(i16::from_be_bytes(row.1[..2].try_into().unwrap()), 1);
+        assert_eq!(i32::from_be_bytes(row.1[2..6].try_into().unwrap()), 1);
+        assert_eq!(&row.1[6..7], b"1");
+
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "del");
+        put_cstr(&mut parse, "DELETE FROM posts WHERE id = $1");
+        put_i16(&mut parse, 0);
+        send_message(&mut client, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "del_portal");
+        put_cstr(&mut bind, "del");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 1);
+        put_i32(&mut bind, 1);
+        bind.extend_from_slice(b"2");
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "del_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let deleted = read_until_ready(&mut client);
+        assert_eq!(deleted.last().unwrap().1, [b'T']);
+        assert!(deleted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+        let mut commit = Vec::new();
+        put_cstr(&mut commit, "COMMIT");
+        send_message(&mut client, b'Q', &commit).unwrap();
+        let committed = read_until_ready(&mut client);
+        assert!(committed
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+        assert_eq!(committed.last().unwrap().1, [b'I']);
+
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "multi_insert");
+        put_cstr(
+            &mut parse,
+            "INSERT INTO posts (title, body) VALUES ('batch one', 'first'), ('batch two', 'second')",
+        );
+        put_i16(&mut parse, 0);
+        send_message(&mut client, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "multi_portal");
+        put_cstr(&mut bind, "multi_insert");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "multi_portal");
+        put_i32(&mut execute, 1);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let multi_insert = read_until_ready(&mut client);
+        assert!(multi_insert
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 2")));
+        assert!(!multi_insert.iter().any(|(kind, _)| *kind == b's'));
+        assert_eq!(multi_insert.last().unwrap().1, [b'I']);
+
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+
+        let stored = qdb_storage::open_table(&root, "posts").unwrap();
+        assert_eq!(stored.row_count(), 3);
+        assert_eq!(
+            stored.columns[0],
+            vec![Scalar::Long(1), Scalar::Long(2), Scalar::Long(3)]
+        );
+        assert_eq!(
+            stored.columns[1],
+            vec![
+                Scalar::Text("Updated through Bind".into()),
+                Scalar::Text("batch one".into()),
+                Scalar::Text("batch two".into())
+            ]
+        );
+        assert_eq!(
+            stored.columns[2],
+            vec![
+                Scalar::Text("Persisted body".into()),
+                Scalar::Text("first".into()),
+                Scalar::Text("second".into())
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn simple_query_transaction_spans_commands_and_publishes_on_commit() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-txn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            connection_loop(&mut stream, &server_root).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut startup = Vec::new();
+        put_i32(&mut startup, PROTOCOL_V3);
+        startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+        let mut packet = Vec::new();
+        put_i32(&mut packet, startup.len() as i32 + 4);
+        packet.extend_from_slice(&startup);
+        client.write_all(&packet).unwrap();
+        read_until_ready(&mut client);
+
+        for (query, expected_tag, expected_status) in [
+            ("BEGIN", "BEGIN", b'T'),
+            (
+                "CREATE TABLE tx_posts (id bigserial, title text)",
+                "CREATE TABLE",
+                b'T',
+            ),
+            (
+                "INSERT INTO tx_posts (title) VALUES ('inside')",
+                "INSERT 0 1",
+                b'T',
+            ),
+        ] {
+            let mut body = Vec::new();
+            put_cstr(&mut body, query);
+            send_message(&mut client, b'Q', &body).unwrap();
+            let messages = read_until_ready(&mut client);
+            assert!(messages
+                .iter()
+                .any(|(kind, body)| *kind == b'C' && cstr(body) == Some(expected_tag)));
+            assert_eq!(messages.last().unwrap().1, [expected_status]);
+        }
+
+        let mut select = Vec::new();
+        put_cstr(&mut select, "SELECT count() FROM tx_posts");
+        send_message(&mut client, b'Q', &select).unwrap();
+        let rows = read_until_ready(&mut client);
+        assert!(rows
+            .iter()
+            .any(|(kind, body)| *kind == b'D' && body.ends_with(b"1")));
+        assert_eq!(rows.last().unwrap().1, [b'T']);
+
+        let mut commit = Vec::new();
+        put_cstr(&mut commit, "COMMIT");
+        send_message(&mut client, b'Q', &commit).unwrap();
+        let committed = read_until_ready(&mut client);
+        assert!(committed
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+        assert_eq!(committed.last().unwrap().1, [b'I']);
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+
+        let table = qdb_storage::open_table(&root, "tx_posts").unwrap();
+        assert_eq!(table.row_count(), 1);
+        assert_eq!(table.columns[1], vec![Scalar::Text("inside".into())]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1141,6 +1871,25 @@ mod tests {
             put_i32(&mut execute, 1);
             send_message(&mut client, b'E', &execute).unwrap();
         }
+
+        let mut binary_bind = Vec::new();
+        put_cstr(&mut binary_bind, "binary");
+        put_cstr(&mut binary_bind, "stmt");
+        put_i16(&mut binary_bind, 1);
+        put_i16(&mut binary_bind, 1);
+        put_i16(&mut binary_bind, 1);
+        put_i32(&mut binary_bind, 4);
+        binary_bind.extend_from_slice(&(-1_i32).to_be_bytes());
+        put_i16(&mut binary_bind, 1);
+        put_i16(&mut binary_bind, 1);
+        send_message(&mut client, b'B', &binary_bind).unwrap();
+        let mut binary_describe = vec![b'P'];
+        put_cstr(&mut binary_describe, "binary");
+        send_message(&mut client, b'D', &binary_describe).unwrap();
+        let mut binary_execute = Vec::new();
+        put_cstr(&mut binary_execute, "binary");
+        put_i32(&mut binary_execute, 0);
+        send_message(&mut client, b'E', &binary_execute).unwrap();
         send_message(&mut client, b'S', &[]).unwrap();
 
         let mut messages = Vec::new();
@@ -1158,10 +1907,304 @@ mod tests {
         let kinds = messages.iter().map(|(kind, _)| *kind).collect::<Vec<_>>();
         assert_eq!(
             kinds,
-            vec![b'1', b'2', b'T', b'D', b's', b'D', b's', b'D', b'C', b'Z']
+            vec![
+                b'1', b'2', b'T', b'D', b's', b'D', b's', b'D', b'C', b'2', b'T', b'D', b'D', b'D',
+                b'C', b'Z'
+            ]
         );
         assert!(messages.iter().all(|(kind, _)| *kind != b'E'));
+        let binary_description_index = messages
+            .iter()
+            .rposition(|(kind, _)| *kind == b'T')
+            .unwrap();
+        assert_eq!(messages[binary_description_index].1.last(), Some(&1));
+        let binary_rows = messages
+            .iter()
+            .skip(binary_description_index + 1)
+            .take_while(|(kind, _)| *kind != b'C')
+            .filter(|(kind, _)| *kind == b'D')
+            .map(|(_, body)| {
+                assert_eq!(i32::from_be_bytes(body[2..6].try_into().unwrap()), 8);
+                i64::from_be_bytes(body[6..14].try_into().unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(binary_rows, vec![-1, 1, 2]);
         client.shutdown(std::net::Shutdown::Both).unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn extended_query_error_recovers_at_sync() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h1");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            connection_loop(&mut stream, &fixture).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut startup = Vec::new();
+        put_i32(&mut startup, PROTOCOL_V3);
+        startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+        let mut packet = Vec::new();
+        put_i32(&mut packet, startup.len() as i32 + 4);
+        packet.extend_from_slice(&startup);
+        client.write_all(&packet).unwrap();
+        loop {
+            let mut kind = [0];
+            client.read_exact(&mut kind).unwrap();
+            let length = read_i32(&mut client).unwrap() as usize;
+            let mut body = vec![0; length - 4];
+            client.read_exact(&mut body).unwrap();
+            if kind[0] == b'Z' {
+                break;
+            }
+        }
+
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "bad");
+        put_cstr(&mut parse, "SELECT missing_column FROM sensors");
+        put_i16(&mut parse, 0);
+        send_message(&mut client, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "bad_portal");
+        put_cstr(&mut bind, "bad");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "bad_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+
+        let mut error_kinds = Vec::new();
+        let mut error_response = None;
+        loop {
+            let mut kind = [0];
+            client.read_exact(&mut kind).unwrap();
+            let length = read_i32(&mut client).unwrap() as usize;
+            let mut body = vec![0; length - 4];
+            client.read_exact(&mut body).unwrap();
+            error_kinds.push(kind[0]);
+            if kind[0] == b'E' {
+                error_response = Some(body);
+            }
+            if kind[0] == b'Z' {
+                break;
+            }
+        }
+        assert_eq!(error_kinds, vec![b'1', b'2', b'E', b'Z']);
+        assert!(error_response
+            .unwrap()
+            .windows(b"C00000\0".len())
+            .any(|field| field == b"C00000\0"));
+
+        let mut query = Vec::new();
+        put_cstr(&mut query, "SELECT id FROM sensors ORDER BY id LIMIT 1");
+        send_message(&mut client, b'Q', &query).unwrap();
+        let mut recovered_kinds = Vec::new();
+        loop {
+            let mut kind = [0];
+            client.read_exact(&mut kind).unwrap();
+            let length = read_i32(&mut client).unwrap() as usize;
+            let mut body = vec![0; length - 4];
+            client.read_exact(&mut body).unwrap();
+            recovered_kinds.push(kind[0]);
+            if kind[0] == b'Z' {
+                break;
+            }
+        }
+        assert_eq!(recovered_kinds, vec![b'T', b'D', b'C', b'Z']);
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_bind_aborts_open_transaction_until_rollback() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-bind-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(&root, "CREATE TABLE items (id bigint)").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            connection_loop(&mut stream, &server_root).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut startup = Vec::new();
+        put_i32(&mut startup, PROTOCOL_V3);
+        startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+        let mut packet = Vec::new();
+        put_i32(&mut packet, startup.len() as i32 + 4);
+        packet.extend_from_slice(&startup);
+        client.write_all(&packet).unwrap();
+        read_until_ready(&mut client);
+
+        let mut begin = Vec::new();
+        put_cstr(&mut begin, "BEGIN");
+        send_message(&mut client, b'Q', &begin).unwrap();
+        let begun = read_until_ready(&mut client);
+        assert_eq!(begun.last().unwrap().1, [b'T'], "{begun:?}");
+
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "bad_bind");
+        put_cstr(&mut parse, "SELECT id FROM items WHERE id > $1");
+        put_i16(&mut parse, 1);
+        put_i32(&mut parse, 23);
+        send_message(&mut client, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "bad_bind_portal");
+        put_cstr(&mut bind, "bad_bind");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 1);
+        put_i32(&mut bind, 4);
+        bind.extend_from_slice(b"oops");
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let errored = read_until_ready(&mut client);
+        assert_eq!(errored.last().unwrap().1, [b'E']);
+        assert!(errored.iter().any(|(kind, _)| *kind == b'E'));
+
+        let mut blocked = Vec::new();
+        put_cstr(&mut blocked, "SELECT id FROM sensors LIMIT 1");
+        send_message(&mut client, b'Q', &blocked).unwrap();
+        let blocked = read_until_ready(&mut client);
+        assert_eq!(blocked.last().unwrap().1, [b'E']);
+        assert!(blocked.iter().any(|(kind, _)| *kind == b'E'));
+
+        let mut rollback = Vec::new();
+        put_cstr(&mut rollback, "ROLLBACK");
+        send_message(&mut client, b'Q', &rollback).unwrap();
+        let rolled_back = read_until_ready(&mut client);
+        assert_eq!(rolled_back.last().unwrap().1, [b'I']);
+        assert!(rolled_back
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extended_query_foreign_key_failure_aborts_and_valid_insert_commits() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-fk-txn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(&root, "CREATE TABLE parents (id bigint PRIMARY KEY)").unwrap();
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE children (id bigint PRIMARY KEY, parent_id bigint REFERENCES parents(id))",
+        )
+        .unwrap();
+        crate::crud::execute(&root, "INSERT INTO parents (id) VALUES (1)").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            connection_loop(&mut stream, &server_root).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut startup = Vec::new();
+        put_i32(&mut startup, PROTOCOL_V3);
+        startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+        let mut packet = Vec::new();
+        put_i32(&mut packet, startup.len() as i32 + 4);
+        packet.extend_from_slice(&startup);
+        client.write_all(&packet).unwrap();
+        read_until_ready(&mut client);
+
+        let mut begin = Vec::new();
+        put_cstr(&mut begin, "BEGIN");
+        send_message(&mut client, b'Q', &begin).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'T']);
+
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "fk_insert");
+        put_cstr(
+            &mut parse,
+            "INSERT INTO children (id, parent_id) VALUES ($1, $2) RETURNING id",
+        );
+        put_i16(&mut parse, 2);
+        put_i32(&mut parse, 20);
+        put_i32(&mut parse, 20);
+        send_message(&mut client, b'P', &parse).unwrap();
+
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "bad_fk_portal");
+        put_cstr(&mut bind, "fk_insert");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 2);
+        for value in ["10", "99"] {
+            put_i32(&mut bind, value.len() as i32);
+            bind.extend_from_slice(value.as_bytes());
+        }
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut describe = vec![b'P'];
+        put_cstr(&mut describe, "bad_fk_portal");
+        send_message(&mut client, b'D', &describe).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "bad_fk_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let rejected = read_until_ready(&mut client);
+        assert!(rejected.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(rejected.last().unwrap().1, [b'E']);
+
+        let mut rollback = Vec::new();
+        put_cstr(&mut rollback, "ROLLBACK");
+        send_message(&mut client, b'Q', &rollback).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'I']);
+
+        let mut begin = Vec::new();
+        put_cstr(&mut begin, "BEGIN");
+        send_message(&mut client, b'Q', &begin).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'T']);
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "good_fk_portal");
+        put_cstr(&mut bind, "fk_insert");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 2);
+        for value in ["11", "1"] {
+            put_i32(&mut bind, value.len() as i32);
+            bind.extend_from_slice(value.as_bytes());
+        }
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut describe = vec![b'P'];
+        put_cstr(&mut describe, "good_fk_portal");
+        send_message(&mut client, b'D', &describe).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "good_fk_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let inserted = read_until_ready(&mut client);
+        assert!(!inserted.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(inserted.last().unwrap().1, [b'T']);
+
+        let mut commit = Vec::new();
+        put_cstr(&mut commit, "COMMIT");
+        send_message(&mut client, b'Q', &commit).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'I']);
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+
+        let children = qdb_storage::open_table(&root, "children").unwrap();
+        assert_eq!(children.row_count(), 1);
+        assert_eq!(children.columns[0], vec![Scalar::Long(11)]);
+        assert_eq!(children.columns[1], vec![Scalar::Long(1)]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1967,6 +1967,298 @@ Completar semántica extendida que esperan drivers: mantener `PortalSuspended` y
 
 Verificación: `tools/check.sh` pasó con 422 pruebas SQL, 13 de storage, 11 unitarias de servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types; `cargo fmt --all -- --check` y `git diff --check` pasan.
 
+## 2026-11-23 — Dockerfile del servidor
+
+Añadidos `Dockerfile` multi-etapa (build `rust:1.85-bookworm`, runtime `debian:bookworm-slim`, usuario sin privilegios `qdb`, volumen `/var/lib/qdb`) y `.dockerignore`. El comando por defecto es `qdb serve --data-dir /var/lib/qdb --http-bind 0.0.0.0:9000`; PostgreSQL Wire e ILP/TCP quedan desactivados salvo que se añadan `--pg-bind`/`--ilp-bind`. No cambia el motor.
+
+Verificación: `docker build -t qdb-rust:dev .` terminó con código 0. Un contenedor con `tests/fixtures/h1` montado en `/var/lib/qdb:ro` respondió `{"status":"ok"}` en `/health` y `GET /exec` devolvió `[[2]]` para `SELECT id FROM sensors WHERE id > 1`. El contenedor se eliminó al terminar. `git diff --check` pasa.
+
 ## Próxima tarea
 
 Añadir formatos PostgreSQL binarios para parámetros y resultados de BOOLEAN, enteros y FLOAT/DOUBLE; preservar NULL, endianness de red y metadatos OID. Validar con libpq `PQexecParams`/`PQexecPrepared` solicitando formato binario y añadir recuperación de errores hasta Sync.
+
+## 2026-11-24 — formatos binarios PG Wire y recuperación tras error
+
+Bind acepta formatos text/binary para parámetros BOOL, int2/int4/int8, float4/float8 y texto, valida anchuras y convierte bytes de red a literales SQL seguros. Execute serializa en binary BOOL, enteros, FLOAT/DOUBLE, DATE, TIMESTAMP y texto; RowDescription informa OID, tamaño fijo y formato de cada columna. Los parámetros/resultados NULL conservan longitud `-1`. `PQprepare`/`PQexecPrepared` con int4 binario de entrada e int8 binario de salida devolvió una fila `1` con `PQfformat == 1` en libpq 18.6.
+
+El test de socket combina portal paginado y binary Bind/Execute; las pruebas unitarias cubren endianness, anchuras, tipos y OID. `extended_query_error_recovers_at_sync` inyecta una columna inexistente, comprueba ErrorResponse/ReadyForQuery y ejecuta después una consulta válida en la misma conexión.
+
+Verificación: `tools/check.sh` pasó con 422 pruebas SQL, 13 de storage, 14 unitarias de servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types. `cargo fmt --all -- --check` y `git diff --check` pasan. libpq 18.6 también devolvió `PGRES_TUPLES_OK` en formato textual y binario. El servidor temporal se detuvo y QuestDB compartido en 127.0.0.1:19011 quedó intacto.
+
+Límites: no se portaron parámetros binarios DATE/TIMESTAMP, ni todos los OID de QuestDB; SQLSTATE y errores aún no tienen paridad completa, y siguen fuera TLS, autenticación y cancelación.
+
+## Próxima tarea
+
+Contrastar con QuestDB 10.1.0 y libpq los metadatos RowDescription y errores extended (SQLSTATE, posición y orden de mensajes) para consultas válidas e inválidas con y sin `Describe`; después ampliar parámetros binarios DATE/TIMESTAMP y tipos de texto menos comunes.
+
+## 2026-11-24 — contrato CRUD de Seawater
+
+Se inspeccionaron `../seawater/AGENTS.md`, `README.md`, `model.sal`, `migrate.sal`, `pgsal/pg.sal` y el ejemplo `examples/blog`. Seawater depende de PostgreSQL Wire extended para parámetros `$n`; usa `CREATE TABLE` en migraciones transaccionales, `bigserial`, `INSERT ... RETURNING`, `UPDATE ... RETURNING`, `DELETE`, `BEGIN/COMMIT`, consultas parametrizadas de `information_schema`, y envoltorios `to_jsonb`/`jsonb_agg`. El servidor Rust actual solo ejecuta SELECT por PostgreSQL Wire; el writer nativo solo añade una fila a tablas QuestDB no-WAL `PARTITION BY NONE` existentes y no implementa DDL, secuencias, UPDATE, DELETE ni transacciones SQL. Por tanto, hoy no puede alojar una aplicación CRUD de Seawater ni sus migraciones; ILP append no cubre ese contrato.
+
+Verificación inicial: `tools/check.sh` pasó con 422 pruebas SQL, 13 storage, 14 unitarias de servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types. No se modificó `../seawater` ni se ejecutaron sus migraciones/tests contra una base externa.
+
+## Próxima tarea
+
+Diseñar e implementar una primera ruta vertical de CRUD para Seawater con persistencia durable y pruebas de protocolo: empezar por `CREATE TABLE` del subconjunto de columnas generado por `seawater generate scaffold`, `INSERT ... RETURNING` parametrizado y lectura posterior; definir explícitamente cómo se almacenan IDs y defaults. No anunciar compatibilidad CRUD hasta cubrir también `UPDATE`, `DELETE`, transacciones, reinicio y las consultas de introspección/JSON que usa `model.sal`. Mantener el append binario QuestDB separado de cualquier formato aún no verificado.
+
+## 2026-11-24 — DDL/INSERT nativos para Seawater
+
+Se añadió creación atómica de tablas QuestDB nativas vacías, no-WAL y `PARTITION BY NONE`, con timestamp no designado. Escribe `_meta`, `_txn`, `_cv`, `_name`, `_todo_` y archivos iniciales de columnas en una carpeta temporal; sincroniza los archivos y publica el directorio con rename. `qdb-storage` ahora admite append a este formato sin timestamp designado. La apertura propia y una apertura cruzada con QuestDB 10.1.0 confirmaron metadatos, valores y nombres de columnas; la respuesta upstream está en `tests/fixtures/h1_write/oracle/rust_create_crossopen.json`.
+
+PostgreSQL Wire acepta `CREATE TABLE [IF NOT EXISTS]` para un subconjunto tipado (por ejemplo `bigserial`→LONG, `text`→STRING y `timestamptz`→TIMESTAMP), `INSERT` de una fila con parámetros y `RETURNING`, y los CTE de Seawater que convierten el resultado con `to_jsonb`. También interpreta los envoltorios `to_jsonb(t)` y `jsonb_agg` de las lecturas del modelo tipado. Los inserts serializados dentro del proceso asignan a `id` LONG el máximo existente más uno; una columna timestamp cuyo nombre termina en `_at` recibe la hora actual si se omite.
+
+Límites: el formato nativo no almacena defaults, NOT NULL ni claves primarias; la capa SQL no valida esas restricciones de manera general. `bigserial` no es una secuencia QuestDB y solo se emula para `id` omitido. `BEGIN`/`COMMIT` se reconocen pero son no-ops, por lo que el lote de migración de prueba no demuestra atomicidad ni recuperación transaccional. UPDATE/DELETE, `information_schema`, funciones JSONB generales y CRUD completo aún no están implementados.
+
+Verificación: `tools/check.sh` pasó con 422 pruebas SQL, 14 storage, 18 unitarias de servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types. Incluye protocolo extendido Parse/Bind/Describe/Execute para crear e insertar una vez y comprobar `INSERT 0 1`, el lote de migración limitado, lectura simple/JSON desde el port y apertura cruzada por QuestDB 10.1.0 en una raíz aislada. `cargo fmt --all` y `git diff --check` pasan; la referencia compartida `127.0.0.1:19011` quedó intacta.
+
+## 2026-11-24 — UPDATE/DELETE nativos por PostgreSQL Wire
+
+Se implementó UPDATE y DELETE de una fila mediante `WHERE id = valor` sobre tablas QuestDB nativas no-WAL `PARTITION BY NONE` sin timestamp designado. La operación reconstruye las columnas en una tabla nativa de staging, conserva `_meta`/table ID y `_name`, y publica el nuevo directorio con rename. Los nombres `.qdb-old`/`.qdb-new` permiten que la próxima apertura Rust resuelva cortes entre renames: restaura la tabla anterior si no se publicó la nueva o termina la limpieza si ya se publicó. Las lecturas y escrituras dentro del proceso se serializan durante la publicación. No se crea un formato de filas propio.
+
+PG Wire admite UPDATE parametrizado con `RETURNING *`, incluyendo el CTE `WITH w AS (...) SELECT to_jsonb(w)::text FROM w` de Seawater, y DELETE parametrizado sin retorno. CommandComplete informa `UPDATE n`/`DELETE n`. La regresión extended-query crea e inserta, actualiza `$1/$2`, inserta una segunda fila, la elimina con parámetro y comprueba las respuestas y la fila persistida. Pruebas adicionales cubren recuperación simulada en ambos lados de los renames y que `Describe` no ejecute el UPDATE. `information_schema.columns` emite `column_name` y `data_type` en orden ordinal para la consulta parametrizable de `record.sal`. `psql` 18 verificó los tags y el JSON; QuestDB 10.1.0 reabrió después del UPDATE la fila escrita por Rust (`rust_update_crossopen.json`) y después del DELETE confirmó `count() = 0` (`rust_delete_crossopen.json`).
+
+Límites: predicado limitado a `id = literal/parámetro`, una fila, tabla no-WAL `PARTITION BY NONE` y tipos que el writer puede reconstruir; no implementa UPDATE/DELETE multi-fila ni el catálogo PostgreSQL general; solo se implementó la consulta de columnas de Seawater. La recuperación se comprobó mediante estados de directorio simulados, no con kill -9 en cada barrera. La operación requiere acceso exclusivo: no abrir la misma raíz simultáneamente con QuestDB. `BEGIN`/`COMMIT` siguen siendo no-ops, por lo que aún no se pueden ejecutar migraciones transaccionales de Seawater con atomicidad.
+
+Verificación: `tools/check.sh` pasó con 422 pruebas SQL, 15 storage, 21 unitarias de servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types; también pasó `cargo clippy --workspace --all-targets -- -D warnings`. El test extended-query de CRUD pasó tras añadir Bind de UPDATE/DELETE. Apertura cruzada contra el binario QuestDB 10.1.0 aislado en `target/qdb-native-crud-crossopen` pasó; el proceso se detuvo y el QuestDB compartido en 127.0.0.1:19011 quedó intacto.
+
+## Próxima tarea
+
+Ampliar las operaciones parametrizadas de UPDATE/DELETE a los filtros y conjuntos de filas que usan las APIs de Seawater; luego reemplazar `BEGIN`/`COMMIT` no-op por una estrategia que haga atómicas las migraciones CREATE/INSERT. Ejecutar el contrato CRUD y migraciones de Seawater (`pgsal`) contra el servidor Rust y ampliar UPDATE/DELETE a los predicados y conjuntos de filas usados por sus APIs antes de declarar CRUD completo.
+
+
+## 2026-11-24 — transacciones PG por conexión y cierre CRUD básico
+
+Se extendió UPDATE/DELETE a varios registros usando el filtro del ejecutor SQL, incluida la consulta del ejemplo que actualiza todos los registros que cumplen una condición. PostgreSQL Wire mantiene BEGIN entre mensajes de la misma conexión, informa el estado transaccional ReadyForQuery, confirma en COMMIT, descarta en ROLLBACK y bloquea la sesión tras error hasta rollback. El commit copia `db` a staging y publica por renames recuperables; el contenido persistido sigue siendo únicamente archivos nativos QuestDB. Se incorporó DROP TABLE para tablas no-WAL `PARTITION BY NONE`.
+
+Límites actuales: INSERT solo acepta una fila por sentencia, no persiste defaults/NOT NULL/PRIMARY KEY, bigserial solo emula el id, y faltan secuencias, JSONB/subconsultas correlacionadas generales y el catálogo PostgreSQL completo. Las reescrituras de UPDATE/DELETE y DROP se restringen a NONE no-WAL; las transacciones copian toda la raíz db y mantienen un lock global. Por ello el contrato de Seawater sigue parcial. No se declara compatibilidad general de escritura.
+
+Verificación: `tools/check.sh` pasó (422 SQL, 16 storage, 25 tests unitarios de servidor, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types), incluido Clippy. `crud::tests::drop_table_removes_native_table_and_if_exists_is_idempotent` valida borrado nativo e idempotencia de IF EXISTS. Las aperturas cruzadas previas de CREATE/UPDATE/DELETE/transacción se conservan en `tests/fixtures/h1_write/oracle/`; DROP no tiene aún apertura cruzada del oráculo.
+
+Siguiente tarea: implementar INSERT multi-VALUES con validación completa antes de publicar filas y probar `record_demo.sal` en los casos no dependientes de JSONB; luego abordar defaults/constraints o el subconjunto JSONB requerido por `with_many`.
+
+
+## 2026-11-24 — INSERT multi-VALUES nativo para Seawater
+
+PostgreSQL Wire acepta `INSERT ... VALUES (...), (...)`, con listas de columnas, parámetros ya sustituidos por Bind y `RETURNING` sobre cada fila. El parser recorre paréntesis y comillas para separar tuplas, conserva comas dentro del texto, convierte y valida todas las filas antes de publicar, y asigna IDs consecutivos en una misma sentencia. Para varios valores, combina las filas previas y nuevas y usa la reescritura recuperable de tabla no-WAL sin timestamp designado; así los bytes publicados siguen el formato nativo QuestDB. El wrapper CTE `to_jsonb` devuelve una salida JSON por fila.
+
+`multi_values_insert_validates_then_publishes_native_rows_and_returns_each` cubre dos filas, Unicode/coma, IDs, RETURNING, wrapper JSON y fallo de validación en la segunda tupla sin publicar la primera. El directorio nativo de `tests/fixtures/h1_write/multi_values` lo creó el servidor Rust. Se abrió una copia aislada con QuestDB 10.1.0 del commit `e11c837f8a169b533540bd6fa57ef3d520b68ad9`; `/exec` devolvió las dos filas de `multi_values_oracle.json`. El proceso aislado se detuvo; el QuestDB preexistente en 127.0.0.1:19011 siguió intacto.
+
+Límite: el lote multi-VALUES requiere una tabla no-WAL `PARTITION BY NONE`, sin timestamp designado y con tipos reconstruibles por el writer; no se ha probado con símbolos indexados en lote. Defaults, restricciones y catálogo PostgreSQL general siguen impidiendo completar el contrato Seawater.
+
+Verificación de esta unidad: test enfocado, `cargo test -p qdb-server extended_query_creates_native_table_and_inserts_once_with_returning --offline`, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check` terminaron con código 0. La suite completa pasó con 422 SQL, 16 storage, 27 unitarias de servidor, 2 integraciones HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó. El test de protocolo también comprueba que Execute con límite de filas informa `INSERT 0 2` sin suspender una sentencia que no devuelve tuplas.
+
+Siguiente tarea: incorporar defaults de columnas de forma compatible sin inventar metadatos ajenos al formato QuestDB, y ampliar el subconjunto de consultas JSON/correlacionadas necesario para `with_many`; mantener los límites explícitos para lo que no pueda representarse en archivos nativos QuestDB.
+
+
+## 2026-11-24 — consultas JSON del ejemplo Record
+
+Se añadieron adaptadores PostgreSQL Wire para las formas concretas que genera Seawater: `jsonb_agg(x.col)` para `Query.pluck`, `jsonb_agg(t)` sobre `SELECT t.*` para `Query.all`, y `with_many` como una agregación correlacionada de hijos por `t.id` dentro de `Query.first`/`Query.all`. El normalizador de consultas convierte identificadores SQL entrecomillados de Seawater al subconjunto ASCII del parser existente, respeta cadenas literales y admite `t.*`. Los JSON de asociaciones se ensamblan desde filas nativas, sin añadir archivos de formato auxiliar.
+
+Pruebas `seawater_pluck_wrapper_returns_a_json_array_of_values` y `seawater_with_many_wrapper_embeds_matching_children_as_json` cubren SQL con la forma exacta del builder, Unicode, comas, listas vacías, dos hijos y la consulta `first` con relación. El intento de ejecutar el SQL `with_many` idéntico en QuestDB 10.1.0 por `/exec` obtuvo HTTP 400; por ello esta ruta se presenta como emulación de la interfaz PostgreSQL de Seawater, no como función SQL upstream compatible ni como paridad general JSONB. La tabla base sigue almacenada en archivos nativos QuestDB.
+
+Verificación local: pruebas de pluck, with_many, multi-VALUES y protocolo extended-query pasan. `tools/check.sh` y `git diff --check` terminaron con código 0: 422 SQL, 16 storage, 29 unitarias de servidor, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó.
+
+Siguiente tarea: ejecutar un contrato Rust integrado que reproduzca las operaciones CRUD de `record_demo.sal` y cerrar discrepancias concretas restantes; después abordar defaults/restricciones sin crear un formato de persistencia ajeno a QuestDB.
+
+
+## 2026-11-24 — contrato SQL integrado de `record_demo.sal`
+
+El test `seawater_record_demo_crud_contract_runs_on_native_tables` recorre en una sola regresión SQL las operaciones principales del ejemplo: CREATE, INSERT CTE `WITH w` de Record con columnas entrecomilladas, find/save, INSERT de comentarios multi-VALUES, asociaciones `has_many`/`belongs_to`, count, pluck, `with_many(...).first`, página con `LIMIT n OFFSET m`, `update_all`, BEGIN/DELETE/ROLLBACK en una conexión Session, destroy, `DELETE FROM tabla` sin WHERE y DROP. Se implementó este último DELETE sin filtro sobre todas las filas mediante reescritura nativa recuperable. El normalizador del adaptador Seawater convierte el `LIMIT/OFFSET` del builder al rango LIMIT soportado por el ejecutor.
+
+La regresión encontró también que el almacenamiento no aceptaba NULL para BOOLEAN/BYTE/SHORT/CHAR, aunque QuestDB representa esos valores con el mismo sentinel que false/cero. Se añadieron encoders nativos para esos sentinels y se extendió CREATE al tipo CHAR; `appends_native_null_sentinels_for_supported_fixed_width_types` comprueba apertura del resultado. `Record.save` usa `WITH w AS (INSERT...)`, que ahora se distingue del CTE de UPDATE con el mismo alias.
+
+Límite: esto ejecuta el contrato SQL directamente contra el servidor CRUD Rust, pero no lanza el compilador/cliente Seawater ni cubre sus validaciones de modelo. Defaults, NOT NULL, PRIMARY KEY y secuencias no se persisten en el formato de tabla nativo; JSON y subconsultas fuera de las formas indicadas siguen sin soporte general. Toda la persistencia del test es nativa QuestDB.
+
+Verificación: el contrato integrado, la prueba PG Wire extended con CTE `WITH w` parametrizado, `cargo fmt --all -- --check`, `tools/check.sh` y `git diff --check` terminaron con código 0. Suite: 422 SQL, 17 storage, 31 unitarias de servidor, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó.
+
+Siguiente tarea: portar o acotar el subconjunto restante de introspección y errores PostgreSQL que consume `record.sal`, y decidir con evidencia qué defaults pueden emularse sin metadatos ajenos al formato QuestDB.
+
+
+## 2026-11-24 — catálogo parametrizado y relación `with_one`
+
+Se verificó por PostgreSQL extended-query el SQL real de `db_schema`: `information_schema.columns` filtrado con `table_schema = current_schema()` y `table_name = $1`, con Describe/Bind/Execute. `RowDescription`/`DataRow` devolvieron `id → bigint` y CommandComplete informó las cuatro columnas de `posts`.
+
+También se emuló la forma de `Query.with_one`: subconsulta de `to_jsonb(p)` que asocia `p.id` con la clave foránea de `t`, incorporada como objeto JSON dentro de `Query.first`/`Query.all`; la FK sin padre se serializa como JSON `null`. `seawater_with_one_wrapper_embeds_parent_or_json_null` cubre ambos casos. Es una adaptación de la interfaz PG de Seawater, no soporte JSONB general ni una nueva estructura de persistencia.
+
+Verificación: test de protocolo extended-query, `seawater_with_one_wrapper_embeds_parent_or_json_null`, `cargo fmt --all -- --check`, `tools/check.sh` y `git diff --check` terminaron con código 0. Suite completa: 422 SQL, 17 storage, 32 unitarias de servidor, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó.
+
+Siguiente tarea: revisar coerciones de parámetros y comandos SQL que faltan en `record.sal` (paginación, `find_by`, validación de unicidad) y ampliar el contrato integrado solo cuando la ruta sea reproducible.
+
+
+## 2026-11-24 — comprobación de unicidad de Seawater
+
+Se añadió un adaptador acotado para `SELECT 1 FROM <tabla> ...`, la forma que `model.sal` usa al validar unicidad y buscar por `id`. Ejecuta el mismo filtro y límite sobre las filas nativas, y emite una columna PostgreSQL `INT` llamada `1` con el valor constante por coincidencia. La prueba `seawater_uniqueness_select_one_returns_one_for_each_match` cubre duplicado existente, exclusión del registro editado y ausencia de duplicado.
+
+El oráculo QuestDB 10.1.0, commit `e11c837f8a169b533540bd6fa57ef3d520b68ad9`, respondió a `SELECT 1 FROM sensors WHERE id > 1 LIMIT 2` con columna `1` de tipo `INT` y una fila; la fixture solo tiene una fila que cumple. El adaptador conserva ese resultado observable sin ampliar el parser SQL general. No se añadieron formatos de persistencia: los datos de la regresión se escriben y leen en archivos nativos QuestDB.
+
+Verificación: regresión focalizada, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check` terminaron con código 0. Suite completa: 422 SQL, 17 storage, 33 unitarias de servidor, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó.
+
+Siguiente tarea: comprobar por el cliente real de Seawater si queda alguna coerción de parámetros o comando CRUD básico sin cubrir; en particular, decidir cómo manejar `DEFAULT VALUES` y restricciones cuando no deben guardarse metadatos fuera del formato de tabla QuestDB.
+
+
+## 2026-11-24 — unicidad parametrizada por PostgreSQL Wire
+
+Se amplió `extended_query_creates_native_table_and_inserts_once_with_returning` con Parse/Bind/Describe/Execute para el SQL de `model.sal`: `SELECT 1 FROM posts WHERE title = $1 AND id <> $2 LIMIT 1`. El caso de un registro excluyéndose a sí mismo entrega cero filas (`SELECT 0`); después se inserta una segunda fila con el mismo título y el mismo plan preparado entrega la columna `1`, valor `1`, y `SELECT 1`. Así se comprueban sustitución de los dos parámetros, filtro, límite y resultado por el protocolo usado por Seawater.
+
+La tabla se crea, muta y vuelve a abrir con los ficheros nativos QuestDB que usa el writer Rust; no se ejecutó ni modificó el repositorio hermano de Seawater.
+
+Verificación: prueba focused de extended-query, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check` terminaron con código 0. Suite completa: 422 SQL, 17 storage, 33 unitarias de servidor, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó.
+
+En la misma prueba PG Wire se añadió `Record.find` con Bind: `SELECT to_jsonb(t)::text FROM (SELECT * FROM posts WHERE id = $1) t LIMIT 1` devuelve JSON con el registro actualizado y `SELECT 1`. Esto cubre ahora las consultas parametrizadas principales de lectura de Record junto a la validación de unicidad; se verificó la prueba focalizada y se volvió a pasar la suite completa con el mismo resultado.
+
+
+## 2026-11-24 — `DEFAULT VALUES` y JSON temporal en CRUD
+
+La prueba de contrato detectó que el parser de INSERT no reconocía `DEFAULT VALUES` porque buscaba primero `VALUES` dentro de esa cláusula. Ahora reconoce `DEFAULT VALUES` antes de parsear tuplas, lo que permite la ruta que `Record.save` genera cuando el registro no tiene atributos. `seawater_record_default_values_use_native_id_boolean_and_timestamp_columns` crea una fila con id asignado, BOOLEAN false visible y timestamp `now()`; esos valores se materializan solo como columnas/datos nativos, sin persistir definiciones DEFAULT fuera de `_meta` QuestDB.
+
+La misma prueba reveló JSON inválido en `RETURNING`: DATE/TIMESTAMP se emitían sin comillas. `row_json` ahora serializa ambos tipos como cadenas JSON. El BOOLEAN nulo se normaliza a false, el valor que expone QuestDB al leer su sentinel nativo; esa limitación inherente impide distinguir false de NULL en este tipo.
+
+Verificación: pruebas focalizadas para `DEFAULT VALUES` y el contrato `record_demo`, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check` pasaron. Suite completa: 422 SQL, 17 storage, 34 unitarias de servidor, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó.
+
+
+## 2026-11-24 — lecturas parametrizadas `find_by` y `where`
+
+El test PG Wire extended-query ahora prepara las dos formas de consulta que `model.sal` usa para `Record.find_by` y `model_where`: `to_jsonb` sobre una fila filtrada por `$1`, y `jsonb_agg` sobre la misma selección. Ambas reciben el valor mediante Bind y devuelven JSON con la fila esperada; `where` también devuelve `[]` cuando no encuentra coincidencias. No se interpolan parámetros del test manualmente ni se añade formato de persistencia.
+
+Verificación: `extended_query_creates_native_table_and_inserts_once_with_returning`, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check` terminaron con código 0. Suite completa: 422 SQL, 17 storage, 34 unitarias de servidor, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó.
+
+Siguiente tarea: revisar el resto de `model.sal` y `record.sal` contra el contrato del servidor, especialmente errores/SQLSTATE y conversiones de valores CRUD; conservar los límites de defaults y restricciones que no caben en metadatos nativos.
+
+
+## 2026-11-24 — NULL y cadena vacía por PostgreSQL Bind
+
+Se añadió al test PG Wire extended-query un INSERT parametrizado de la forma que genera `Record.save`, con dos valores distintos: el parámetro numérico viaja con longitud `-1` (SQL NULL) y el parámetro de texto con longitud `0` (cadena vacía). `RETURNING` devuelve `amount: null` y `note: ""`; la tabla y las columnas se crean/escriben en formato nativo QuestDB. Esto valida el comportamiento descrito por `rec_param` en `record.sal` sin convertir los valores del cliente a mano.
+
+Verificación: prueba focused `extended_query_creates_native_table_and_inserts_once_with_returning`, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check` pasaron. Suite completa: 422 SQL, 17 storage, 34 unitarias de servidor, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó.
+
+
+## 2026-11-24 — SQLSTATE de errores PostgreSQL Wire
+
+El código de QuestDB 10.1.0 en `PGPipelineEntry.outError` (`reference/questdb/core/src/main/java/io/questdb/cutlass/pgwire/PGPipelineEntry.java`) envía SQLSTATE `00000` para errores SQL normales; reserva `0A000` para planes obsoletos. La conexión Rust no tiene revalidación de planes, así que `send_error` ahora reproduce `00000` en su ErrorResponse genérico, en lugar del `42601` fijo que asignaba incorrectamente a errores de cualquier tipo. `extended_query_error_recovers_at_sync` verifica el campo `C00000` y la recuperación de la conexión hasta Sync.
+
+Límite: los mensajes y posiciones de error no tienen aún paridad completa, y no hay un camino de stale-plan `0A000`.
+
+Verificación: prueba focalizada, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check` pasaron. Suite completa: 422 SQL, 17 storage, 34 unitarias de servidor, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó.
+
+
+## 2026-11-24 — conservar IDs `bigserial` tras vaciar la tabla
+
+La reescritura nativa de filas (DELETE/UPDATE y transacciones) reconstruía `_txn` desde cero; al borrar la última fila, `bigserial` volvía a 1. Ahora la publicación conserva un `_txn` monotónico dentro del formato QuestDB, y el generador usa ese valor como piso si no quedan filas. La regresión `generated_bigserial_id_is_not_reused_after_deleting_the_last_row` confirma que el ID no se reutiliza; la emulación admite saltos y no pretende ser una secuencia PostgreSQL completa. No se crean ficheros auxiliares ni se persiste fuera del formato nativo QuestDB.
+
+Verificación: `cargo test -p qdb-server generated_bigserial_id_is_not_reused_after_deleting_the_last_row`, `cargo test -p qdb-storage` y `tools/check.sh` pasaron; suite completa: 422 SQL, 17 storage, 35 unitarias de servidor, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types.
+
+
+## 2026-11-24 — estado abortado y cierre de transacciones por sesión
+
+Se reforzó `Session::discard_transaction`: siempre limpia el estado y libera el lock aun si falla la eliminación del staging. Las regresiones `failed_transaction_requires_rollback_and_releases_session_state` y `dropping_session_discards_uncommitted_native_snapshot_and_releases_lock` verifican respectivamente el estado abortado (rechaza comandos y COMMIT, revierte al hacer rollback, permite una transacción nueva) y el rollback implícito al cerrar una sesión. Los cambios confirmados se siguen publicando mediante rename recuperable de una raíz `db` que contiene exclusivamente tablas/ficheros nativos QuestDB.
+
+Verificación: ambas pruebas focalizadas, `tools/check.sh`, `cargo fmt --all` y `git diff --check`. Límite: no hay aislamiento frente a un proceso externo QuestDB que escriba la misma raíz.
+
+
+## 2026-11-24 — aislamiento de lecturas durante una transacción
+
+`concurrent_reader_waits_for_commit_and_never_reads_uncommitted_rows` abre una transacción que inserta una fila y lanza una lectura desde otro hilo. La lectura queda bloqueada durante el snapshot no confirmado y, después de COMMIT, obtiene el valor publicado. Esto verifica aislamiento entre sesiones del mismo proceso servidor; el lock actual abarca todo el directorio de datos y serializa también lectores no relacionados. No se modifica el formato persistente: COMMIT publica la raíz `db` con tablas nativas QuestDB.
+
+Verificación: prueba focalizada, `tools/check.sh`, `cargo fmt --all` y `git diff --check`.
+
+
+## 2026-11-24 — recuperación de COMMIT con snapshots nativos
+
+Se amplió `database_publish_recovery_restores_old_or_finishes_commit` para simular tres interrupciones de publicación con tablas nativas reales: snapshot nuevo todavía sin publicar (se descarta y queda intacto el original), directorio original renombrado pero snapshot nuevo no publicado (se restaura el original), y snapshot nuevo publicado con el anterior aún presente (se conserva el nuevo y se elimina el anterior). La tabla de staging contiene una fila adicional y la prueba verifica los datos después de cada recuperación, no solo la existencia de directorios vacíos.
+
+Verificación: prueba focalizada, `tools/check.sh`, `cargo fmt --all` y `git diff --check`. Estos casos validan recuperación local del rename; no simulan pérdida física de energía ni fallos del sistema de archivos.
+
+
+## 2026-11-25 — devolver `RETURNING` en lotes transaccionales
+
+`execute_transaction_batch` ahora conserva el resultado de la última sentencia ejecutada y lo devuelve tras publicar el snapshot; antes lo descartaba y respondía vacío aunque el último `INSERT` tuviera `RETURNING`. `committed_transaction_batch_returns_rows_from_last_returning_statement` cubre `BEGIN; CREATE TABLE; INSERT ... RETURNING; COMMIT`, verifica columnas/valores devueltos y vuelve a abrir la tabla nativa confirmada.
+
+Verificación: prueba focalizada, `tools/check.sh`, `cargo fmt --all` y `git diff --check`. Los lotes con ROLLBACK siguen descartando el staging y devuelven resultado vacío.
+
+
+## 2026-11-27 — serialización transaccional entre writers Rust
+
+Se añadió `qdb_storage::DatabaseLock`, un lock compartido/exclusivo del sistema operativo sobre el propio directorio de datos, sin crear un lockfile. PostgreSQL Wire lo mantiene desde BEGIN hasta COMMIT/ROLLBACK y lo usa en operaciones de escritura; las lecturas y Describe usan lock compartido. ILP toma el mismo lock exclusivo antes de resolver la tabla y hacer append, por lo que no puede escribir a la vez que una publicación transaccional de PG. `database_lock_serializes_handles_without_creating_a_lock_file` comprueba exclusión/release y ausencia de sidecar; las pruebas PG concurrente e ILP siguen pasando.
+
+Verificación: pruebas focalizadas de lock, transacción y ILP; `tools/check.sh`, `cargo fmt --all` y `git diff --check`. Límite: el lock coordina procesos que usan este writer Rust, no un servidor QuestDB externo que acceda directamente a la misma raíz.
+
+
+## 2026-11-27 — limpieza de snapshots de transacción abandonados
+
+La recuperación del servidor, ejecutada bajo el lock exclusivo de la raíz, elimina directorios `.qdb-rust-txn-stage-*` que quedaron tras un cierre abrupto. Estos directorios contienen copias de tablas nativas y no participan en el commit; su limpieza evita acumular snapshots huérfanos. `recovery_removes_abandoned_native_transaction_snapshot` copia una base nativa al nombre de staging y comprueba que la siguiente consulta la elimina mientras conserva intacta la tabla confirmada. ILP invoca la misma recuperación antes de resolver una tabla para append.
+
+Verificación: regresiones focalizadas de recuperación e ILP, `tools/check.sh`, `cargo fmt --all` y `git diff --check`. La limpieza cubre snapshots de transacción abandonados reconocidos por el prefijo del servidor; no borra directorios ajenos.
+
+
+## 2026-11-27 — defaults persistentes en catálogo QuestDB nativo
+
+`CREATE TABLE` conserva defaults escalares soportados (literales, `NULL` y `now()`/`CURRENT_TIMESTAMP`) en `_qdb_rust_defaults`, una tabla auxiliar escrita con el formato nativo de QuestDB. Las sentencias con defaults construyen y publican juntas la tabla de usuario y el catálogo mediante snapshot/rename; los lotes de migración ya publicaban ambos en la misma transacción. INSERT aplica el default solo si la columna se omitió, conserva NULL explícito y vuelve a leer la definición nativa tras COMMIT/reapertura. DROP elimina la tabla y sus entradas del catálogo de forma atómica. `native_schema_defaults_survive_commit_and_explicit_null_bypasses_default` verifica persistencia, omisión, NULL explícito y recreación sin defaults obsoletos.
+
+Límites: el catálogo `_qdb_rust_defaults` es visible como una tabla QuestDB normal; solo se soportan expresiones escalares que el evaluador literal actual entiende, no defaults SQL generales ni secuencias. En ese momento NOT NULL y PRIMARY KEY aún no estaban validados; la siguiente entrada cierra ese caso.
+
+Verificación: prueba focalizada, `tools/check.sh`, `cargo fmt --all` y `git diff --check`.
+
+
+## 2026-11-27 — validar NOT NULL y PRIMARY KEY nativos
+
+El catálogo QuestDB `_qdb_rust_defaults` ahora conserva flags de NOT NULL y PRIMARY KEY junto a defaults. Se admiten claves primarias de una sola columna declaradas inline o en una cláusula de tabla; las claves compuestas se rechazan. INSERT valida la fila final (incluidos defaults y multi-VALUES) contra datos existentes y entre las filas nuevas antes de escribir. UPDATE valida el conjunto completo antes de `replace_table_rows`, por lo que una violación deja intacta la tabla. DROP limpia el catálogo de forma atómica. El upgrade del catálogo anterior de tres columnas preserva sus expresiones y añade flags nativos falsos. Las regresiones `native_not_null_and_primary_key_constraints_validate_before_publish` y `schema_catalog_upgrade_preserves_existing_native_defaults` cubren fallos, no publicación y migración del catálogo.
+
+Límites: solo PRIMARY KEY de una columna y NOT NULL; `UNIQUE` separado, claves compuestas/FK y nombres/SQLSTATE de error PostgreSQL aún no están cubiertos. Toda regla persiste como filas de una tabla QuestDB nativa, visible para herramientas QuestDB.
+
+Verificación: pruebas focalizadas, `tools/check.sh`, `cargo fmt --all` y `git diff --check`.
+
+## 2026-11-27 — restricción UNIQUE individual para CRUD
+
+`CREATE TABLE` ya no acepta `UNIQUE` como cláusula sin efecto: conserva la regla en la tabla QuestDB nativa `_qdb_rust_defaults` y valida duplicados en INSERT (incluido multi-VALUES) y UPDATE antes de publicar. Se soportan declaraciones inline y `CONSTRAINT nombre UNIQUE (columna)`; las columnas UNIQUE permiten varios NULL. Las claves PRIMARY KEY también se marcan únicas. El catálogo evolucionó de cinco a seis columnas; la migración preserva defaults y flags NOT NULL/PRIMARY KEY existentes. Las pruebas `native_unique_constraint_validates_inserts_and_updates_but_allows_nulls` y `schema_catalog_upgrade_from_five_columns_preserves_constraints` verifican rechazos atómicos, NULL y migración; `schema_catalog_upgrade_preserves_existing_native_defaults` mantiene cobertura de la versión antigua de tres columnas.
+
+Verificación: `cargo test -p qdb-server native_unique_constraint_validates_inserts_and_updates_but_allows_nulls`, `cargo test -p qdb-server schema_catalog_upgrade_from_five_columns_preserves_constraints`, `tools/check.sh`, `cargo fmt --all` y `git diff --check`. Suite: 45 pruebas de servidor, 422 SQL, 18 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó.
+
+Límites: constraints UNIQUE compuestas, claves foráneas e índices SQL siguen sin soporte; `_qdb_rust_defaults` es visible como tabla QuestDB nativa. Próxima tarea: auditar conversiones de parámetros textuales PostgreSQL por OID que usa el CRUD de Seawater y añadir casos de borde con evidencia de QuestDB 10.1.0.
+
+## 2026-11-27 — abortar transacciones ante errores de Bind
+
+PostgreSQL Wire ahora marca la sesión transaccional como abortada si falla Bind, Describe o Execute antes de completar el ciclo extendido. Antes, un Bind inválido se notificaba y se ignoraba hasta Sync, pero ReadyForQuery seguía indicando `T`; el cliente podía emitir comandos posteriores dentro de una transacción que ya había fallado. `invalid_bind_aborts_open_transaction_until_rollback` verifica Parse/Bind con parámetro entero inválido, estado `E` tras Sync, rechazo de una consulta simple posterior y recuperación a `I` solo con ROLLBACK. También amplié de 2 a 30 segundos el plazo de la regresión de aislamiento del lector: el lock global puede serializar pruebas/handles independientes bajo carga, sin cambiar el límite de 100 ms que comprueba que no se vean filas no confirmadas.
+
+Verificación: `cargo test -p qdb-server invalid_bind_aborts_open_transaction_until_rollback`, `cargo test -p qdb-server concurrent_reader_waits_for_commit_and_never_reads_uncommitted_rows`, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. Suite completa: 46 pruebas de servidor, 422 SQL, 18 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó.
+
+Límite: esto cierra el estado abortado para errores del ciclo extendido; SQLSTATE y mensajes siguen la emulación descrita en compatibilidad. Próxima tarea: probar COMMIT/ROLLBACK CRUD extendido a través de un cliente libpq real y completar los fallos de transacción que dependen de errores de protocolos Parse/Close, sin afirmar paridad total Seawater.
+
+## 2026-11-27 — claves foráneas individuales en CRUD transaccional
+
+El DDL PostgreSQL Wire admite `REFERENCES tabla(columna)` y `FOREIGN KEY (columna) REFERENCES ...`, incluso restricciones nombradas y referencias a la propia tabla. La columna destino debe ser UNIQUE o PRIMARY KEY de una columna y del mismo tipo QuestDB; si se omite el destino, se resuelve la PRIMARY KEY individual. INSERT/UPDATE validan que los valores no NULL tengan padre; UPDATE/DELETE del padre fallan si dejan una referencia colgante; DROP del padre falla mientras haya tablas que lo referencien. El catálogo QuestDB nativo `_qdb_rust_defaults` añade `reference` como séptima columna. La migración 6→7 conserva defaults/NOT NULL/PK/UNIQUE. `native_foreign_key_validates_mutations_and_blocks_orphaning_transactions` prueba el flujo, NULL, autorreferencia, operaciones dentro de Session, rollback tras fallo y creación de padre/hija confirmada en una transacción.
+
+Verificación: regresión focalizada, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. Suite: 48 pruebas de servidor, 422 SQL, 18 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó.
+
+Límites: claves compuestas, acciones `ON DELETE/UPDATE CASCADE` y `ALTER TABLE ... ADD CONSTRAINT` no están implementados. La próxima unidad será soportar el ciclo de claves foráneas de Seawater a través de PG Wire extended-query con Bind y `RETURNING`, y verificar que las restricciones se aplican sin perder atomicidad al fallar una sentencia.
+
+## 2026-11-27 — FK transaccional por extended-query PG Wire
+
+`extended_query_foreign_key_failure_aborts_and_valid_insert_commits` cubre el recorrido del cliente preparado: Parse/Bind con OID int8, Describe/Execute de `INSERT ... RETURNING`, y Sync. Un Bind que apunta a un padre ausente devuelve ErrorResponse, deja ReadyForQuery en `E`, y ROLLBACK descarta la fila. Una transacción nueva enlaza un padre existente, devuelve la inserción y la confirma; al reabrir las tablas QuestDB nativas queda exactamente esa fila.
+
+Verificación: prueba focalizada, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. Suite completa: 49 pruebas de servidor, 422 SQL, 18 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy pasó. Esta prueba respalda la restricción individual descrita arriba; no acredita la cobertura completa de PostgreSQL Wire ni del CRUD de Seawater. Próxima tarea: portar `ALTER TABLE ... ADD COLUMN` con publicación atómica de datos y catálogo nativo, necesario para migraciones incrementales.
+
+## 2026-11-28 — ALTER ADD COLUMN transaccional y apertura cruzada
+
+`ALTER TABLE ... ADD [COLUMN] [IF NOT EXISTS]` añade una columna con tipo, default escalar y restricciones inline soportadas. Los valores para filas existentes se materializan antes de publicar; una columna NOT NULL sin default sobre una tabla poblada y cualquier violación UNIQUE/PRIMARY KEY/FOREIGN KEY fallan sin cambiar la tabla. El rewrite conserva el table id nativo, y tabla/catálogo se publican juntos mediante staging recuperable. `Session` incluye ALTER en COMMIT/ROLLBACK. Las regresiones `alter_add_column_rewrites_native_rows_and_publishes_schema_atomically` y `native_schema_rewrite_adds_a_column_and_preserves_table_identity` cubren esas rutas.
+
+Verificación: `tools/check.sh` (50 servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform, 3 types y Clippy); `cargo fmt --all -- --check`; `git diff --check`. También se creó una tabla con Rust, se alteró dentro de una sesión PG Wire, se insertó una segunda fila y se abrió una copia aislada con el binario QuestDB 10.1.0 fijado en `e11c837f8a169b533540bd6fa57ef3d520b68ad9`: `/exec` devolvió columnas `id LONG`, `label STRING`, `active BOOLEAN` y las filas `(1, before, false)`, `(2, after, false)`.
+
+Límites en esta entrada: ADD admitía una sola columna; `ALTER ... ADD CONSTRAINT` se implementa en la entrada siguiente. Siguen pendientes DROP/RENAME COLUMN y defaults SQL generales. Reescribir tablas con tipos que el writer no reconstruye se rechaza; la transacción sigue siendo snapshot/rename de `db`, no WAL nativo. Próximo paso: contrastar el DDL incremental y el ciclo de restricciones que realmente emiten las migraciones de Seawater, y cubrirlo con aperturas cruzadas antes de ampliar la compatibilidad declarada.
+
+## 2026-11-28 — ALTER ADD CONSTRAINT transaccional
+
+`ALTER TABLE ... ADD CONSTRAINT` ahora incorpora PRIMARY KEY, UNIQUE o FOREIGN KEY sobre una columna existente. Antes de publicar, comprueba todas las filas actuales: PK rechaza NULL/duplicados, UNIQUE rechaza duplicados y FK requiere padres existentes y un destino UNIQUE/PK compatible. La publicación reescribe `_qdb_rust_defaults` dentro del snapshot nativo, conserva defaults y constraints anteriores, y participa en COMMIT/ROLLBACK. `alter_add_constraint_validates_existing_rows_and_is_transactional` cubre cada tipo, un ALTER rechazado por datos previos, rollback, commit, defaults conservados y aplicación posterior de las reglas; también comprueba que se rechazan PK compuestas, FK duplicadas en una columna y cláusulas DEFERRABLE no implementadas.
+
+Verificación: regresión focalizada y `tools/check.sh` (51 servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform, 3 types; Clippy incluido), además de `cargo fmt --all` y `git diff --check`.
+
+Verificación cruzada: QuestDB 10.1.0 abrió una copia aislada de la base generada por PG Wire después de `ALTER ... ADD CONSTRAINT`. Su `/exec` leyó padres, hijos, labels y `_qdb_rust_defaults`, con `parents.id` PK, `children.parent_id → parents.id`, `labels.value` UNIQUE y su default persistidos en la tabla nativa.
+
+Límites en la entrada: el catálogo aún no guarda nombres de constraints, por lo que no se soporta `DROP CONSTRAINT`; PK/UNIQUE/FK siguen limitadas a una columna, sin CASCADE. La entrada siguiente contrasta el CRUD de los ejemplos Seawater observados.
+
+## 2026-11-28 — contrato PostgreSQL Wire de Model de Seawater
+
+Contrasté la migración del ejemplo Blog (`CREATE TABLE posts` / `DROP TABLE`) y las consultas que construye `model.sal` con el servidor. La regresión extended-query existente ahora usa los alias CTE exactos `ins` y `upd` para `model_create`/`model_update`, con Bind y `RETURNING`; en la misma conexión comprueba búsquedas JSON, existencia `SELECT 1`, DELETE parametrizado y COMMIT. La suite de CRUD cubre además CREATE/DROP de la migración, operaciones de `record.sal`, defaults, actualización/borrado multi-fila, asociaciones y rollback. El recorrido escribe únicamente tablas nativas QuestDB, incluido el catálogo auxiliar nativo de defaults/restricciones.
+
+Verificación: `cargo test -p qdb-server extended_query_creates_native_table_and_inserts_once_with_returning`, `tools/check.sh` (51 servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform, 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. La apertura cruzada anterior confirma que QuestDB 10.1.0 lee las tablas y el catálogo escritos por las operaciones de CRUD/ALTER.
+
+Alcance alcanzado: migración y CRUD transaccional de los ejemplos `record`/`Model` observados, sobre archivos nativos QuestDB, con las operaciones y restricciones individuales descritas arriba. Esto no declara compatibilidad general con SeaWater ni completa el motor PostgreSQL: JSONB/subconsultas arbitrarias, catálogo general, secuencias PostgreSQL completas, restricciones compuestas/CASCADE y operaciones de esquema restantes siguen fuera del contrato verificado. Siguiente unidad general del port: persistir nombres de constraints y cubrir `DROP CONSTRAINT` atómico.

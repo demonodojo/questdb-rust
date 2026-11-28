@@ -5,7 +5,7 @@
 //! quoted field values, auth, WAL, and retries are not implemented.
 //! A malformed line closes its connection.
 
-use qdb_storage::{append_fixed_row, open_table, ColumnMeta, Table};
+use qdb_storage::{append_fixed_row, open_table, ColumnMeta, DatabaseLock, Table};
 use qdb_types::{Error, Scalar};
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
@@ -74,6 +74,8 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path) {
 }
 
 fn append_line(data_dir: &Path, line: &str) -> Result<(), Error> {
+    let _database_lock = DatabaseLock::exclusive(data_dir)?;
+    crate::crud::recover_server_state(data_dir)?;
     let separator = find_unescaped(line, ' ')
         .ok_or_else(|| Error::new("ILP line requires a measurement, fields, and timestamp"))?;
     let measurement_and_tags = &line[..separator];

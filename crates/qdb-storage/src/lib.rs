@@ -15,12 +15,21 @@
 
 mod bytes;
 mod column;
+mod create;
 mod meta;
 mod table;
 mod txn;
 mod writer;
 
+pub use create::{create_table, ColumnDefinition};
 pub use meta::{ColumnMeta, TableMeta};
 pub use table::{open_table, Table};
 pub use txn::TxnHeader;
-pub use writer::append_fixed_row;
+pub use writer::{
+    append_fixed_row, drop_table, replace_table_rows, replace_table_schema, DatabaseLock,
+};
+
+/// Resolves a pending native database-directory publication before server startup or use.
+pub fn recover_data_directory(data_dir: &std::path::Path) -> Result<(), qdb_types::Error> {
+    writer::recover_database_rewrite(data_dir)
+}

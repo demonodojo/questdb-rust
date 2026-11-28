@@ -116,7 +116,7 @@ pub fn parse_meta(bytes: &[u8]) -> Result<TableMeta, Error> {
         };
         raw.push((raw_type, tag, symbol_index));
     }
-    if timestamp_index < -1 || timestamp_index as usize >= column_count {
+    if timestamp_index != -1 && (timestamp_index < 0 || timestamp_index as usize >= column_count) {
         return Err(Error::new(format!(
             "_meta: timestamp index {timestamp_index} is outside 0..{column_count}"
         )));

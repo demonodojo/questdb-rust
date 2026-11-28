@@ -24,7 +24,7 @@ curl --get --data-urlencode 'query=SELECT id FROM sensors WHERE id > 1' \
   http://127.0.0.1:9000/exec
 ```
 
-El servidor atiende `/health` y consultas `GET /exec` en modo de solo lectura. Para habilitar consultas SQL por PostgreSQL Wire, pasa `--pg-bind 127.0.0.1:8812` (`psql` funciona sin TLS ni autenticación). El protocolo simple-query y un ciclo extendido Parse/Bind/Describe/Execute/Sync con parámetros textuales están implementados, con suspensión y reanudación de portals cuando Execute limita las filas. Para activar ILP/TCP, pasa `--ilp-bind 127.0.0.1:9009`. Ese primer corte requiere una tabla ya creada, timestamp explícito en nanosegundos y columnas fijas, STRING o VARCHAR compatibles. Admite tags SYMBOL nuevos y decodifica escapes en measurement, nombres y valores de tags, además de campos de texto entrecomillados; todavía no crea tablas. PostgreSQL Wire aún no implementa autenticación, TLS, parámetros/resultados binarios ni compatibilidad completa de tipos y errores.
+El servidor atiende `/health` y consultas `GET /exec` en modo de solo lectura. Para habilitar consultas SQL por PostgreSQL Wire, pasa `--pg-bind 127.0.0.1:8812` (`psql` funciona sin TLS ni autenticación). El protocolo simple-query y extended-query Parse/Bind/Describe/Execute/Sync están implementados, con parámetros textuales y los formatos binarios básicos, suspensión/reanudación de portals y recuperación tras error al recibir Sync. El CRUD transaccional comprobado para los ejemplos Seawater crea tablas `PARTITION BY NONE` nativas, inserta una o varias filas parametrizadas, soporta UPDATE/DELETE multi-fila (incluido `DELETE FROM tabla`), `RETURNING`, `DROP TABLE`, defaults escalares, NOT NULL, PK/UNIQUE/FK individuales y las consultas JSON concretas de `Query.all`, `pluck`, `with_many`, `with_one` y `Model` create/update/find/delete. `BEGIN`/`COMMIT`/`ROLLBACK` funcionan por conexión mediante staging y publicación recuperable de directorios nativos; la transacción copia la raíz `db`. No equivale a paridad completa con PostgreSQL/Seawater: faltan secuencias completas, constraints compuestas/CASCADE, gestión de nombres de constraint, operaciones de esquema restantes, catálogo PostgreSQL general y JSONB/subconsultas arbitrarias. Para activar ILP/TCP, pasa `--ilp-bind 127.0.0.1:9009`. ILP requiere una tabla ya creada, timestamp explícito en nanosegundos y columnas fijas, STRING o VARCHAR compatibles; admite tags SYMBOL nuevos y escapes en measurement, nombres, tags y campos de texto. PostgreSQL Wire aún no implementa autenticación, TLS, todos los OID/formats ni paridad completa de errores.
 
 Las fixtures de escritura permiten probar ILP sin tocar las fixtures de lectura:
 
@@ -43,6 +43,26 @@ printf 'tag_probe,site=north value=30i 1577836802000000000\n' | nc 127.0.0.1 900
 ```
 
 El servidor cierra cada conexión HTTP tras una solicitud y rechaza cabeceras truncadas (400) o mayores de 16 KiB (431).
+
+## Docker
+
+```bash
+docker build -t qdb-rust .
+docker run --rm -p 9000:9000 \
+  -v "$PWD/tests/fixtures/h1:/var/lib/qdb:ro" qdb-rust
+curl http://127.0.0.1:9000/health
+curl --get --data-urlencode 'query=SELECT id FROM sensors WHERE id > 1' \
+  http://127.0.0.1:9000/exec
+```
+
+La imagen compila en una etapa `rust:1.85-bookworm` y ejecuta el binario con usuario sin privilegios sobre `/var/lib/qdb`, que se declara como volumen. Sin datos montados y con la configuración por defecto responde `/health`; el modo CRUD puede crear tablas nativas si habilitas PostgreSQL Wire. Para habilitar PG Wire e ILP/TCP en una raíz persistente y escribible, pasa los argumentos completos del servidor:
+
+```bash
+docker run --rm -p 9000:9000 -p 8812:8812 -p 9009:9009 \
+  -v qdb-data:/var/lib/qdb qdb-rust \
+  serve --data-dir /var/lib/qdb --http-bind 0.0.0.0:9000 \
+  --pg-bind 0.0.0.0:8812 --ilp-bind 0.0.0.0:9009
+```
 
 Rust estable con `rustfmt` y `clippy`. No hace falta Java para los tests del port. Java 25 y el tarball `questdb-10.1.0-no-jre-bin` solo hacen falta para regenerar el fixture (`tools/generate_fixtures.sh`) o levantar el oráculo (`tools/run_reference.sh`).
 

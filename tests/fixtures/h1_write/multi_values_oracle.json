@@ -1,0 +1,1 @@
+{"query":"SELECT id, article_id, body FROM comments ORDER BY id","columns":[{"name":"id","type":"LONG"},{"name":"article_id","type":"LONG"},{"name":"body","type":"STRING"}],"timestamp":-1,"dataset":[[1,7,"uno"],[2,7,"dos, también"]],"count":2}

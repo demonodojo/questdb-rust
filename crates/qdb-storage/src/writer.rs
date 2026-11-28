@@ -9,13 +9,14 @@
 
 use crate::meta::ColumnMeta;
 use crate::table::locate_table;
-use crate::{open_table, Table};
+use crate::{create_table, open_table, ColumnDefinition, Table};
 use fs4::fs_std::FileExt;
 use qdb_platform::StdFs;
 use qdb_types::{Error, Scalar, PARTITION_BY_NONE};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const TX_BASE_OFFSET_VERSION: usize = 0;
 const TX_BASE_OFFSET_A: usize = 8;
@@ -30,6 +31,40 @@ const TX_OFFSET_TRANSIENT_ROW_COUNT: usize = 8;
 const TX_OFFSET_MAX_TIMESTAMP: usize = 32;
 const TX_OFFSET_MAP_WRITER_COUNT: usize = 128;
 const APPEND_INTENT_FILE: &str = ".qdb-rust-append.intent";
+
+/// Holds an operating-system lock on the data directory without creating a lock file.
+pub struct DatabaseLock {
+    _file: std::fs::File,
+}
+
+impl DatabaseLock {
+    pub fn exclusive(data_dir: &Path) -> Result<Self, Error> {
+        fs::create_dir_all(data_dir)
+            .map_err(|error| Error::new(format!("cannot create data directory: {error}")))?;
+        let file = std::fs::File::open(data_dir)
+            .map_err(|error| Error::new(format!("cannot open data directory: {error}")))?;
+        file.lock_exclusive()
+            .map_err(|error| Error::new(format!("cannot lock data directory: {error}")))?;
+        Ok(Self { _file: file })
+    }
+
+    pub fn shared(data_dir: &Path) -> Result<Self, Error> {
+        fs::create_dir_all(data_dir)
+            .map_err(|error| Error::new(format!("cannot create data directory: {error}")))?;
+        let file = std::fs::File::open(data_dir)
+            .map_err(|error| Error::new(format!("cannot open data directory: {error}")))?;
+        loop {
+            match FileExt::try_lock_shared(&file) {
+                Ok(true) => break,
+                Ok(false) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(error) => {
+                    return Err(Error::new(format!("cannot lock data directory: {error}")))
+                }
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppendStage {
@@ -47,6 +82,243 @@ enum AppendStage {
 /// itself has no writer open for this table.
 pub fn append_fixed_row(data_dir: &Path, table_name: &str, values: &[Scalar]) -> Result<(), Error> {
     append_fixed_row_with_hook(data_dir, table_name, values, |_| Ok(()))
+}
+
+/// Rebuilds a non-WAL, unpartitioned table from its committed rows and atomically publishes
+/// the replacement directory. All staged data remains in QuestDB's native table format.
+pub fn replace_table_rows(
+    data_dir: &Path,
+    table_name: &str,
+    rows: &[Vec<Scalar>],
+) -> Result<(), Error> {
+    let table = open_table(data_dir, table_name)?;
+    let definitions = table
+        .meta
+        .columns
+        .iter()
+        .map(|column| ColumnDefinition {
+            name: column.name.clone(),
+            type_tag: column.raw_type,
+        })
+        .collect::<Vec<_>>();
+    replace_table_schema(data_dir, table_name, &definitions, rows)
+}
+
+/// Rebuilds a supported native table with a replacement schema and committed rows.
+/// The table id and generated-id transaction floor are preserved during publication.
+pub fn replace_table_schema(
+    data_dir: &Path,
+    table_name: &str,
+    definitions: &[ColumnDefinition],
+    rows: &[Vec<Scalar>],
+) -> Result<(), Error> {
+    validate_rewrite_name(table_name)?;
+    recover_table_rewrite(data_dir, table_name)?;
+    let table = open_table(data_dir, table_name)?;
+    if table.meta.partition_by != PARTITION_BY_NONE || table.meta.wal_enabled {
+        return Err(Error::new(
+            "row rewrite currently requires a non-WAL PARTITION BY NONE table",
+        ));
+    }
+    if table.meta.timestamp_index != -1 {
+        return Err(Error::new(
+            "row rewrite currently requires a table without a designated timestamp",
+        ));
+    }
+    if definitions.is_empty() || rows.iter().any(|row| row.len() != definitions.len()) {
+        return Err(Error::new("rewritten row does not match the table schema"));
+    }
+    let table_dir = locate_table(&StdFs, data_dir, table_name)?;
+    let _lock = WriterLock::acquire(&table_dir)?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| Error::new(format!("system clock before Unix epoch: {error}")))?
+        .as_nanos();
+    let stage_name = "rewrite_stage";
+    let stage_root = data_dir.join(format!(".qdb-rust-stage-{}-{nonce}", std::process::id()));
+    let staged_result = (|| {
+        create_table(&stage_root, stage_name, definitions)?;
+        for row in rows {
+            append_fixed_row(&stage_root, stage_name, row)?;
+        }
+        let stage_dir = stage_root.join("db").join(stage_name);
+        let staged_table = open_table(&stage_root, stage_name)?;
+        let txn_floor =
+            table.txn.txn.checked_add(1).ok_or_else(|| {
+                Error::new("_txn transaction number overflow during table rewrite")
+            })?;
+        let txn_floor = rows.iter().fold(txn_floor, |floor, row| {
+            table
+                .meta
+                .columns
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case("id"))
+                .and_then(|index| row.get(index))
+                .and_then(|value| match value {
+                    Scalar::Long(value) => Some(*value),
+                    _ => None,
+                })
+                .map_or(floor, |id| floor.max(id))
+        });
+        let txn_floor = txn_floor.max(staged_table.txn.txn);
+        set_native_txn_version(&stage_dir, staged_table.txn.txn, txn_floor)?;
+        let stage_meta = stage_dir.join("_meta");
+        let mut meta = fs::read(&stage_meta)
+            .map_err(|error| Error::new(format!("cannot read staged _meta: {error}")))?;
+        meta[16..20].copy_from_slice(&table.meta.table_id.to_le_bytes());
+        fs::write(&stage_meta, meta)
+            .and_then(|_| std::fs::File::open(&stage_meta)?.sync_all())
+            .map_err(|error| Error::new(format!("cannot persist staged _meta: {error}")))?;
+        let mut name = Vec::new();
+        let units = table_name.encode_utf16().collect::<Vec<_>>();
+        name.extend_from_slice(&(units.len() as i32).to_le_bytes());
+        for unit in units {
+            name.extend_from_slice(&unit.to_le_bytes());
+        }
+        name.push(0);
+        let name_path = stage_dir.join("_name");
+        fs::write(&name_path, name)
+            .and_then(|_| std::fs::File::open(&name_path)?.sync_all())
+            .map_err(|error| Error::new(format!("cannot persist staged _name: {error}")))?;
+        sync_directory(&stage_dir)?;
+        Ok::<_, Error>(())
+    })();
+    if let Err(error) = staged_result {
+        let _ = fs::remove_dir_all(&stage_root);
+        return Err(error);
+    }
+    let db_dir = data_dir.join("db");
+    let target = db_dir.join(table_name);
+    let old = db_dir.join(format!(".{table_name}.qdb-old"));
+    let staged = stage_root.join("db").join(stage_name);
+    let new = db_dir.join(format!(".{table_name}.qdb-new"));
+    fs::rename(&staged, &new).map_err(|error| {
+        let _ = fs::remove_dir_all(&stage_root);
+        Error::new(format!("cannot stage native table replacement: {error}"))
+    })?;
+    fs::remove_dir_all(&stage_root)
+        .map_err(|error| Error::new(format!("cannot remove native staging root: {error}")))?;
+    sync_directory(&db_dir)?;
+    fs::rename(&target, &old)
+        .map_err(|error| Error::new(format!("cannot preserve previous native table: {error}")))?;
+    sync_directory(&db_dir)?;
+    if let Err(error) = fs::rename(&new, &target) {
+        let _ = fs::rename(&old, &target);
+        let _ = sync_directory(&db_dir);
+        return Err(Error::new(format!(
+            "cannot publish native table replacement: {error}"
+        )));
+    }
+    sync_directory(&db_dir)?;
+    fs::remove_dir_all(&old)
+        .map_err(|error| Error::new(format!("cannot remove superseded native table: {error}")))?;
+    sync_directory(&db_dir)
+}
+
+/// Drops a supported native table by atomically hiding its directory before cleanup.
+pub fn drop_table(data_dir: &Path, table_name: &str) -> Result<(), Error> {
+    validate_rewrite_name(table_name)?;
+    recover_database_rewrite(data_dir)?;
+    recover_table_rewrite(data_dir, table_name)?;
+    let table = open_table(data_dir, table_name)?;
+    if table.meta.partition_by != PARTITION_BY_NONE || table.meta.wal_enabled {
+        return Err(Error::new(
+            "DROP TABLE currently requires a non-WAL PARTITION BY NONE table",
+        ));
+    }
+    let table_dir = locate_table(&StdFs, data_dir, table_name)?;
+    let parent = table_dir
+        .parent()
+        .ok_or_else(|| Error::new("native table directory has no parent"))?;
+    let _lock = WriterLock::acquire(&table_dir)?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| Error::new(format!("system clock before Unix epoch: {error}")))?
+        .as_nanos();
+    let hidden = parent.join(format!(".{table_name}.qdb-rust-drop-{nonce}"));
+    fs::rename(&table_dir, &hidden)
+        .map_err(|error| Error::new(format!("cannot publish native table drop: {error}")))?;
+    sync_directory(parent)?;
+    fs::remove_dir_all(&hidden).map_err(|error| {
+        Error::new(format!("cannot remove dropped native table files: {error}"))
+    })?;
+    sync_directory(parent)
+}
+
+pub(crate) fn recover_table_rewrite(data_dir: &Path, table_name: &str) -> Result<(), Error> {
+    validate_rewrite_name(table_name)?;
+    let db_dir = data_dir.join("db");
+    let target = db_dir.join(table_name);
+    let old = db_dir.join(format!(".{table_name}.qdb-old"));
+    let new = db_dir.join(format!(".{table_name}.qdb-new"));
+    if !old.exists() {
+        if target.exists() && new.exists() {
+            fs::remove_dir_all(&new).map_err(|error| {
+                Error::new(format!(
+                    "cannot discard unpublished native table stage: {error}"
+                ))
+            })?;
+            return sync_directory(&db_dir);
+        }
+        return Ok(());
+    }
+    if target.exists() {
+        fs::remove_dir_all(&old).map_err(|error| {
+            Error::new(format!(
+                "cannot finish native table rewrite recovery: {error}"
+            ))
+        })?;
+    } else {
+        fs::rename(&old, &target).map_err(|error| {
+            Error::new(format!("cannot roll back native table rewrite: {error}"))
+        })?;
+    }
+    if new.exists() {
+        fs::remove_dir_all(&new)
+            .map_err(|error| Error::new(format!("cannot remove staged native table: {error}")))?;
+    }
+    sync_directory(&db_dir)
+}
+
+/// Completes or rolls back a database-directory publication interrupted between renames.
+pub(crate) fn recover_database_rewrite(data_dir: &Path) -> Result<(), Error> {
+    let database = data_dir.join("db");
+    let old = data_dir.join(".qdb-rust-db-old");
+    let new = data_dir.join(".qdb-rust-db-new");
+    if old.exists() {
+        if database.exists() {
+            fs::remove_dir_all(&old).map_err(|error| {
+                Error::new(format!("cannot finish database rewrite recovery: {error}"))
+            })?;
+        } else {
+            fs::rename(&old, &database).map_err(|error| {
+                Error::new(format!("cannot roll back database rewrite: {error}"))
+            })?;
+        }
+        if new.exists() {
+            fs::remove_dir_all(&new)
+                .map_err(|error| Error::new(format!("cannot remove staged database: {error}")))?;
+        }
+        return sync_directory(data_dir);
+    }
+    if database.exists() && new.exists() {
+        fs::remove_dir_all(&new)
+            .map_err(|error| Error::new(format!("cannot discard unpublished database: {error}")))?;
+        return sync_directory(data_dir);
+    }
+    Ok(())
+}
+
+fn validate_rewrite_name(table_name: &str) -> Result<(), Error> {
+    if table_name.is_empty()
+        || !table_name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        || !table_name.as_bytes()[0].is_ascii_lowercase() && !table_name.starts_with('_')
+    {
+        return Err(Error::new("invalid table name for native row rewrite"));
+    }
+    Ok(())
 }
 
 fn append_fixed_row_with_hook(
@@ -67,17 +339,22 @@ fn append_fixed_row_with_hook(
     validate_table(&table, values)?;
     let row = usize::try_from(table.txn.transient_row_count)
         .map_err(|_| Error::new("_txn: transient row count does not fit usize"))?;
-    let timestamp_index = usize::try_from(table.meta.timestamp_index)
-        .map_err(|_| Error::new("append requires a designated timestamp column"))?;
-    let timestamp = match values.get(timestamp_index) {
-        Some(Scalar::Timestamp(value)) => *value,
-        _ => return Err(Error::new("append requires a non-null TIMESTAMP value")),
+    let timestamp = if table.meta.timestamp_index >= 0 {
+        let timestamp_index = usize::try_from(table.meta.timestamp_index)
+            .map_err(|_| Error::new("invalid designated timestamp column"))?;
+        let timestamp = match values.get(timestamp_index) {
+            Some(Scalar::Timestamp(value)) => *value,
+            _ => return Err(Error::new("append requires a non-null TIMESTAMP value")),
+        };
+        if timestamp < table.txn.max_timestamp {
+            return Err(Error::new(
+                "cannot insert rows out of order to non-partitioned table",
+            ));
+        }
+        Some(timestamp)
+    } else {
+        None
     };
-    if timestamp < table.txn.max_timestamp {
-        return Err(Error::new(
-            "cannot insert rows out of order to non-partitioned table",
-        ));
-    }
 
     let encoded = table
         .meta
@@ -126,7 +403,13 @@ fn append_fixed_row_with_hook(
     let txn_path = table_dir.join("_txn");
     let txn_bytes = fs::read(&txn_path)
         .map_err(|error| Error::new(format!("cannot read {}: {error}", txn_path.display())))?;
-    publish_txn(&txn_path, &txn_bytes, &table, timestamp, &symbol_counts)?;
+    publish_txn(
+        &txn_path,
+        &txn_bytes,
+        &table,
+        timestamp.unwrap_or(table.txn.max_timestamp),
+        &symbol_counts,
+    )?;
     after_stage(AppendStage::Transaction)?;
     remove_append_intent(&table_dir)?;
     Ok(())
@@ -163,7 +446,7 @@ pub(crate) fn check_append_state(table_dir: &Path, current_version: i64) -> Resu
             "append recovery required: an append was interrupted before _txn publication; table writes are disabled",
         ));
     }
-    if base_version.checked_add(1) != Some(current_version) {
+    if current_version <= base_version {
         return Err(Error::new(
             "append recovery required: _txn does not match the pending append intent; table writes are disabled",
         ));
@@ -187,19 +470,23 @@ fn sync_directory(path: &Path) -> Result<(), Error> {
 }
 
 fn validate_table(table: &Table, values: &[Scalar]) -> Result<(), Error> {
-    if table.meta.partition_by != PARTITION_BY_NONE
-        || table.meta.wal_enabled
-        || table.txn.fixed_row_count != 0
-        || !matches!(
+    let valid_partition_layout = if table.meta.timestamp_index >= 0 {
+        matches!(
             table.txn.partitions.as_slice(),
             [partition] if partition.timestamp == 0
                 && partition.stored_row_count == 0
                 && partition.name_txn == -1
         )
-        || table.meta.timestamp_index < 0
+    } else {
+        table.txn.partitions.is_empty()
+    };
+    if table.meta.partition_by != PARTITION_BY_NONE
+        || table.meta.wal_enabled
+        || table.txn.fixed_row_count != 0
+        || !valid_partition_layout
     {
         return Err(Error::new(
-            "append currently requires a non-WAL PARTITION BY NONE table with a designated timestamp",
+            "append currently requires a non-WAL PARTITION BY NONE table with a supported empty partition layout",
         ));
     }
     if values.len() != table.meta.columns.len() {
@@ -807,6 +1094,111 @@ fn read_file_at(path: &Path, offset: usize, len: usize) -> Result<Vec<u8>, Error
     Ok(bytes)
 }
 
+fn set_native_txn_version(
+    table_dir: &Path,
+    current_version: i64,
+    target_version: i64,
+) -> Result<(), Error> {
+    if target_version < current_version {
+        return Err(Error::new("cannot decrease native _txn transaction number"));
+    }
+    if target_version == current_version {
+        return Ok(());
+    }
+    let path = table_dir.join("_txn");
+    let bytes = fs::read(&path)
+        .map_err(|error| Error::new(format!("cannot read {}: {error}", path.display())))?;
+    let version = i64_at(&bytes, TX_BASE_OFFSET_VERSION, "_txn version")?;
+    if version != current_version {
+        return Err(Error::new("staged _txn version changed before rewrite"));
+    }
+    let (source_base_at, source_symbols_at, source_partitions_at) = if version & 1 == 0 {
+        (
+            TX_BASE_OFFSET_A,
+            TX_BASE_OFFSET_SYMBOLS_SIZE_A,
+            TX_BASE_OFFSET_PARTITIONS_SIZE_A,
+        )
+    } else {
+        (
+            TX_BASE_OFFSET_B,
+            TX_BASE_OFFSET_SYMBOLS_SIZE_B,
+            TX_BASE_OFFSET_PARTITIONS_SIZE_B,
+        )
+    };
+    let (target_base_at, target_symbols_at, target_partitions_at) = if target_version & 1 == 0 {
+        (
+            TX_BASE_OFFSET_A,
+            TX_BASE_OFFSET_SYMBOLS_SIZE_A,
+            TX_BASE_OFFSET_PARTITIONS_SIZE_A,
+        )
+    } else {
+        (
+            TX_BASE_OFFSET_B,
+            TX_BASE_OFFSET_SYMBOLS_SIZE_B,
+            TX_BASE_OFFSET_PARTITIONS_SIZE_B,
+        )
+    };
+    let source_base = usize::try_from(i32_at(&bytes, source_base_at, "_txn source base")?)
+        .map_err(|_| Error::new("_txn: negative source record offset"))?;
+    let target_base = usize::try_from(i32_at(&bytes, target_base_at, "_txn target base")?)
+        .map_err(|_| Error::new("_txn: negative target record offset"))?;
+    let symbol_size = i32_at(&bytes, source_symbols_at, "_txn symbol section size")?;
+    let partition_size = i32_at(&bytes, source_partitions_at, "_txn partition section size")?;
+    if symbol_size < 0 || partition_size < 0 {
+        return Err(Error::new("_txn: negative section size during rewrite"));
+    }
+    if i32_at(&bytes, target_symbols_at, "_txn target symbol section size")? != symbol_size
+        || i32_at(
+            &bytes,
+            target_partitions_at,
+            "_txn target partition section size",
+        )? != partition_size
+    {
+        return Err(Error::new("_txn A/B section sizes disagree during rewrite"));
+    }
+    let record_size = TX_RECORD_FIXED_SIZE
+        .checked_add(symbol_size as usize)
+        .and_then(|size| size.checked_add(partition_size as usize))
+        .ok_or_else(|| Error::new("_txn transaction record size overflow"))?;
+    let source_end = source_base
+        .checked_add(record_size)
+        .ok_or_else(|| Error::new("_txn source record end overflow"))?;
+    let target_end = target_base
+        .checked_add(record_size)
+        .ok_or_else(|| Error::new("_txn target record end overflow"))?;
+    if source_end > bytes.len() || target_end > bytes.len() {
+        return Err(Error::new(
+            "_txn transaction record is truncated during rewrite",
+        ));
+    }
+    let mut record = bytes[source_base..source_end].to_vec();
+    write_i64(&mut record, TX_OFFSET_TXN, target_version)?;
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|error| Error::new(format!("cannot open {}: {error}", path.display())))?;
+    file.seek(SeekFrom::Start(target_base as u64))
+        .and_then(|_| file.write_all(&record))
+        .and_then(|_| file.sync_all())
+        .map_err(|error| {
+            Error::new(format!(
+                "cannot stage {} transaction: {error}",
+                path.display()
+            ))
+        })?;
+    file.seek(SeekFrom::Start(TX_BASE_OFFSET_VERSION as u64))
+        .and_then(|_| file.write_all(&target_version.to_le_bytes()))
+        .and_then(|_| file.sync_all())
+        .map_err(|error| {
+            Error::new(format!(
+                "cannot publish {} transaction: {error}",
+                path.display()
+            ))
+        })
+}
+
 fn publish_txn(
     path: &Path,
     bytes: &[u8],
@@ -862,9 +1254,12 @@ fn publish_txn(
         .len()
         .checked_mul(8)
         .ok_or_else(|| Error::new("_txn symbol section size overflow"))?;
-    if symbol_size < 0 || symbol_size as usize != expected_symbol_size || partition_size != 32 {
+    if symbol_size < 0
+        || symbol_size as usize != expected_symbol_size
+        || (partition_size != 0 && partition_size != 32)
+    {
         return Err(Error::new(
-            "append requires a valid symbol section and the NONE-table sentinel partition section in _txn",
+            "append requires a valid symbol section and NONE-table partition section in _txn",
         ));
     }
     let record_size = TX_RECORD_FIXED_SIZE
@@ -881,8 +1276,11 @@ fn publish_txn(
         return Err(Error::new("_txn transaction record is truncated"));
     }
 
+    let target_version = version
+        .checked_add(1)
+        .ok_or_else(|| Error::new("_txn transaction number overflow"))?;
     let mut record = bytes[active_base..active_end].to_vec();
-    write_i64(&mut record, TX_OFFSET_TXN, version + 1)?;
+    write_i64(&mut record, TX_OFFSET_TXN, target_version)?;
     write_i64(
         &mut record,
         TX_OFFSET_TRANSIENT_ROW_COUNT,
@@ -896,7 +1294,7 @@ fn publish_txn(
     let partition_size_offset = TX_OFFSET_MAP_WRITER_COUNT + 4 + expected_symbol_size;
     if i32_at(&record, TX_OFFSET_MAP_WRITER_COUNT, "_txn map writer count")?
         != expected_symbol_count
-        || i32_at(&record, partition_size_offset, "_txn partition size")? != 32
+        || i32_at(&record, partition_size_offset, "_txn partition size")? != partition_size
     {
         return Err(Error::new("append found an unexpected _txn record layout"));
     }
@@ -925,7 +1323,7 @@ fn publish_txn(
         .and_then(|_| file.sync_all())
         .map_err(|error| Error::new(format!("cannot write {}: {error}", path.display())))?;
     file.seek(SeekFrom::Start(TX_BASE_OFFSET_VERSION as u64))
-        .and_then(|_| file.write_all(&(version + 1).to_le_bytes()))
+        .and_then(|_| file.write_all(&target_version.to_le_bytes()))
         .and_then(|_| file.sync_all())
         .map_err(|error| Error::new(format!("cannot publish {}: {error}", path.display())))
 }
@@ -945,9 +1343,13 @@ fn encode_fixed_value(
     };
     let bytes = match (column.tag, value) {
         (TAG_BOOLEAN, Scalar::Boolean(value)) => vec![u8::from(*value)],
+        (TAG_BOOLEAN, Scalar::Null) => vec![0],
         (TAG_BYTE, Scalar::Byte(value)) => value.to_le_bytes().to_vec(),
+        (TAG_BYTE, Scalar::Null) => vec![0],
         (TAG_SHORT, Scalar::Short(value)) => value.to_le_bytes().to_vec(),
+        (TAG_SHORT, Scalar::Null) => vec![0; 2],
         (TAG_CHAR, Scalar::Char(value)) => value.to_le_bytes().to_vec(),
+        (TAG_CHAR, Scalar::Null) => vec![0; 2],
         (TAG_INT, Scalar::Int(value)) => value.to_le_bytes().to_vec(),
         (TAG_LONG, Scalar::Long(value)) => value.to_le_bytes().to_vec(),
         (TAG_SYMBOL, Scalar::Text(value)) => {
@@ -1049,14 +1451,8 @@ struct WriterLock {
 
 impl WriterLock {
     fn acquire(table_dir: &Path) -> Result<Self, Error> {
-        let path = table_dir.join(".qdb-rust-writer.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|error| Error::new(format!("cannot open Rust writer lock: {error}")))?;
+        let file = std::fs::File::open(table_dir)
+            .map_err(|error| Error::new(format!("cannot open native table directory: {error}")))?;
         match file.try_lock_exclusive() {
             Ok(true) => {}
             Ok(false) => return Err(Error::new("cannot acquire Rust writer lock: table is busy")),
@@ -1088,6 +1484,180 @@ mod tests {
         assert!(WriterLock::acquire(&table_dir).is_err());
         drop(first);
         WriterLock::acquire(&table_dir).unwrap();
+        cleanup_or_keep(root);
+    }
+
+    #[test]
+    fn database_lock_serializes_handles_without_creating_a_lock_file() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = scratch_copy("append_probe");
+        let lock = DatabaseLock::exclusive(&root).unwrap();
+        assert!(!root.join(".qdb-rust-database.lock").exists());
+
+        let other_root = root.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let _lock = DatabaseLock::exclusive(&other_root).unwrap();
+            acquired_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(acquired_rx
+            .recv_timeout(Duration::from_millis(100))
+            .is_err());
+        drop(lock);
+        acquired_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        waiter.join().unwrap();
+        assert!(!root.join(".qdb-rust-database.lock").exists());
+        cleanup_or_keep(root);
+    }
+
+    #[test]
+    fn native_schema_rewrite_adds_a_column_and_preserves_table_identity() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-schema-rewrite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        create_table(
+            &root,
+            "posts",
+            &[
+                ColumnDefinition {
+                    name: "id".into(),
+                    type_tag: qdb_types::TAG_LONG,
+                },
+                ColumnDefinition {
+                    name: "title".into(),
+                    type_tag: qdb_types::TAG_STRING,
+                },
+            ],
+        )
+        .unwrap();
+        append_fixed_row(
+            &root,
+            "posts",
+            &[Scalar::Long(7), Scalar::Text("native".into())],
+        )
+        .unwrap();
+        let before = open_table(&root, "posts").unwrap();
+        let definitions = vec![
+            ColumnDefinition {
+                name: "id".into(),
+                type_tag: qdb_types::TAG_LONG,
+            },
+            ColumnDefinition {
+                name: "title".into(),
+                type_tag: qdb_types::TAG_STRING,
+            },
+            ColumnDefinition {
+                name: "enabled".into(),
+                type_tag: qdb_types::TAG_BOOLEAN,
+            },
+        ];
+        replace_table_schema(
+            &root,
+            "posts",
+            &definitions,
+            &[vec![
+                Scalar::Long(7),
+                Scalar::Text("native".into()),
+                Scalar::Boolean(false),
+            ]],
+        )
+        .unwrap();
+
+        let after = open_table(&root, "posts").unwrap();
+        assert_eq!(after.meta.table_id, before.meta.table_id);
+        assert!(after.txn.txn > before.txn.txn);
+        assert_eq!(
+            after.columns,
+            vec![
+                vec![Scalar::Long(7)],
+                vec![Scalar::Text("native".into())],
+                vec![Scalar::Boolean(false)],
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_rewrite_recovery_rolls_back_or_finishes_directory_publish() {
+        let root = scratch_copy("append_probe");
+        let db = root.join("db");
+        let target = db.join("append_probe");
+        let old = db.join(".append_probe.qdb-old");
+        let new = db.join(".append_probe.qdb-new");
+
+        fs::rename(&target, &old).unwrap();
+        fs::create_dir(&new).unwrap();
+        let rolled_back = open_table(&root, "append_probe").unwrap();
+        assert_eq!(rolled_back.row_count(), 2);
+        assert!(!old.exists());
+        assert!(!new.exists());
+
+        fs::create_dir(&old).unwrap();
+        let committed = open_table(&root, "append_probe").unwrap();
+        assert_eq!(committed.row_count(), 2);
+        assert!(!old.exists());
+        cleanup_or_keep(root);
+    }
+
+    #[test]
+    fn database_publish_recovery_restores_old_or_finishes_commit() {
+        let stage_new_database = |root: &Path| {
+            let temporary = root.join("staged-test-root");
+            let new = root.join(".qdb-rust-db-new");
+            fs::create_dir(&temporary).unwrap();
+            fs::create_dir(temporary.join("db")).unwrap();
+            copy_tree(&root.join("db"), &temporary.join("db"));
+            append_fixed_row(
+                &temporary,
+                "append_probe",
+                &[Scalar::Timestamp(1_577_836_805_000_000), Scalar::Long(50)],
+            )
+            .unwrap();
+            fs::rename(temporary.join("db"), &new).unwrap();
+            fs::remove_dir(temporary).unwrap();
+            new
+        };
+
+        // A staged replacement without the old directory rename is discarded.
+        let root = scratch_copy("append_probe");
+        let new = stage_new_database(&root);
+        recover_database_rewrite(&root).unwrap();
+        let table = open_table(&root, "append_probe").unwrap();
+        assert_eq!(table.row_count(), 2);
+        assert!(!new.exists());
+        cleanup_or_keep(root);
+
+        // A crash after preserving the old database but before publishing the new one rolls back.
+        let root = scratch_copy("append_probe");
+        let database = root.join("db");
+        let old = root.join(".qdb-rust-db-old");
+        let new = stage_new_database(&root);
+        fs::rename(&database, &old).unwrap();
+        recover_database_rewrite(&root).unwrap();
+        let table = open_table(&root, "append_probe").unwrap();
+        assert_eq!(table.row_count(), 2);
+        assert!(!old.exists());
+        assert!(!new.exists());
+        cleanup_or_keep(root);
+
+        // A crash after publishing the new database but before deleting old finishes commit.
+        let root = scratch_copy("append_probe");
+        let database = root.join("db");
+        let old = root.join(".qdb-rust-db-old");
+        let new = stage_new_database(&root);
+        fs::rename(&database, &old).unwrap();
+        fs::rename(&new, &database).unwrap();
+        recover_database_rewrite(&root).unwrap();
+        let table = open_table(&root, "append_probe").unwrap();
+        assert_eq!(table.row_count(), 3);
+        assert_eq!(table.columns[1][2], Scalar::Long(50));
+        assert!(!old.exists());
         cleanup_or_keep(root);
     }
 
@@ -1144,6 +1714,54 @@ mod tests {
                 Scalar::Long(20),
                 Scalar::Long(30),
                 Scalar::Long(40)
+            ]
+        );
+        cleanup_or_keep(root);
+    }
+
+    #[test]
+    fn appends_native_null_sentinels_for_supported_fixed_width_types() {
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-null-sentinels-{id}"));
+        let columns = [
+            ("flag", qdb_types::TAG_BOOLEAN),
+            ("tiny", qdb_types::TAG_BYTE),
+            ("small", qdb_types::TAG_SHORT),
+            ("letter", qdb_types::TAG_CHAR),
+            ("number", qdb_types::TAG_INT),
+            ("wide", qdb_types::TAG_LONG),
+            ("day", qdb_types::TAG_DATE),
+            ("instant", qdb_types::TAG_TIMESTAMP),
+            ("ratio", qdb_types::TAG_FLOAT),
+            ("amount", qdb_types::TAG_DOUBLE),
+        ]
+        .into_iter()
+        .map(|(name, type_tag)| ColumnDefinition {
+            name: name.into(),
+            type_tag,
+        })
+        .collect::<Vec<_>>();
+        create_table(&root, "nulls", &columns).unwrap();
+        append_fixed_row(&root, "nulls", &vec![Scalar::Null; columns.len()]).unwrap();
+        let table = open_table(&root, "nulls").unwrap();
+        assert_eq!(
+            table.columns,
+            vec![
+                vec![Scalar::Boolean(false)],
+                vec![Scalar::Byte(0)],
+                vec![Scalar::Short(0)],
+                vec![Scalar::Char(0)],
+                vec![Scalar::Null],
+                vec![Scalar::Null],
+                vec![Scalar::Null],
+                vec![Scalar::Null],
+                vec![Scalar::Null],
+                vec![Scalar::Null],
             ]
         );
         cleanup_or_keep(root);

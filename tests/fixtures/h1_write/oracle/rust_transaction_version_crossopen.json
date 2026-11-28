@@ -1,0 +1,1 @@
+{"query":"SELECT version FROM schema_migrations","columns":[{"name":"version","type":"STRING"}],"timestamp":-1,"dataset":[["001"]],"count":1}

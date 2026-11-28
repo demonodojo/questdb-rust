@@ -1,0 +1,4730 @@
+//! Initial PostgreSQL DDL/INSERT path over QuestDB-native table files.
+
+use qdb_sql::{execute as execute_sql, QueryResult};
+use qdb_storage::{
+    append_fixed_row, create_table, drop_table, open_table, replace_table_rows,
+    replace_table_schema, ColumnDefinition, ColumnMeta, Table,
+};
+use qdb_types::{Error, Scalar, TAG_INT};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{RwLock, RwLockWriteGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TABLE_LOCK: RwLock<()> = RwLock::new(());
+const SCHEMA_DEFAULTS_TABLE: &str = "_qdb_rust_defaults";
+
+#[derive(Clone, Default)]
+struct SchemaOptions {
+    default_expr: Option<String>,
+    not_null: bool,
+    primary_key: bool,
+    unique: bool,
+    reference: Option<String>,
+}
+
+impl SchemaOptions {
+    fn is_empty(&self) -> bool {
+        self.default_expr.is_none()
+            && !self.not_null
+            && !self.primary_key
+            && !self.unique
+            && self.reference.is_none()
+    }
+}
+
+fn is_transaction_batch(statements: &[&str]) -> bool {
+    statements.len() >= 2
+        && is_transaction_begin(statements[0])
+        && (is_transaction_commit(statements[statements.len() - 1])
+            || is_transaction_rollback(statements[statements.len() - 1]))
+}
+
+fn is_transaction_begin(sql: &str) -> bool {
+    matches!(
+        sql.trim()
+            .trim_end_matches(';')
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "begin" | "begin transaction"
+    )
+}
+
+fn is_transaction_commit(sql: &str) -> bool {
+    matches!(
+        sql.trim()
+            .trim_end_matches(';')
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "commit" | "commit transaction"
+    )
+}
+
+fn is_transaction_rollback(sql: &str) -> bool {
+    matches!(
+        sql.trim()
+            .trim_end_matches(';')
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "rollback" | "rollback transaction"
+    )
+}
+
+fn execute_transaction_batch(data_dir: &Path, statements: &[&str]) -> Result<QueryResult, Error> {
+    let _guard = TABLE_LOCK
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _database_guard = qdb_storage::DatabaseLock::exclusive(data_dir)?;
+    recover_server_state(data_dir)?;
+    let rollback = is_transaction_rollback(statements[statements.len() - 1]);
+    if statements[1..statements.len() - 1]
+        .iter()
+        .any(|statement| is_transaction_control(statement))
+    {
+        return Err(Error::new("nested transaction controls are unsupported"));
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| Error::new(format!("system clock before Unix epoch: {error}")))?
+        .as_nanos();
+    let staging_root = data_dir.join(format!(
+        ".qdb-rust-txn-stage-{}-{nonce}",
+        std::process::id()
+    ));
+    let staging_db = staging_root.join("db");
+    fs::create_dir_all(&staging_root)
+        .map_err(|error| Error::new(format!("cannot create transaction staging root: {error}")))?;
+    let database = data_dir.join("db");
+    let staged = if database.exists() {
+        copy_native_tree(&database, &staging_db)
+    } else {
+        fs::create_dir_all(&staging_db)
+            .map_err(|error| Error::new(format!("cannot create staged database: {error}")))
+    };
+    if let Err(error) = staged {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+    let mut result = empty_result();
+    for statement in &statements[1..statements.len() - 1] {
+        match execute_one(&staging_root, statement) {
+            Ok(next) => result = next,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging_root);
+                return Err(error);
+            }
+        }
+    }
+    if rollback {
+        fs::remove_dir_all(&staging_root).map_err(|error| {
+            Error::new(format!("cannot discard rolled back transaction: {error}"))
+        })?;
+        return Ok(empty_result());
+    }
+
+    let stage_new = data_dir.join(".qdb-rust-db-new");
+    let old = data_dir.join(".qdb-rust-db-old");
+    if let Err(error) = sync_directory(&staging_root)
+        .and_then(|_| {
+            fs::create_dir_all(&database)
+                .map_err(|e| Error::new(format!("cannot prepare database publication: {e}")))
+        })
+        .and_then(|_| sync_directory(data_dir))
+        .and_then(|_| {
+            fs::rename(&staging_db, &stage_new)
+                .map_err(|e| Error::new(format!("cannot stage database publication: {e}")))
+        })
+        .and_then(|_| sync_directory(&staging_root))
+        .and_then(|_| sync_directory(data_dir))
+    {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+    let _ = fs::remove_dir_all(&staging_root);
+    if let Err(error) = fs::rename(&database, &old)
+        .map_err(|e| Error::new(format!("cannot preserve committed database: {e}")))
+        .and_then(|_| sync_directory(data_dir))
+    {
+        let _ = recover_server_state(data_dir);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&stage_new, &database)
+        .map_err(|e| Error::new(format!("cannot publish transaction database: {e}")))
+        .and_then(|_| sync_directory(data_dir))
+    {
+        let _ = recover_server_state(data_dir);
+        return Err(error);
+    }
+    fs::remove_dir_all(&old).map_err(|error| {
+        Error::new(format!("cannot remove previous database snapshot: {error}"))
+    })?;
+    sync_directory(data_dir)?;
+    Ok(result)
+}
+
+fn execute_unlocked(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    let mut result = empty_result();
+    for statement in split_statements(sql)? {
+        result = execute_one(data_dir, statement)?;
+    }
+    Ok(result)
+}
+
+fn execute_select(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    let normalized = normalize_quoted_identifiers(sql)?;
+    if let Some(from_at) = select_one_from_position(&normalized) {
+        let scan_sql = format!("SELECT * {}", &normalized[from_at..]);
+        let mut result = execute_sql(data_dir, &scan_sql)?;
+        result.columns = vec!["1".to_string()];
+        result.column_types = vec![TAG_INT];
+        result.timestamp_index = -1;
+        result.rows = result.rows.iter().map(|_| vec![Scalar::Int(1)]).collect();
+        return Ok(result);
+    }
+    execute_sql(data_dir, &normalized)
+}
+
+fn select_one_from_position(sql: &str) -> Option<usize> {
+    sql.get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("select"))?;
+    let from_at = find_keyword_outside(sql, 6, "from")?;
+    (sql[6..from_at].trim() == "1").then_some(from_at)
+}
+
+fn normalize_quoted_identifiers(sql: &str) -> Result<String, Error> {
+    let bytes = sql.as_bytes();
+    let mut normalized = String::with_capacity(sql.len());
+    let mut index = 0;
+    let mut in_string = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' => {
+                normalized.push('\'');
+                if in_string && bytes.get(index + 1) == Some(&b'\'') {
+                    normalized.push('\'');
+                    index += 2;
+                    continue;
+                }
+                in_string = !in_string;
+                index += 1;
+            }
+            b'"' if !in_string => {
+                index += 1;
+                let mut identifier = String::new();
+                let mut closed = false;
+                while index < bytes.len() {
+                    if bytes[index] == b'"' {
+                        if bytes.get(index + 1) == Some(&b'"') {
+                            identifier.push('"');
+                            index += 2;
+                        } else {
+                            index += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        let ch = sql[index..]
+                            .chars()
+                            .next()
+                            .ok_or_else(|| Error::new("invalid quoted identifier"))?;
+                        identifier.push(ch);
+                        index += ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    return Err(Error::new("unterminated quoted identifier"));
+                }
+                let mut chars = identifier.chars();
+                let first = chars.next();
+                if !first.is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                    || chars.any(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+                {
+                    return Err(Error::new(
+                        "quoted SQL identifiers must use ASCII letters, digits, and underscores",
+                    ));
+                }
+                normalized.push_str(&identifier.to_ascii_lowercase());
+            }
+            _ => {
+                let ch = sql[index..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| Error::new("invalid SQL text"))?;
+                normalized.push(ch);
+                index += ch.len_utf8();
+            }
+        }
+    }
+    let leading = normalized.len() - normalized.trim_start().len();
+    let lower = normalized[leading..].to_ascii_lowercase();
+    if lower.starts_with("select t.* from ") {
+        let star = leading + "select ".len();
+        normalized.replace_range(star..star + "t.*".len(), "*");
+    }
+    Ok(normalize_limit_offset(&normalized))
+}
+
+fn normalize_limit_offset(sql: &str) -> String {
+    let Some(limit_at) = find_keyword_outside(sql, 0, "limit") else {
+        return sql.to_string();
+    };
+    let Some(offset_at) = find_keyword_outside(sql, limit_at + "limit".len(), "offset") else {
+        return sql.to_string();
+    };
+    let Ok(limit) = sql[limit_at + "limit".len()..offset_at]
+        .trim()
+        .parse::<i64>()
+    else {
+        return sql.to_string();
+    };
+    let suffix = sql[offset_at + "offset".len()..].trim();
+    let has_semicolon = suffix.ends_with(';');
+    let offset = suffix.trim_end_matches(';').trim().parse::<i64>();
+    let Ok(offset) = offset else {
+        return sql.to_string();
+    };
+    if limit < 0 || offset < 0 {
+        return sql.to_string();
+    }
+    let Some(end) = offset.checked_add(limit) else {
+        return sql.to_string();
+    };
+    format!(
+        "{} LIMIT {offset}, {end}{}",
+        sql[..limit_at].trim_end(),
+        if has_semicolon { ";" } else { "" }
+    )
+}
+
+fn copy_native_tree(source: &Path, target: &Path) -> Result<(), Error> {
+    fs::create_dir_all(target)
+        .map_err(|error| Error::new(format!("cannot create native staging directory: {error}")))?;
+    for entry in fs::read_dir(source)
+        .map_err(|error| Error::new(format!("cannot read native database directory: {error}")))?
+    {
+        let entry = entry
+            .map_err(|error| Error::new(format!("cannot read native database entry: {error}")))?;
+        let file_type = entry.file_type().map_err(|error| {
+            Error::new(format!("cannot inspect native database entry: {error}"))
+        })?;
+        let destination = target.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_native_tree(&entry.path(), &destination)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), &destination)
+                .and_then(|_| fs::File::open(&destination)?.sync_all())
+                .map_err(|error| {
+                    Error::new(format!("cannot copy native database file: {error}"))
+                })?;
+        } else {
+            return Err(Error::new(
+                "transaction snapshot refuses non-regular database entries",
+            ));
+        }
+    }
+    sync_directory(target)
+}
+
+fn sync_directory(path: &Path) -> Result<(), Error> {
+    fs::File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| Error::new(format!("cannot sync {}: {error}", path.display())))
+}
+
+pub(crate) fn recover_server_state(data_dir: &Path) -> Result<(), Error> {
+    qdb_storage::recover_data_directory(data_dir)?;
+    let mut removed_staging = false;
+    for entry in fs::read_dir(data_dir)
+        .map_err(|error| Error::new(format!("cannot scan data directory: {error}")))?
+    {
+        let entry =
+            entry.map_err(|error| Error::new(format!("cannot inspect data directory: {error}")))?;
+        if entry
+            .file_type()
+            .map_err(|error| Error::new(format!("cannot inspect data directory entry: {error}")))?
+            .is_dir()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".qdb-rust-txn-stage-")
+        {
+            fs::remove_dir_all(entry.path()).map_err(|error| {
+                Error::new(format!(
+                    "cannot remove abandoned transaction snapshot: {error}"
+                ))
+            })?;
+            removed_staging = true;
+        }
+    }
+    if removed_staging {
+        sync_directory(data_dir)?;
+    }
+    Ok(())
+}
+
+fn create_staging_database(data_dir: &Path) -> Result<PathBuf, Error> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| Error::new(format!("system clock before Unix epoch: {error}")))?
+        .as_nanos();
+    let staging_root = data_dir.join(format!(
+        ".qdb-rust-txn-stage-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&staging_root)
+        .map_err(|error| Error::new(format!("cannot create transaction staging root: {error}")))?;
+    let database = data_dir.join("db");
+    let staging_db = staging_root.join("db");
+    let result = if database.exists() {
+        copy_native_tree(&database, &staging_db)
+    } else {
+        fs::create_dir_all(&staging_db)
+            .map_err(|error| Error::new(format!("cannot create staged database: {error}")))
+    };
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+    Ok(staging_root)
+}
+
+fn publish_staged_database(data_dir: &Path, staging_root: &Path) -> Result<(), Error> {
+    let database = data_dir.join("db");
+    let stage_db = staging_root.join("db");
+    let stage_new = data_dir.join(".qdb-rust-db-new");
+    let old = data_dir.join(".qdb-rust-db-old");
+    if let Err(error) = sync_directory(staging_root)
+        .and_then(|_| {
+            fs::create_dir_all(&database)
+                .map_err(|e| Error::new(format!("cannot prepare database publication: {e}")))
+        })
+        .and_then(|_| sync_directory(data_dir))
+        .and_then(|_| {
+            fs::rename(&stage_db, &stage_new)
+                .map_err(|e| Error::new(format!("cannot stage database publication: {e}")))
+        })
+        .and_then(|_| sync_directory(staging_root))
+        .and_then(|_| sync_directory(data_dir))
+    {
+        let _ = fs::remove_dir_all(staging_root);
+        return Err(error);
+    }
+    fs::remove_dir_all(staging_root)
+        .map_err(|error| Error::new(format!("cannot remove transaction staging root: {error}")))?;
+    if let Err(error) = fs::rename(&database, &old)
+        .map_err(|e| Error::new(format!("cannot preserve committed database: {e}")))
+        .and_then(|_| sync_directory(data_dir))
+    {
+        let _ = qdb_storage::recover_data_directory(data_dir);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&stage_new, &database)
+        .map_err(|e| Error::new(format!("cannot publish transaction database: {e}")))
+        .and_then(|_| sync_directory(data_dir))
+    {
+        let _ = qdb_storage::recover_data_directory(data_dir);
+        return Err(error);
+    }
+    fs::remove_dir_all(&old).map_err(|error| {
+        Error::new(format!("cannot remove previous database snapshot: {error}"))
+    })?;
+    sync_directory(data_dir)
+}
+
+pub struct Session {
+    transaction_root: Option<PathBuf>,
+    transaction_lock: Option<RwLockWriteGuard<'static, ()>>,
+    database_lock: Option<qdb_storage::DatabaseLock>,
+    failed: bool,
+}
+
+impl Session {
+    pub fn new() -> Self {
+        Self {
+            transaction_root: None,
+            transaction_lock: None,
+            database_lock: None,
+            failed: false,
+        }
+    }
+
+    pub fn status(&self) -> u8 {
+        if self.transaction_root.is_some() {
+            if self.failed {
+                b'E'
+            } else {
+                b'T'
+            }
+        } else {
+            b'I'
+        }
+    }
+
+    pub fn fail_transaction(&mut self) {
+        if self.transaction_root.is_some() {
+            self.failed = true;
+        }
+    }
+
+    pub fn execute(&mut self, data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+        let statements = split_statements(sql)?;
+        if statements.is_empty() {
+            return Ok(empty_result());
+        }
+        if self.transaction_root.is_none() && is_transaction_batch(&statements) {
+            return execute_transaction_batch(data_dir, &statements);
+        }
+        if self.transaction_root.is_none() && is_transaction_begin(statements[0]) {
+            let guard = TABLE_LOCK
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let database_guard = qdb_storage::DatabaseLock::exclusive(data_dir)?;
+            recover_server_state(data_dir)?;
+            let root = create_staging_database(data_dir)?;
+            self.transaction_root = Some(root);
+            self.transaction_lock = Some(guard);
+            self.database_lock = Some(database_guard);
+            self.failed = false;
+            if statements.len() == 1 {
+                return Ok(empty_result());
+            }
+            let stage_root = self.transaction_root.as_ref().unwrap();
+            let mut result = empty_result();
+            for statement in &statements[1..] {
+                if is_transaction_control(statement) {
+                    self.failed = true;
+                    return Err(Error::new(
+                        "transaction controls must be sent as separate commands",
+                    ));
+                }
+                match execute_one(stage_root, statement) {
+                    Ok(next) => result = next,
+                    Err(error) => {
+                        self.failed = true;
+                        return Err(error);
+                    }
+                }
+            }
+            return Ok(result);
+        }
+        if self.transaction_root.is_none() {
+            return execute(data_dir, sql);
+        }
+        if statements.len() == 1 && is_transaction_rollback(statements[0]) {
+            self.discard_transaction()?;
+            return Ok(empty_result());
+        }
+        if statements.len() == 1 && is_transaction_commit(statements[0]) {
+            if self.failed {
+                self.discard_transaction()?;
+                return Err(Error::new(
+                    "current transaction is aborted and was rolled back",
+                ));
+            }
+            let root = self.transaction_root.take().unwrap();
+            let result = publish_staged_database(data_dir, &root);
+            self.database_lock.take();
+            self.transaction_lock.take();
+            self.failed = false;
+            return result.map(|()| empty_result());
+        }
+        if self.failed {
+            return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
+        }
+        if statements
+            .iter()
+            .any(|statement| is_transaction_control(statement))
+        {
+            self.failed = true;
+            return Err(Error::new(
+                "transaction controls must be sent as separate commands",
+            ));
+        }
+        let root = self.transaction_root.as_ref().unwrap();
+        match execute_unlocked(root, sql) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    pub fn describe(&mut self, data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+        if self.failed {
+            return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
+        }
+        if let Some(root) = &self.transaction_root {
+            match describe_unlocked(root, sql) {
+                Ok(result) => Ok(result),
+                Err(error) => {
+                    self.failed = true;
+                    Err(error)
+                }
+            }
+        } else {
+            describe(data_dir, sql)
+        }
+    }
+
+    fn discard_transaction(&mut self) -> Result<(), Error> {
+        let cleanup = self
+            .transaction_root
+            .take()
+            .map(fs::remove_dir_all)
+            .transpose()
+            .map_err(|error| Error::new(format!("cannot discard transaction snapshot: {error}")));
+        self.transaction_lock.take();
+        self.database_lock.take();
+        self.failed = false;
+        cleanup.map(|_| ())
+    }
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(root) = self.transaction_root.take() {
+            let _ = fs::remove_dir_all(root);
+        }
+        self.transaction_lock.take();
+    }
+}
+
+pub fn execute(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    let statements = split_statements(sql)?;
+    if statements.is_empty() {
+        return Ok(empty_result());
+    }
+    if is_transaction_batch(&statements) {
+        return execute_transaction_batch(data_dir, &statements);
+    }
+    {
+        let _guard = TABLE_LOCK
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _database_guard = qdb_storage::DatabaseLock::exclusive(data_dir)?;
+        recover_server_state(data_dir)?;
+    }
+    let mut result = empty_result();
+    for statement in statements {
+        let mutating = is_create(statement)
+            || is_alter(statement)
+            || is_insert(statement)
+            || is_update(statement)
+            || is_delete(statement)
+            || is_drop(statement)
+            || is_json_returning_wrapper(statement)
+            || is_transaction_control(statement);
+        let _write_guard = if mutating {
+            Some(
+                TABLE_LOCK
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            )
+        } else {
+            None
+        };
+        let _read_guard = if !mutating {
+            Some(
+                TABLE_LOCK
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            )
+        } else {
+            None
+        };
+        let _database_guard = if mutating {
+            Some(qdb_storage::DatabaseLock::exclusive(data_dir)?)
+        } else {
+            None
+        };
+        let _database_read_guard = if !mutating {
+            Some(qdb_storage::DatabaseLock::shared(data_dir)?)
+        } else {
+            None
+        };
+        result = execute_one(data_dir, statement)?;
+    }
+    Ok(result)
+}
+
+pub fn describe(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    {
+        let _guard = TABLE_LOCK
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _database_guard = qdb_storage::DatabaseLock::exclusive(data_dir)?;
+        recover_server_state(data_dir)?;
+    }
+    let _guard = TABLE_LOCK
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _database_guard = qdb_storage::DatabaseLock::shared(data_dir)?;
+    describe_unlocked(data_dir, sql)
+}
+
+fn describe_unlocked(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    if is_schema_columns_query(sql) {
+        let mut result = schema_columns(data_dir, sql)?;
+        result.rows.clear();
+        return Ok(result);
+    }
+    if is_json_returning_wrapper(sql) || is_json_select_wrapper(sql) {
+        return Ok(QueryResult {
+            columns: vec![if is_json_pluck_wrapper(sql) {
+                "coalesce".into()
+            } else {
+                "to_jsonb".into()
+            }],
+            column_types: vec![qdb_types::TAG_STRING],
+            timestamp_index: -1,
+            rows: Vec::new(),
+        });
+    }
+    if is_create(sql) || is_transaction_control(sql) {
+        return Ok(empty_result());
+    }
+    if is_alter(sql) {
+        return Ok(empty_result());
+    }
+    if is_drop(sql) {
+        return Ok(empty_result());
+    }
+    if is_insert(sql) {
+        return describe_insert(data_dir, sql);
+    }
+    if is_update(sql) || is_delete(sql) {
+        let parsed = parse_mutation(sql)?;
+        return describe_returning(data_dir, &parsed.table_name, parsed.returning.as_deref());
+    }
+    execute_select(data_dir, sql)
+}
+
+fn execute_one(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    let sql = sql.trim();
+    if sql.is_empty() || is_transaction_control(sql) {
+        return Ok(empty_result());
+    }
+    if is_create(sql) {
+        return execute_create(data_dir, sql);
+    }
+    if is_alter(sql) {
+        return execute_alter(data_dir, sql);
+    }
+    if is_drop(sql) {
+        return execute_drop(data_dir, sql);
+    }
+    if is_schema_columns_query(sql) {
+        return schema_columns(data_dir, sql);
+    }
+    if is_json_insert_wrapper(sql) {
+        let insert = json_wrapper_insert(sql)?;
+        let result = execute_insert(data_dir, insert)?;
+        return Ok(QueryResult {
+            columns: vec!["to_jsonb".into()],
+            column_types: vec![qdb_types::TAG_STRING],
+            timestamp_index: -1,
+            rows: result
+                .rows
+                .iter()
+                .map(|row| vec![Scalar::Text(row_json(&result.columns, row))])
+                .collect(),
+        });
+    }
+    if is_json_mutation_wrapper(sql) {
+        let inner = json_wrapper_mutation(sql)?;
+        let result = execute_mutation(data_dir, inner)?;
+        let Some(row) = result.rows.first() else {
+            return Ok(QueryResult {
+                columns: vec!["to_jsonb".into()],
+                column_types: vec![qdb_types::TAG_STRING],
+                timestamp_index: -1,
+                rows: Vec::new(),
+            });
+        };
+        return Ok(QueryResult {
+            columns: vec!["to_jsonb".into()],
+            column_types: vec![qdb_types::TAG_STRING],
+            timestamp_index: -1,
+            rows: vec![vec![Scalar::Text(row_json(&result.columns, row))]],
+        });
+    }
+    if is_json_select_wrapper(sql) {
+        if is_json_pluck_wrapper(sql) {
+            return execute_json_pluck(data_dir, sql);
+        }
+        let (inner, aggregate) = json_select_inner(sql)?;
+        let lower_inner = inner.to_ascii_lowercase();
+        if lower_inner.trim_start().starts_with("select t.*,")
+            && lower_inner.contains("jsonb_agg(c)")
+        {
+            let Some(text) = execute_json_with_many(data_dir, inner, aggregate)? else {
+                return Ok(empty_result());
+            };
+            return Ok(QueryResult {
+                columns: vec!["to_jsonb".into()],
+                column_types: vec![qdb_types::TAG_STRING],
+                timestamp_index: -1,
+                rows: vec![vec![Scalar::Text(text)]],
+            });
+        }
+        if lower_inner.trim_start().starts_with("select t.*,")
+            && lower_inner.contains("select to_jsonb(p)")
+        {
+            let Some(text) = execute_json_with_one(data_dir, inner, aggregate)? else {
+                return Ok(empty_result());
+            };
+            return Ok(QueryResult {
+                columns: vec!["to_jsonb".into()],
+                column_types: vec![qdb_types::TAG_STRING],
+                timestamp_index: -1,
+                rows: vec![vec![Scalar::Text(text)]],
+            });
+        }
+        let selected = execute_unlocked(data_dir, inner)?;
+        let text = if aggregate {
+            let rows = selected
+                .rows
+                .iter()
+                .map(|row| row_json(&selected.columns, row))
+                .collect::<Vec<_>>();
+            format!("[{}]", rows.join(","))
+        } else {
+            match selected.rows.first() {
+                Some(row) => row_json(&selected.columns, row),
+                None => return Ok(empty_result()),
+            }
+        };
+        return Ok(QueryResult {
+            columns: vec!["to_jsonb".into()],
+            column_types: vec![qdb_types::TAG_STRING],
+            timestamp_index: -1,
+            rows: vec![vec![Scalar::Text(text)]],
+        });
+    }
+    if is_insert(sql) {
+        return execute_insert(data_dir, sql);
+    }
+    if is_update(sql) || is_delete(sql) {
+        return execute_mutation(data_dir, sql);
+    }
+    execute_select(data_dir, sql)
+}
+
+fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    let lower = sql.to_ascii_lowercase();
+    let mut at = skip_keyword(&lower, 0, "create")?;
+    at = skip_keyword(&lower, at, "table")?;
+    let if_not_exists = lower[at..].starts_with("if not exists");
+    if if_not_exists {
+        at += "if not exists".len();
+    }
+    at = skip_space(sql, at);
+    let (name, name_end) = read_identifier(sql, at)?;
+    let table_name = name.to_ascii_lowercase();
+    if table_name == SCHEMA_DEFAULTS_TABLE {
+        return Err(Error::new(
+            "table name is reserved for native schema defaults",
+        ));
+    }
+    let open = skip_space(sql, name_end);
+    if sql.as_bytes().get(open) != Some(&b'(') {
+        return Err(Error::new("CREATE TABLE requires a column list"));
+    }
+    let (body, end) = parenthesized(sql, open)?;
+    if !sql[end..].trim().is_empty() {
+        return Err(Error::new("unsupported CREATE TABLE clause"));
+    }
+    let mut columns = Vec::new();
+    let mut schema_options = Vec::new();
+    let mut primary_key_columns = Vec::new();
+    let mut unique_columns = Vec::new();
+    let mut foreign_keys = Vec::new();
+    for definition in split_top_level(body, b',')? {
+        let definition = definition.trim();
+        let lower_definition = definition.to_ascii_lowercase();
+        if lower_definition.starts_with("primary ")
+            || lower_definition.starts_with("unique ")
+            || lower_definition.starts_with("foreign ")
+            || lower_definition.starts_with("constraint ")
+        {
+            if let Some(column) = single_constraint_column(definition, "primary key")? {
+                primary_key_columns.push(column.to_ascii_lowercase());
+            }
+            if let Some(column) = single_constraint_column(definition, "unique")? {
+                unique_columns.push(column.to_ascii_lowercase());
+            }
+            if let Some(column) = single_constraint_column(definition, "foreign key")? {
+                let reference = parse_references_clause(definition)?
+                    .ok_or_else(|| Error::new("FOREIGN KEY requires REFERENCES"))?;
+                foreign_keys.push((column.to_ascii_lowercase(), reference));
+            }
+            continue;
+        }
+        let (column_name, column_end) = read_identifier(definition, 0)?;
+        let type_start = skip_space(definition, column_end);
+        let type_end = definition[type_start..]
+            .find(|ch: char| ch.is_whitespace() || ch == '(')
+            .map_or(definition.len(), |relative| type_start + relative);
+        let type_name = definition[type_start..type_end].to_ascii_lowercase();
+        let type_tag = postgres_type_tag(&type_name)?;
+        let default_expr = if let Some(default_at) = find_keyword_outside(definition, 0, "default")
+        {
+            let value_start = skip_space(definition, default_at + "default".len());
+            let value_end = ["not null", "unique", "primary key", "references", "check"]
+                .iter()
+                .filter_map(|keyword| find_keyword_outside(&definition[value_start..], 0, keyword))
+                .map(|offset| value_start + offset)
+                .min()
+                .unwrap_or(definition.len());
+            let expression = definition[value_start..value_end].trim();
+            if expression.is_empty() {
+                return Err(Error::new(
+                    "DEFAULT requires a supported literal expression",
+                ));
+            }
+            parse_literal(expression)?;
+            Some(expression.to_string())
+        } else {
+            None
+        };
+        let primary_key = find_keyword_outside(definition, 0, "primary key").is_some();
+        let unique = find_keyword_outside(definition, 0, "unique").is_some();
+        let reference = parse_references_clause(definition)?;
+        let not_null = find_keyword_outside(definition, 0, "not null").is_some();
+        schema_options.push(SchemaOptions {
+            default_expr,
+            not_null: not_null || primary_key,
+            primary_key,
+            unique: unique || primary_key,
+            reference,
+        });
+        columns.push(ColumnDefinition {
+            name: column_name.to_ascii_lowercase(),
+            type_tag,
+        });
+    }
+    for name in unique_columns {
+        let index = columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(&name))
+            .ok_or_else(|| Error::new(format!("UNIQUE column `{name}` does not exist")))?;
+        schema_options[index].unique = true;
+    }
+    for name in primary_key_columns {
+        let index = columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(&name))
+            .ok_or_else(|| Error::new(format!("PRIMARY KEY column `{name}` does not exist")))?;
+        schema_options[index].not_null = true;
+        schema_options[index].primary_key = true;
+    }
+    for (name, reference) in foreign_keys {
+        let index = columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(&name))
+            .ok_or_else(|| Error::new(format!("FOREIGN KEY column `{name}` does not exist")))?;
+        schema_options[index].reference = Some(reference);
+    }
+    for index in 0..schema_options.len() {
+        if let Some(reference) = schema_options[index].reference.clone() {
+            let (parent_name, parent_column) = reference
+                .split_once('.')
+                .ok_or_else(|| Error::new("invalid native foreign-key reference"))?;
+            let normalized_reference = if parent_name == table_name {
+                let parent_index = if parent_column == "*" {
+                    schema_options
+                        .iter()
+                        .position(|candidate| candidate.primary_key)
+                        .ok_or_else(|| {
+                            Error::new(
+                                "REFERENCES without a column requires a single-column PRIMARY KEY",
+                            )
+                        })?
+                } else {
+                    columns
+                        .iter()
+                        .position(|candidate| candidate.name == parent_column)
+                        .ok_or_else(|| {
+                            Error::new(format!(
+                                "referenced column `{parent_column}` does not exist"
+                            ))
+                        })?
+                };
+                if !schema_options[parent_index].unique && !schema_options[parent_index].primary_key
+                {
+                    return Err(Error::new(
+                        "referenced column must have a single-column UNIQUE or PRIMARY KEY constraint",
+                    ));
+                }
+                if columns[parent_index].type_tag != columns[index].type_tag {
+                    return Err(Error::new(
+                        "foreign-key columns must have the same QuestDB type",
+                    ));
+                }
+                format!("{}.{}", table_name, columns[parent_index].name)
+            } else {
+                validate_reference_target(data_dir, &reference, columns[index].type_tag)?
+            };
+            schema_options[index].reference = Some(normalized_reference);
+        }
+    }
+    let metadata = columns
+        .iter()
+        .zip(schema_options)
+        .filter(|(_, options)| !options.is_empty())
+        .map(|(column, options)| (column.name.clone(), options))
+        .collect::<Vec<_>>();
+    if !metadata.is_empty() {
+        if if_not_exists && open_table(data_dir, &table_name).is_ok() {
+            return Ok(empty_result());
+        }
+        let staging_root = create_staging_database(data_dir)?;
+        let staged_result = create_table(&staging_root, &table_name, &columns)
+            .and_then(|()| persist_schema_options(&staging_root, &table_name, &metadata));
+        if let Err(error) = staged_result {
+            let _ = fs::remove_dir_all(&staging_root);
+            return Err(error);
+        }
+        publish_staged_database(data_dir, &staging_root)?;
+        return Ok(empty_result());
+    }
+    match create_table(data_dir, &table_name, &columns) {
+        Ok(()) => Ok(empty_result()),
+        Err(error) if if_not_exists && open_table(data_dir, &table_name).is_ok() => {
+            let _ = error;
+            Ok(empty_result())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn execute_alter(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let mut at = skip_keyword(&lower, 0, "alter")?;
+    at = skip_keyword(&lower, at, "table")?;
+    at = skip_space(trimmed, at);
+    let (table_name, table_end) = read_identifier(trimmed, at)?;
+    let table_name = table_name.to_ascii_lowercase();
+    at = skip_keyword(&lower, table_end, "add")?;
+    at = skip_space(trimmed, at);
+    if lower[at..].starts_with("constraint")
+        && lower[at + "constraint".len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
+    {
+        return execute_alter_add_constraint(data_dir, &table_name, &trimmed[at..]);
+    }
+    if lower[at..].starts_with("column")
+        && lower[at + "column".len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
+    {
+        at += "column".len();
+    }
+    at = skip_space(trimmed, at);
+    let if_not_exists = lower[at..].starts_with("if not exists");
+    if if_not_exists {
+        at += "if not exists".len();
+    }
+    let definition = trimmed[skip_space(trimmed, at)..].trim();
+    if definition.is_empty() {
+        return Err(Error::new("ALTER TABLE ADD COLUMN requires a definition"));
+    }
+
+    let table = open_table(data_dir, &table_name)?;
+    let (column, option) = parse_column_definition(definition)?;
+    if table.column_index(&column.name).is_some() {
+        if if_not_exists {
+            return Ok(empty_result());
+        }
+        return Err(Error::new(format!(
+            "column `{}` already exists in `{table_name}`",
+            column.name
+        )));
+    }
+    if let Some(reference) = &option.reference {
+        validate_reference_target(data_dir, reference, column.type_tag)?;
+    }
+
+    let mut definitions = table
+        .meta
+        .columns
+        .iter()
+        .map(|existing| ColumnDefinition {
+            name: existing.name.clone(),
+            type_tag: existing.raw_type,
+        })
+        .collect::<Vec<_>>();
+    definitions.push(column.clone());
+    let existing_options = schema_options(data_dir, &table_name, &table)?;
+    let mut options = existing_options;
+    options.push(option.clone());
+    let mut rows = (0..table.row_count())
+        .map(|row_index| {
+            table
+                .columns
+                .iter()
+                .map(|values| values[row_index].clone())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut validation_table = table.clone();
+    validation_table.meta.column_count += 1;
+    validation_table.meta.columns.push(ColumnMeta {
+        name: column.name.clone(),
+        raw_type: column.type_tag,
+        tag: column.type_tag,
+        symbol_index: None,
+    });
+    let default_value = option
+        .default_expr
+        .as_deref()
+        .map(parse_literal)
+        .transpose()?
+        .map(|value| coerce_value(value, column.type_tag, &column.name))
+        .transpose()?;
+    for row in &mut rows {
+        row.push(default_value.clone().unwrap_or(Scalar::Null));
+    }
+    validation_table.columns.push(
+        rows.iter()
+            .map(|row| row[table.meta.columns.len()].clone())
+            .collect(),
+    );
+    validate_schema_rows(data_dir, &table_name, &validation_table, &options, &rows)?;
+
+    let staging_root = create_staging_database(data_dir)?;
+    let staged_result = replace_table_schema(&staging_root, &table_name, &definitions, &rows)
+        .and_then(|()| {
+            if option.is_empty() {
+                Ok(())
+            } else {
+                persist_schema_options(&staging_root, &table_name, &[(column.name.clone(), option)])
+            }
+        });
+    if let Err(error) = staged_result {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+    publish_staged_database(data_dir, &staging_root)?;
+    Ok(empty_result())
+}
+
+fn execute_alter_add_constraint(
+    data_dir: &Path,
+    table_name: &str,
+    definition: &str,
+) -> Result<QueryResult, Error> {
+    let after_keyword = skip_space(definition, "constraint".len());
+    let (_constraint_name, constraint_end) = read_identifier(definition, after_keyword)?;
+    let constraint = definition[skip_space(definition, constraint_end)..].trim();
+    let constraint_lower = constraint.to_ascii_lowercase();
+    let table = open_table(data_dir, table_name)?;
+    let mut options = schema_options(data_dir, table_name, &table)?;
+
+    let (column_name, kind) = if constraint_lower.starts_with("primary key") {
+        ensure_constraint_has_no_tail(constraint, "primary key")?;
+        (
+            single_constraint_column(constraint, "primary key")?
+                .ok_or_else(|| Error::new("unsupported ALTER TABLE constraint"))?,
+            "primary key",
+        )
+    } else if constraint_lower.starts_with("unique") {
+        ensure_constraint_has_no_tail(constraint, "unique")?;
+        (
+            single_constraint_column(constraint, "unique")?
+                .ok_or_else(|| Error::new("unsupported ALTER TABLE constraint"))?,
+            "unique",
+        )
+    } else if constraint_lower.starts_with("foreign key") {
+        (
+            single_constraint_column(constraint, "foreign key")?
+                .ok_or_else(|| Error::new("unsupported ALTER TABLE constraint"))?,
+            "foreign key",
+        )
+    } else {
+        return Err(Error::new("unsupported ALTER TABLE constraint"));
+    };
+    let column_index = table
+        .column_index(&column_name)
+        .ok_or_else(|| Error::new(format!("column `{column_name}` does not exist")))?;
+
+    match kind {
+        "primary key" => {
+            if options
+                .iter()
+                .enumerate()
+                .any(|(index, option)| index != column_index && option.primary_key)
+            {
+                return Err(Error::new(
+                    "composite PRIMARY KEY constraints are unsupported",
+                ));
+            }
+            options[column_index].primary_key = true;
+            options[column_index].not_null = true;
+            options[column_index].unique = true;
+        }
+        "unique" => options[column_index].unique = true,
+        "foreign key" => {
+            if options[column_index].reference.is_some() {
+                return Err(Error::new(format!(
+                    "column `{column_name}` already has a FOREIGN KEY constraint"
+                )));
+            }
+            let reference = parse_references_clause(constraint)?
+                .ok_or_else(|| Error::new("FOREIGN KEY requires REFERENCES"))?;
+            options[column_index].reference = Some(validate_reference_target(
+                data_dir,
+                &reference,
+                table.meta.columns[column_index].tag,
+            )?);
+        }
+        _ => unreachable!(),
+    }
+
+    let rows = (0..table.row_count())
+        .map(|row_index| {
+            table
+                .columns
+                .iter()
+                .map(|column| column[row_index].clone())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    validate_schema_rows(data_dir, table_name, &table, &options, &rows)?;
+
+    let staging_root = create_staging_database(data_dir)?;
+    let metadata = table
+        .meta
+        .columns
+        .iter()
+        .zip(&options)
+        .filter(|(_, option)| !option.is_empty())
+        .map(|(column, option)| (column.name.clone(), option.clone()))
+        .collect::<Vec<_>>();
+    let staged_result = persist_schema_options(&staging_root, table_name, &metadata)
+        .and_then(|()| replace_schema_catalog_options(&staging_root, table_name, &metadata));
+    if let Err(error) = staged_result {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+    publish_staged_database(data_dir, &staging_root)?;
+    Ok(empty_result())
+}
+
+fn ensure_constraint_has_no_tail(definition: &str, constraint: &str) -> Result<(), Error> {
+    let at = find_keyword_outside(definition, 0, constraint)
+        .ok_or_else(|| Error::new("unsupported ALTER TABLE constraint"))?;
+    let open = skip_space(definition, at + constraint.len());
+    let (_, close) = parenthesized(definition, open)?;
+    if !definition[close..].trim().is_empty() {
+        return Err(Error::new("unsupported ALTER TABLE constraint clause"));
+    }
+    Ok(())
+}
+
+fn replace_schema_catalog_options(
+    data_dir: &Path,
+    table_name: &str,
+    metadata: &[(String, SchemaOptions)],
+) -> Result<(), Error> {
+    let catalog = open_table(data_dir, SCHEMA_DEFAULTS_TABLE)?;
+    let table_index = catalog
+        .column_index("table_name")
+        .ok_or_else(|| Error::new("native schema catalog is missing table_name"))?;
+    let mut rows = (0..catalog.row_count())
+        .filter_map(|row_index| {
+            if catalog.columns[table_index][row_index] == Scalar::Text(table_name.to_string()) {
+                None
+            } else {
+                Some(
+                    catalog
+                        .columns
+                        .iter()
+                        .map(|column| column[row_index].clone())
+                        .collect::<Vec<_>>(),
+                )
+            }
+        })
+        .collect::<Vec<_>>();
+    rows.extend(metadata.iter().map(|(column_name, option)| {
+        vec![
+            Scalar::Text(table_name.to_string()),
+            Scalar::Text(column_name.clone()),
+            Scalar::Text(encode_schema_options(option)),
+            Scalar::Boolean(option.not_null),
+            Scalar::Boolean(option.primary_key),
+            Scalar::Boolean(option.unique),
+            Scalar::Text(option.reference.clone().unwrap_or_default()),
+        ]
+    }));
+    replace_table_rows(data_dir, SCHEMA_DEFAULTS_TABLE, &rows)
+}
+
+fn parse_column_definition(definition: &str) -> Result<(ColumnDefinition, SchemaOptions), Error> {
+    let (column_name, column_end) = read_identifier(definition, 0)?;
+    let type_start = skip_space(definition, column_end);
+    let type_end = definition[type_start..]
+        .find(|ch: char| ch.is_whitespace() || ch == '(')
+        .map_or(definition.len(), |relative| type_start + relative);
+    let type_name = definition[type_start..type_end].to_ascii_lowercase();
+    let type_tag = postgres_type_tag(&type_name)?;
+    let default_expr = if let Some(default_at) = find_keyword_outside(definition, 0, "default") {
+        let value_start = skip_space(definition, default_at + "default".len());
+        let value_end = ["not null", "unique", "primary key", "references", "check"]
+            .iter()
+            .filter_map(|keyword| find_keyword_outside(&definition[value_start..], 0, keyword))
+            .map(|offset| value_start + offset)
+            .min()
+            .unwrap_or(definition.len());
+        let expression = definition[value_start..value_end].trim();
+        if expression.is_empty() {
+            return Err(Error::new(
+                "DEFAULT requires a supported literal expression",
+            ));
+        }
+        parse_literal(expression)?;
+        Some(expression.to_string())
+    } else {
+        None
+    };
+    let primary_key = find_keyword_outside(definition, 0, "primary key").is_some();
+    let unique = find_keyword_outside(definition, 0, "unique").is_some();
+    let not_null = find_keyword_outside(definition, 0, "not null").is_some();
+    let reference = parse_references_clause(definition)?;
+    Ok((
+        ColumnDefinition {
+            name: column_name.to_ascii_lowercase(),
+            type_tag,
+        },
+        SchemaOptions {
+            default_expr,
+            not_null: not_null || primary_key,
+            primary_key,
+            unique: unique || primary_key,
+            reference,
+        },
+    ))
+}
+
+fn single_constraint_column(definition: &str, constraint: &str) -> Result<Option<String>, Error> {
+    let Some(constraint_at) = find_keyword_outside(definition, 0, constraint) else {
+        return Ok(None);
+    };
+    let open = skip_space(definition, constraint_at + constraint.len());
+    if definition.as_bytes().get(open) != Some(&b'(') {
+        return Err(Error::new(format!("{constraint} requires a column list")));
+    }
+    let (columns, _) = parenthesized(definition, open)?;
+    if columns.contains(',') {
+        return Err(Error::new(format!(
+            "composite {constraint} constraints are unsupported"
+        )));
+    }
+    let (column, end) = read_identifier(columns.trim(), 0)?;
+    if !columns.trim()[end..].trim().is_empty() {
+        return Err(Error::new(format!("invalid {constraint} column list")));
+    }
+    Ok(Some(column))
+}
+
+fn parse_references_clause(definition: &str) -> Result<Option<String>, Error> {
+    let Some(at) = find_keyword_outside(definition, 0, "references") else {
+        return Ok(None);
+    };
+    let tail = &definition[at + "references".len()..];
+    let (table_name, end) = read_identifier(tail, skip_space(tail, 0))?;
+    let target = skip_space(tail, end);
+    let column_name = if tail.as_bytes().get(target) == Some(&b'(') {
+        let (columns, close) = parenthesized(tail, target)?;
+        if columns.contains(',') {
+            return Err(Error::new(
+                "composite FOREIGN KEY constraints are unsupported",
+            ));
+        }
+        if !tail[close..].trim().is_empty() {
+            return Err(Error::new("FOREIGN KEY actions are unsupported"));
+        }
+        let (column, end) = read_identifier(columns.trim(), 0)?;
+        if !columns.trim()[end..].trim().is_empty() {
+            return Err(Error::new("invalid REFERENCES column"));
+        }
+        column
+    } else {
+        if !tail[target..].trim().is_empty() {
+            return Err(Error::new("FOREIGN KEY actions are unsupported"));
+        }
+        // SQL defaults an omitted reference target to the referenced primary key.
+        "*".to_string()
+    };
+    Ok(Some(format!(
+        "{}.{}",
+        table_name.to_ascii_lowercase(),
+        column_name.to_ascii_lowercase()
+    )))
+}
+
+fn validate_reference_target(
+    data_dir: &Path,
+    reference: &str,
+    child_type: i32,
+) -> Result<String, Error> {
+    let (table_name, column_name) = reference
+        .split_once('.')
+        .ok_or_else(|| Error::new("invalid native foreign-key reference"))?;
+    let parent = open_table(data_dir, table_name)?;
+    let options = schema_options(data_dir, table_name, &parent)?;
+    let column_index = if column_name == "*" {
+        let keys = options
+            .iter()
+            .enumerate()
+            .filter(|(_, option)| option.primary_key)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if keys.len() != 1 {
+            return Err(Error::new(
+                "REFERENCES without a column requires a single-column PRIMARY KEY",
+            ));
+        }
+        keys[0]
+    } else {
+        parent.column_index(column_name).ok_or_else(|| {
+            Error::new(format!("referenced column `{column_name}` does not exist"))
+        })?
+    };
+    if !options[column_index].unique && !options[column_index].primary_key {
+        return Err(Error::new(
+            "referenced column must have a single-column UNIQUE or PRIMARY KEY constraint",
+        ));
+    }
+    if parent.meta.columns[column_index].tag != child_type {
+        return Err(Error::new(
+            "foreign-key columns must have the same QuestDB type",
+        ));
+    }
+    Ok(format!(
+        "{}.{}",
+        table_name, parent.meta.columns[column_index].name
+    ))
+}
+
+fn persist_schema_options(
+    data_dir: &Path,
+    table_name: &str,
+    options: &[(String, SchemaOptions)],
+) -> Result<(), Error> {
+    if options.is_empty() {
+        return Ok(());
+    }
+    let catalog_path = data_dir.join("db").join(SCHEMA_DEFAULTS_TABLE);
+    if catalog_path.exists() {
+        let catalog = open_table(data_dir, SCHEMA_DEFAULTS_TABLE)?;
+        if matches!(catalog.meta.columns.len(), 3 | 5 | 6) {
+            let old_rows = (0..catalog.row_count())
+                .map(|row_index| {
+                    catalog
+                        .columns
+                        .iter()
+                        .map(|column| column[row_index].clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            drop_table(data_dir, SCHEMA_DEFAULTS_TABLE)?;
+            create_schema_catalog(data_dir)?;
+            for row in old_rows {
+                let expression = match &row[2] {
+                    Scalar::Text(expression) if expression.starts_with("@QDBMETA1|") => {
+                        expression["@QDBMETA1|".len()..].to_string()
+                    }
+                    Scalar::Text(expression) => expression.clone(),
+                    Scalar::Null => String::new(),
+                    _ => return Err(Error::new("legacy defaults catalog has invalid data")),
+                };
+                let not_null = match row.get(3) {
+                    Some(Scalar::Boolean(value)) => *value,
+                    None => false,
+                    _ => return Err(Error::new("legacy defaults catalog has invalid data")),
+                };
+                let primary_key = match row.get(4) {
+                    Some(Scalar::Boolean(value)) => *value,
+                    None => false,
+                    _ => return Err(Error::new("legacy defaults catalog has invalid data")),
+                };
+                let unique = match row.get(5) {
+                    Some(Scalar::Boolean(value)) => *value,
+                    None => primary_key,
+                    _ => return Err(Error::new("legacy defaults catalog has invalid data")),
+                };
+                append_fixed_row(
+                    data_dir,
+                    SCHEMA_DEFAULTS_TABLE,
+                    &[
+                        row[0].clone(),
+                        row[1].clone(),
+                        Scalar::Text(format!("@QDBMETA1|{expression}")),
+                        Scalar::Boolean(not_null),
+                        Scalar::Boolean(primary_key),
+                        Scalar::Boolean(unique),
+                        Scalar::Text(String::new()),
+                    ],
+                )?;
+            }
+        } else if catalog.meta.columns.len() != 7 {
+            return Err(Error::new(
+                "native schema catalog has an unsupported layout",
+            ));
+        }
+    } else {
+        create_schema_catalog(data_dir)?;
+    }
+    for (column_name, option) in options {
+        let encoded = encode_schema_options(option);
+        append_fixed_row(
+            data_dir,
+            SCHEMA_DEFAULTS_TABLE,
+            &[
+                Scalar::Text(table_name.to_string()),
+                Scalar::Text(column_name.clone()),
+                Scalar::Text(encoded),
+                Scalar::Boolean(option.not_null),
+                Scalar::Boolean(option.primary_key),
+                Scalar::Boolean(option.unique),
+                Scalar::Text(option.reference.clone().unwrap_or_default()),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn create_schema_catalog(data_dir: &Path) -> Result<(), Error> {
+    create_table(
+        data_dir,
+        SCHEMA_DEFAULTS_TABLE,
+        &[
+            ColumnDefinition {
+                name: "table_name".into(),
+                type_tag: qdb_types::TAG_STRING,
+            },
+            ColumnDefinition {
+                name: "column_name".into(),
+                type_tag: qdb_types::TAG_STRING,
+            },
+            ColumnDefinition {
+                name: "default_expr".into(),
+                type_tag: qdb_types::TAG_STRING,
+            },
+            ColumnDefinition {
+                name: "not_null".into(),
+                type_tag: qdb_types::TAG_BOOLEAN,
+            },
+            ColumnDefinition {
+                name: "primary_key".into(),
+                type_tag: qdb_types::TAG_BOOLEAN,
+            },
+            ColumnDefinition {
+                name: "unique".into(),
+                type_tag: qdb_types::TAG_BOOLEAN,
+            },
+            ColumnDefinition {
+                name: "reference".into(),
+                type_tag: qdb_types::TAG_STRING,
+            },
+        ],
+    )
+}
+
+fn encode_schema_options(options: &SchemaOptions) -> String {
+    format!(
+        "@QDBMETA1|{}",
+        options.default_expr.as_deref().unwrap_or("")
+    )
+}
+
+fn schema_options(
+    data_dir: &Path,
+    target_name: &str,
+    target: &Table,
+) -> Result<Vec<SchemaOptions>, Error> {
+    let catalog_path = data_dir.join("db").join(SCHEMA_DEFAULTS_TABLE);
+    if !catalog_path.exists() {
+        return Ok(vec![SchemaOptions::default(); target.meta.columns.len()]);
+    }
+    let table = open_table(data_dir, SCHEMA_DEFAULTS_TABLE)?;
+    let mut options = vec![SchemaOptions::default(); target.meta.columns.len()];
+    let Some(table_name_index) = table.column_index("table_name") else {
+        return Err(Error::new("native defaults table is missing table_name"));
+    };
+    let Some(column_name_index) = table.column_index("column_name") else {
+        return Err(Error::new("native defaults table is missing column_name"));
+    };
+    let Some(expression_index) = table.column_index("default_expr") else {
+        return Err(Error::new("native defaults table is missing default_expr"));
+    };
+    let not_null_index = table.column_index("not_null");
+    let primary_key_index = table.column_index("primary_key");
+    let unique_index = table.column_index("unique");
+    let reference_index = table.column_index("reference");
+    if not_null_index.is_some() != primary_key_index.is_some()
+        || not_null_index.is_some() != unique_index.is_some()
+    {
+        return Err(Error::new("native schema catalog has an invalid layout"));
+    }
+    for row_index in 0..table.row_count() {
+        if table.columns[table_name_index][row_index] != Scalar::Text(target_name.to_string()) {
+            continue;
+        }
+        let column_name = match &table.columns[column_name_index][row_index] {
+            Scalar::Text(name) => name,
+            _ => {
+                return Err(Error::new(
+                    "native defaults table has an invalid column_name",
+                ))
+            }
+        };
+        let expression = match &table.columns[expression_index][row_index] {
+            Scalar::Text(expression) if expression.starts_with("@QDBMETA1|") => {
+                let value = &expression["@QDBMETA1|".len()..];
+                (!value.is_empty()).then(|| value.to_string())
+            }
+            Scalar::Text(expression) => Some(expression.clone()),
+            _ => {
+                return Err(Error::new(
+                    "native defaults table has an invalid default_expr",
+                ))
+            }
+        };
+        let index = target
+            .column_index(column_name)
+            .ok_or_else(|| Error::new("native defaults table references a missing column"))?;
+        let not_null = match not_null_index.map(|index| &table.columns[index][row_index]) {
+            Some(Scalar::Boolean(value)) => *value,
+            Some(_) => {
+                return Err(Error::new(
+                    "native defaults table has an invalid not_null flag",
+                ))
+            }
+            None => false,
+        };
+        let primary_key = match primary_key_index.map(|index| &table.columns[index][row_index]) {
+            Some(Scalar::Boolean(value)) => *value,
+            Some(_) => {
+                return Err(Error::new(
+                    "native defaults table has an invalid primary_key flag",
+                ))
+            }
+            None => false,
+        };
+        let unique = match unique_index.map(|index| &table.columns[index][row_index]) {
+            Some(Scalar::Boolean(value)) => *value,
+            Some(_) => {
+                return Err(Error::new(
+                    "native defaults table has an invalid unique flag",
+                ))
+            }
+            None => false,
+        };
+        let reference = match reference_index.map(|index| &table.columns[index][row_index]) {
+            Some(Scalar::Text(value)) if !value.is_empty() => Some(value.clone()),
+            Some(Scalar::Text(_)) | None => None,
+            Some(_) => return Err(Error::new("native defaults table has an invalid reference")),
+        };
+        options[index] = SchemaOptions {
+            default_expr: expression,
+            not_null,
+            primary_key,
+            unique,
+            reference,
+        };
+    }
+    Ok(options)
+}
+
+fn execute_drop(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    let lower = sql.to_ascii_lowercase();
+    let mut at = skip_keyword(&lower, 0, "drop")?;
+    at = skip_keyword(&lower, at, "table")?;
+    let if_exists = lower[at..].starts_with("if exists");
+    if if_exists {
+        at = skip_space(sql, at + "if exists".len());
+    }
+    let (name, end) = read_identifier(sql, at)?;
+    if !sql[end..].trim().is_empty() {
+        return Err(Error::new("unsupported DROP TABLE clause"));
+    }
+    let table_name = name.to_ascii_lowercase();
+    if table_name == SCHEMA_DEFAULTS_TABLE {
+        return Err(Error::new("cannot drop the native schema defaults table"));
+    }
+    if if_exists && open_table(data_dir, &table_name).is_err() {
+        return Ok(empty_result());
+    }
+    let table = open_table(data_dir, &table_name)?;
+    ensure_no_foreign_key_targets(data_dir, &table_name)?;
+    let has_defaults = schema_options(data_dir, &table_name, &table)?
+        .iter()
+        .any(|option| !option.is_empty());
+    if has_defaults {
+        let staging_root = create_staging_database(data_dir)?;
+        let staged_result = drop_table(&staging_root, &table_name)
+            .and_then(|()| remove_schema_defaults(&staging_root, &table_name));
+        if let Err(error) = staged_result {
+            let _ = fs::remove_dir_all(&staging_root);
+            return Err(error);
+        }
+        publish_staged_database(data_dir, &staging_root)?;
+    } else {
+        drop_table(data_dir, &table_name)?;
+    }
+    Ok(empty_result())
+}
+
+fn ensure_no_foreign_key_targets(data_dir: &Path, target_table: &str) -> Result<(), Error> {
+    let catalog_path = data_dir.join("db").join(SCHEMA_DEFAULTS_TABLE);
+    if !catalog_path.exists() {
+        return Ok(());
+    }
+    let catalog = open_table(data_dir, SCHEMA_DEFAULTS_TABLE)?;
+    let Some(reference_index) = catalog.column_index("reference") else {
+        return Ok(());
+    };
+    let prefix = format!("{target_table}.");
+    if catalog.columns[reference_index]
+        .iter()
+        .any(|value| matches!(value, Scalar::Text(reference) if reference.starts_with(&prefix)))
+    {
+        return Err(Error::new(format!(
+            "cannot drop table `{target_table}` while foreign keys reference it"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_no_references_to_deleted_rows(
+    data_dir: &Path,
+    target_table: &str,
+    parent: &Table,
+    deleted_rows: &[Vec<Scalar>],
+    remaining_parent_rows: &[Vec<Scalar>],
+) -> Result<(), Error> {
+    let catalog_path = data_dir.join("db").join(SCHEMA_DEFAULTS_TABLE);
+    if !catalog_path.exists() {
+        return Ok(());
+    }
+    let catalog = open_table(data_dir, SCHEMA_DEFAULTS_TABLE)?;
+    let table_index = catalog
+        .column_index("table_name")
+        .ok_or_else(|| Error::new("native defaults table is missing table_name"))?;
+    let column_index = catalog
+        .column_index("column_name")
+        .ok_or_else(|| Error::new("native defaults table is missing column_name"))?;
+    let Some(reference_index) = catalog.column_index("reference") else {
+        return Ok(());
+    };
+    for row_index in 0..catalog.row_count() {
+        let Scalar::Text(reference) = &catalog.columns[reference_index][row_index] else {
+            continue;
+        };
+        let Some((referenced_table, referenced_column)) = reference.split_once('.') else {
+            continue;
+        };
+        if referenced_table != target_table {
+            continue;
+        }
+        let Scalar::Text(child_table_name) = &catalog.columns[table_index][row_index] else {
+            continue;
+        };
+        let Scalar::Text(child_column_name) = &catalog.columns[column_index][row_index] else {
+            continue;
+        };
+        let parent_column_index = parent
+            .column_index(referenced_column)
+            .ok_or_else(|| Error::new("foreign-key target column does not exist"))?;
+        let child_table = open_table(data_dir, child_table_name)?;
+        let child_column_index = child_table
+            .column_index(child_column_name)
+            .ok_or_else(|| Error::new("foreign-key column does not exist"))?;
+        let child_rows = if child_table_name == target_table {
+            remaining_parent_rows.to_vec()
+        } else {
+            (0..child_table.row_count())
+                .map(|index| {
+                    child_table
+                        .columns
+                        .iter()
+                        .map(|values| values[index].clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        for deleted in deleted_rows {
+            let value = &deleted[parent_column_index];
+            let key_still_exists = remaining_parent_rows
+                .iter()
+                .any(|row| scalar_equal(value, &row[parent_column_index]));
+            if !value.is_null()
+                && !key_still_exists
+                && child_rows.iter().any(|row| {
+                    !row[child_column_index].is_null()
+                        && scalar_equal(value, &row[child_column_index])
+                })
+            {
+                return Err(Error::new(format!(
+                    "cannot delete `{target_table}` row referenced by `{child_table_name}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_schema_defaults(data_dir: &Path, table_name: &str) -> Result<(), Error> {
+    if !data_dir.join("db").join(SCHEMA_DEFAULTS_TABLE).exists() {
+        return Ok(());
+    }
+    let table = open_table(data_dir, SCHEMA_DEFAULTS_TABLE)?;
+    let table_name_index = table
+        .column_index("table_name")
+        .ok_or_else(|| Error::new("native defaults table is missing table_name"))?;
+    let rows = (0..table.row_count())
+        .filter_map(|row_index| {
+            let is_target =
+                table.columns[table_name_index][row_index] == Scalar::Text(table_name.to_string());
+            (!is_target).then(|| {
+                table
+                    .columns
+                    .iter()
+                    .map(|column| column[row_index].clone())
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect::<Vec<_>>();
+    if rows.len() != table.row_count() {
+        replace_table_rows(data_dir, SCHEMA_DEFAULTS_TABLE, &rows)?;
+    }
+    Ok(())
+}
+
+fn postgres_type_tag(name: &str) -> Result<i32, Error> {
+    match name {
+        "bigserial" | "bigint" | "int8" => Ok(qdb_types::TAG_LONG),
+        "serial" | "integer" | "int" | "int4" => Ok(qdb_types::TAG_INT),
+        "smallserial" | "smallint" | "int2" => Ok(qdb_types::TAG_SHORT),
+        "boolean" | "bool" => Ok(qdb_types::TAG_BOOLEAN),
+        "text" | "varchar" | "character" | "char" | "string" => Ok(qdb_types::TAG_STRING),
+        "timestamp" | "timestamptz" => Ok(qdb_types::TAG_TIMESTAMP),
+        "date" => Ok(qdb_types::TAG_DATE),
+        "double" | "float8" | "numeric" | "decimal" => Ok(qdb_types::TAG_DOUBLE),
+        "real" | "float" | "float4" => Ok(qdb_types::TAG_FLOAT),
+        other => Err(Error::new(format!(
+            "unsupported PostgreSQL column type `{other}`"
+        ))),
+    }
+}
+
+fn execute_insert(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    let parsed = parse_insert(sql)?;
+    let table_name = parsed.table_name;
+    let columns = parsed.columns;
+    let values_sql = parsed.values;
+    let returning = parsed.returning;
+    let table = open_table(data_dir, &table_name)?;
+    let options = schema_options(data_dir, &table_name, &table)?;
+    let supplied_columns = match columns {
+        Some(columns) => columns,
+        None if values_sql.is_some() => table
+            .meta
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect(),
+        None => Vec::new(),
+    };
+    let value_rows = values_sql.unwrap_or_else(|| vec![""]);
+    let mut next_id = table
+        .meta
+        .columns
+        .iter()
+        .enumerate()
+        .find(|(_, column)| {
+            column.name.eq_ignore_ascii_case("id") && column.tag == qdb_types::TAG_LONG
+        })
+        .map(|(index, _)| {
+            let row_high_water = table.columns[index]
+                .iter()
+                .filter_map(|value| match value {
+                    Scalar::Long(value) => Some(*value),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            if table.row_count() == 0 {
+                row_high_water.max(table.txn.txn)
+            } else {
+                row_high_water
+            }
+        });
+    let mut inserted_rows = Vec::with_capacity(value_rows.len());
+    for values in value_rows {
+        let supplied_values = if values.is_empty() {
+            Vec::new()
+        } else {
+            split_top_level(values, b',')?
+                .into_iter()
+                .map(parse_literal)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if supplied_columns.len() != supplied_values.len() {
+            return Err(Error::new(format!(
+                "INSERT has {} target columns but {} values",
+                supplied_columns.len(),
+                supplied_values.len()
+            )));
+        }
+        let mut row = vec![Scalar::Null; table.meta.columns.len()];
+        let mut provided = vec![false; table.meta.columns.len()];
+        for (name, value) in supplied_columns.iter().zip(supplied_values) {
+            let index = table.column_index(name).ok_or_else(|| {
+                Error::new(format!("column `{name}` does not exist in `{table_name}`"))
+            })?;
+            row[index] = coerce_value(value, table.meta.columns[index].tag, name)?;
+            provided[index] = true;
+        }
+        for (index, option) in options.iter().enumerate() {
+            if !provided[index] {
+                if let Some(expression) = &option.default_expr {
+                    row[index] = coerce_value(
+                        parse_literal(expression)?,
+                        table.meta.columns[index].tag,
+                        &table.meta.columns[index].name,
+                    )?;
+                    provided[index] = true;
+                }
+            }
+        }
+        supply_native_defaults(&table, &mut row, &mut provided, &mut next_id)?;
+        inserted_rows.push(row);
+    }
+    let mut resulting_rows = (0..table.row_count())
+        .map(|row_index| {
+            table
+                .columns
+                .iter()
+                .map(|column| column[row_index].clone())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    resulting_rows.extend(inserted_rows.iter().cloned());
+    validate_schema_rows(data_dir, &table_name, &table, &options, &resulting_rows)?;
+    if inserted_rows.len() > 1 {
+        if table.meta.timestamp_index != -1 {
+            return Err(Error::new(
+                "multi-row INSERT currently requires no designated timestamp",
+            ));
+        }
+        replace_table_rows(data_dir, &table_name, &resulting_rows)?;
+    } else if let Some(row) = inserted_rows.first() {
+        append_fixed_row(data_dir, &table_name, row)?;
+    }
+    let written = open_table(data_dir, &table_name)?;
+    match returning {
+        Some(columns) => project_returning_rows(&written, &inserted_rows, &columns),
+        None => Ok(QueryResult {
+            rows: vec![Vec::new(); inserted_rows.len()],
+            ..empty_result()
+        }),
+    }
+}
+
+fn describe_insert(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    let parsed = parse_insert(sql)?;
+    let table_name = parsed.table_name;
+    let returning = parsed.returning;
+    let Some(columns) = returning else {
+        return Ok(empty_result());
+    };
+    let table = open_table(data_dir, &table_name)?;
+    let indexes = returning_indexes(&table, &columns)?;
+    Ok(QueryResult {
+        columns: indexes
+            .iter()
+            .map(|index| table.meta.columns[*index].name.clone())
+            .collect(),
+        column_types: indexes
+            .iter()
+            .map(|index| table.meta.columns[*index].tag)
+            .collect(),
+        timestamp_index: -1,
+        rows: Vec::new(),
+    })
+}
+
+fn describe_returning(
+    data_dir: &Path,
+    table_name: &str,
+    returning: Option<&[String]>,
+) -> Result<QueryResult, Error> {
+    let Some(columns) = returning else {
+        return Ok(empty_result());
+    };
+    let table = open_table(data_dir, table_name)?;
+    let indexes = returning_indexes(&table, columns)?;
+    Ok(QueryResult {
+        columns: indexes
+            .iter()
+            .map(|index| table.meta.columns[*index].name.clone())
+            .collect(),
+        column_types: indexes
+            .iter()
+            .map(|index| table.meta.columns[*index].tag)
+            .collect(),
+        timestamp_index: -1,
+        rows: Vec::new(),
+    })
+}
+
+struct ParsedMutation {
+    table_name: String,
+    assignments: Vec<(String, Scalar)>,
+    predicate: String,
+    returning: Option<Vec<String>>,
+    delete: bool,
+}
+
+fn parse_mutation(sql: &str) -> Result<ParsedMutation, Error> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let delete = lower.starts_with("delete from ");
+    let update = lower.starts_with("update ");
+    if !delete && !update {
+        return Err(Error::new("expected UPDATE or DELETE"));
+    }
+    let mut at = if delete {
+        "delete from ".len()
+    } else {
+        "update ".len()
+    };
+    let (table_name, end) = read_identifier(trimmed, at)?;
+    at = skip_space(trimmed, end);
+    let mut assignments = Vec::new();
+    if update {
+        at = skip_keyword(&lower, at, "set")?;
+    }
+    let where_at = find_keyword_outside(trimmed, at, "where");
+    let returning_at = find_keyword_outside(trimmed, at, "returning");
+    if delete && where_at.is_none() && returning_at.is_none() && !trimmed[at..].trim().is_empty() {
+        return Err(Error::new("unsupported DELETE clause"));
+    }
+    if update {
+        let assignments_end = [where_at, returning_at]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(trimmed.len());
+        for assignment in split_top_level(&trimmed[at..assignments_end], b',')? {
+            let equal = assignment
+                .find('=')
+                .ok_or_else(|| Error::new("invalid UPDATE assignment"))?;
+            let (name, _) = read_identifier(assignment, 0)?;
+            assignments.push((
+                name.to_ascii_lowercase(),
+                parse_literal(assignment[equal + 1..].trim())?,
+            ));
+        }
+        if assignments.is_empty() {
+            return Err(Error::new("UPDATE requires at least one assignment"));
+        }
+    }
+    let predicate = if let Some(where_at) = where_at {
+        let predicate_start = skip_space(trimmed, where_at + "where".len());
+        let predicate_end = returning_at.unwrap_or(trimmed.len());
+        trimmed[predicate_start..predicate_end].trim().to_string()
+    } else {
+        String::new()
+    };
+    let returning = if let Some(pos) = returning_at {
+        let cols = split_top_level(&trimmed[pos + "returning".len()..], b',')?
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        Some(cols)
+    } else {
+        None
+    };
+    if predicate.contains(';') {
+        return Err(Error::new("CRUD mutation requires one statement"));
+    }
+    Ok(ParsedMutation {
+        table_name: table_name.to_ascii_lowercase(),
+        assignments,
+        predicate,
+        returning,
+        delete,
+    })
+}
+
+fn find_keyword_outside(input: &str, start: usize, keyword: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let keyword = keyword.as_bytes();
+    let mut index = start;
+    let mut in_string = false;
+    let mut in_identifier = false;
+    let mut depth = 0_i32;
+    while index < bytes.len() {
+        if in_string {
+            if bytes[index] == b'\'' {
+                if bytes.get(index + 1) == Some(&b'\'') {
+                    index += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if in_identifier {
+            if bytes[index] == b'"' {
+                if bytes.get(index + 1) == Some(&b'"') {
+                    index += 2;
+                    continue;
+                }
+                in_identifier = false;
+            }
+            index += 1;
+            continue;
+        }
+        match bytes[index] {
+            b'\'' => in_string = true,
+            b'"' => in_identifier = true,
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0
+            && index + keyword.len() <= bytes.len()
+            && bytes[index..index + keyword.len()].eq_ignore_ascii_case(keyword)
+            && (index == 0 || !is_identifier_byte(bytes[index - 1]))
+            && (index + keyword.len() == bytes.len()
+                || !is_identifier_byte(bytes[index + keyword.len()]))
+        {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn is_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn execute_mutation(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    let parsed = parse_mutation(sql)?;
+    let table = open_table(data_dir, &parsed.table_name)?;
+    let options = schema_options(data_dir, &parsed.table_name, &table)?;
+    let predicate = if parsed.predicate.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", parsed.predicate)
+    };
+    let selected = execute_select(
+        data_dir,
+        &format!("SELECT * FROM {}{predicate}", parsed.table_name),
+    )?;
+    let mut rows = (0..table.row_count())
+        .map(|row| {
+            table
+                .columns
+                .iter()
+                .map(|col| col[row].clone())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let original_rows = rows.clone();
+    let mut selected_rows = vec![false; rows.len()];
+    for selected_row in &selected.rows {
+        let row_index = rows
+            .iter()
+            .enumerate()
+            .find(|(index, row)| !selected_rows[*index] && rows_equal(row, selected_row))
+            .map(|(index, _)| index)
+            .ok_or_else(|| {
+                Error::new("mutation predicate returned a row outside the source table")
+            })?;
+        selected_rows[row_index] = true;
+    }
+    let affected = selected_rows.iter().filter(|selected| **selected).count();
+    if affected == 0 {
+        return match parsed.returning {
+            Some(columns) => describe_returning(data_dir, &parsed.table_name, Some(&columns)),
+            None => Ok(empty_result()),
+        };
+    }
+    let mut changed_rows = Vec::with_capacity(affected);
+    if parsed.delete {
+        let remaining_rows = rows
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !selected_rows[*index])
+            .map(|(_, row)| row.clone())
+            .collect::<Vec<_>>();
+        let deleted_rows = rows
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| selected_rows[*index])
+            .map(|(_, row)| row.clone())
+            .collect::<Vec<_>>();
+        validate_no_references_to_deleted_rows(
+            data_dir,
+            &parsed.table_name,
+            &table,
+            &deleted_rows,
+            &remaining_rows,
+        )?;
+        rows = rows
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                if selected_rows[index] {
+                    changed_rows.push(row);
+                    None
+                } else {
+                    Some(row)
+                }
+            })
+            .collect();
+    } else {
+        for (row_index, row) in rows.iter_mut().enumerate() {
+            if !selected_rows[row_index] {
+                continue;
+            }
+            for (name, value) in &parsed.assignments {
+                let index = table
+                    .column_index(name)
+                    .ok_or_else(|| Error::new(format!("column `{name}` does not exist")))?;
+                row[index] = coerce_value(value.clone(), table.meta.columns[index].tag, name)?;
+            }
+            changed_rows.push(row.clone());
+        }
+        validate_schema_rows(data_dir, &parsed.table_name, &table, &options, &rows)?;
+        let updated_parent_keys = original_rows
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| selected_rows[*index])
+            .map(|(_, row)| row.clone())
+            .collect::<Vec<_>>();
+        validate_no_references_to_deleted_rows(
+            data_dir,
+            &parsed.table_name,
+            &table,
+            &updated_parent_keys,
+            &rows,
+        )?;
+    }
+    replace_table_rows(data_dir, &parsed.table_name, &rows)?;
+    let table = open_table(data_dir, &parsed.table_name)?;
+    match parsed.returning {
+        Some(columns) => project_returning_rows(&table, &changed_rows, &columns),
+        None => Ok(QueryResult {
+            columns: Vec::new(),
+            column_types: Vec::new(),
+            timestamp_index: -1,
+            rows: vec![Vec::new(); affected],
+        }),
+    }
+}
+
+fn validate_schema_rows(
+    data_dir: &Path,
+    table_name: &str,
+    table: &Table,
+    options: &[SchemaOptions],
+    rows: &[Vec<Scalar>],
+) -> Result<(), Error> {
+    for (column_index, option) in options.iter().enumerate() {
+        let column = &table.meta.columns[column_index];
+        if (option.not_null || option.primary_key)
+            && rows.iter().any(|row| row[column_index].is_null())
+        {
+            return Err(Error::new(format!(
+                "null value in column `{}` violates not-null constraint",
+                column.name
+            )));
+        }
+        if option.unique || option.primary_key {
+            for row_index in 0..rows.len() {
+                if rows[row_index][column_index].is_null() {
+                    continue;
+                }
+                if rows[..row_index]
+                    .iter()
+                    .any(|prior| scalar_equal(&prior[column_index], &rows[row_index][column_index]))
+                {
+                    return Err(Error::new(format!(
+                        "duplicate value in {} column `{}`",
+                        if option.primary_key {
+                            "primary key"
+                        } else {
+                            "unique"
+                        },
+                        column.name
+                    )));
+                }
+            }
+        }
+        if let Some(reference) = &option.reference {
+            let (parent_name, parent_column) = reference
+                .split_once('.')
+                .ok_or_else(|| Error::new("invalid native foreign-key reference"))?;
+            let parent_index = if parent_name == table_name {
+                table.column_index(parent_column)
+            } else {
+                open_table(data_dir, parent_name)?.column_index(parent_column)
+            }
+            .ok_or_else(|| Error::new("foreign-key target column does not exist"))?;
+            let parent_values = if parent_name == table_name {
+                rows.iter()
+                    .map(|row| row[parent_index].clone())
+                    .collect::<Vec<_>>()
+            } else {
+                let parent = open_table(data_dir, parent_name)?;
+                parent.columns[parent_index].clone()
+            };
+            for row in rows {
+                let value = &row[column_index];
+                if !value.is_null()
+                    && !parent_values
+                        .iter()
+                        .any(|candidate| scalar_equal(candidate, value))
+                {
+                    return Err(Error::new(format!(
+                        "foreign key on column `{}` has no matching row in `{parent_name}`",
+                        column.name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rows_equal(left: &[Scalar], right: &[Scalar]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(a, b)| scalar_equal(a, b))
+}
+
+fn scalar_equal(left: &Scalar, right: &Scalar) -> bool {
+    match (left, right) {
+        (Scalar::Null, Scalar::Null) => true,
+        (Scalar::Boolean(a), Scalar::Boolean(b)) => a == b,
+        (Scalar::Byte(a), Scalar::Byte(b)) => a == b,
+        (Scalar::Short(a), Scalar::Short(b)) => a == b,
+        (Scalar::Char(a), Scalar::Char(b)) => a == b,
+        (Scalar::Int(a), Scalar::Int(b)) => a == b,
+        (Scalar::Long(a), Scalar::Long(b)) => a == b,
+        (Scalar::Date(a), Scalar::Date(b)) => a == b,
+        (Scalar::Timestamp(a), Scalar::Timestamp(b)) => a == b,
+        (Scalar::Float(a), Scalar::Float(b)) => a.to_bits() == b.to_bits(),
+        (Scalar::Double(a), Scalar::Double(b)) => a.to_bits() == b.to_bits(),
+        (Scalar::Text(a), Scalar::Text(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn project_returning_rows(
+    table: &Table,
+    rows: &[Vec<Scalar>],
+    columns: &[String],
+) -> Result<QueryResult, Error> {
+    let indexes = returning_indexes(table, columns)?;
+    Ok(QueryResult {
+        columns: indexes
+            .iter()
+            .map(|index| table.meta.columns[*index].name.clone())
+            .collect(),
+        column_types: indexes
+            .iter()
+            .map(|index| table.meta.columns[*index].tag)
+            .collect(),
+        timestamp_index: -1,
+        rows: rows
+            .iter()
+            .map(|row| indexes.iter().map(|index| row[*index].clone()).collect())
+            .collect(),
+    })
+}
+
+fn returning_indexes(table: &Table, columns: &[String]) -> Result<Vec<usize>, Error> {
+    if columns.len() == 1 && columns[0] == "*" {
+        return Ok((0..table.meta.columns.len()).collect());
+    }
+    columns
+        .iter()
+        .map(|name| {
+            table
+                .column_index(name)
+                .ok_or_else(|| Error::new(format!("column `{name}` does not exist")))
+        })
+        .collect()
+}
+
+fn supply_native_defaults(
+    table: &Table,
+    row: &mut [Scalar],
+    provided: &mut [bool],
+    next_id: &mut Option<i64>,
+) -> Result<(), Error> {
+    for (index, column) in table.meta.columns.iter().enumerate() {
+        if column.name.eq_ignore_ascii_case("id") && column.tag == qdb_types::TAG_LONG {
+            match row[index] {
+                Scalar::Null if !provided[index] => {
+                    if let Some(value) = next_id {
+                        let assigned = value
+                            .checked_add(1)
+                            .ok_or_else(|| Error::new("bigserial id overflow"))?;
+                        row[index] = Scalar::Long(assigned);
+                        provided[index] = true;
+                        *next_id = Some(assigned);
+                    } else {
+                        return Err(Error::new("bigserial id overflow"));
+                    }
+                }
+                Scalar::Null => {}
+                Scalar::Long(value) => {
+                    if let Some(next) = next_id {
+                        if value >= *next {
+                            *next = value;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if !provided[index] && column.tag == qdb_types::TAG_BOOLEAN && row[index].is_null() {
+            // QuestDB's native BOOLEAN null sentinel reads back as false.
+            row[index] = Scalar::Boolean(false);
+            provided[index] = true;
+        } else if !provided[index]
+            && column.tag == qdb_types::TAG_TIMESTAMP
+            && (column.name.ends_with("_at") || column.name == "applied_at")
+            && row[index].is_null()
+        {
+            let micros = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|error| Error::new(format!("system clock before Unix epoch: {error}")))?
+                .as_micros();
+            row[index] = Scalar::Timestamp(
+                i64::try_from(micros).map_err(|_| Error::new("timestamp overflow"))?,
+            );
+            provided[index] = true;
+        }
+    }
+    Ok(())
+}
+
+fn coerce_value(value: Scalar, tag: i32, column: &str) -> Result<Scalar, Error> {
+    if value.is_null() {
+        return Ok(value);
+    }
+    let invalid = || Error::new(format!("invalid value for column `{column}`"));
+    match tag {
+        qdb_types::TAG_STRING | qdb_types::TAG_VARCHAR => match value {
+            Scalar::Text(_) => Ok(value),
+            value => Ok(Scalar::Text(value.to_string())),
+        },
+        qdb_types::TAG_BOOLEAN => match value {
+            Scalar::Boolean(_) => Ok(value),
+            Scalar::Text(text) if text.eq_ignore_ascii_case("true") || text == "t" => {
+                Ok(Scalar::Boolean(true))
+            }
+            Scalar::Text(text) if text.eq_ignore_ascii_case("false") || text == "f" => {
+                Ok(Scalar::Boolean(false))
+            }
+            _ => Err(invalid()),
+        },
+        qdb_types::TAG_INT => match value {
+            Scalar::Int(_) => Ok(value),
+            Scalar::Long(value) => i32::try_from(value).map(Scalar::Int).map_err(|_| invalid()),
+            Scalar::Text(text) => text.parse::<i32>().map(Scalar::Int).map_err(|_| invalid()),
+            _ => Err(invalid()),
+        },
+        qdb_types::TAG_SHORT => match value {
+            Scalar::Short(_) => Ok(value),
+            Scalar::Int(value) => i16::try_from(value)
+                .map(Scalar::Short)
+                .map_err(|_| invalid()),
+            Scalar::Text(text) => text
+                .parse::<i16>()
+                .map(Scalar::Short)
+                .map_err(|_| invalid()),
+            _ => Err(invalid()),
+        },
+        qdb_types::TAG_LONG => match value {
+            Scalar::Long(_) => Ok(value),
+            Scalar::Int(value) => Ok(Scalar::Long(i64::from(value))),
+            Scalar::Text(text) => text.parse::<i64>().map(Scalar::Long).map_err(|_| invalid()),
+            _ => Err(invalid()),
+        },
+        qdb_types::TAG_FLOAT => match value {
+            Scalar::Float(_) => Ok(value),
+            Scalar::Double(value) => Ok(Scalar::Float(value as f32)),
+            Scalar::Text(text) => text
+                .parse::<f32>()
+                .map(Scalar::Float)
+                .map_err(|_| invalid()),
+            _ => Err(invalid()),
+        },
+        qdb_types::TAG_DOUBLE => match value {
+            Scalar::Double(_) => Ok(value),
+            Scalar::Float(value) => Ok(Scalar::Double(f64::from(value))),
+            Scalar::Int(value) => Ok(Scalar::Double(f64::from(value))),
+            Scalar::Long(value) => Ok(Scalar::Double(value as f64)),
+            Scalar::Text(text) => text
+                .parse::<f64>()
+                .map(Scalar::Double)
+                .map_err(|_| invalid()),
+            _ => Err(invalid()),
+        },
+        qdb_types::TAG_TIMESTAMP => match value {
+            Scalar::Timestamp(_) => Ok(value),
+            Scalar::Long(value) => Ok(Scalar::Timestamp(value)),
+            Scalar::Text(text) => qdb_types::parse_timestamp_micros(&text)
+                .map(Scalar::Timestamp)
+                .ok_or_else(invalid),
+            _ => Err(invalid()),
+        },
+        qdb_types::TAG_DATE => match value {
+            Scalar::Date(_) => Ok(value),
+            Scalar::Text(text) => qdb_types::parse_date_millis(&text)
+                .map(Scalar::Date)
+                .ok_or_else(invalid),
+            _ => Err(invalid()),
+        },
+        _ => Err(Error::new(format!(
+            "unsupported INSERT type for `{column}`"
+        ))),
+    }
+}
+
+struct ParsedInsert<'a> {
+    table_name: String,
+    columns: Option<Vec<String>>,
+    values: Option<Vec<&'a str>>,
+    returning: Option<Vec<String>>,
+}
+
+fn parse_insert(sql: &str) -> Result<ParsedInsert<'_>, Error> {
+    let lower = sql.to_ascii_lowercase();
+    let mut at = skip_keyword(&lower, 0, "insert")?;
+    at = skip_keyword(&lower, at, "into")?;
+    at = skip_space(sql, at);
+    let (table, end) = read_identifier(sql, at)?;
+    at = skip_space(sql, end);
+    let columns = if sql.as_bytes().get(at) == Some(&b'(') {
+        let (body, after) = parenthesized(sql, at)?;
+        at = skip_space(sql, after);
+        Some(
+            split_top_level(body, b',')?
+                .into_iter()
+                .map(|column| {
+                    let (name, end) = read_identifier(column, 0)?;
+                    if !column[end..].trim().is_empty() {
+                        return Err(Error::new("unsupported INSERT target column"));
+                    }
+                    Ok(name.to_ascii_lowercase())
+                })
+                .collect::<Result<Vec<_>, Error>>()?,
+        )
+    } else {
+        None
+    };
+    let lower = sql[at..].to_ascii_lowercase();
+    let (value_at, values_sql) = if lower.starts_with("default values") {
+        (at + "default values".len(), None)
+    } else {
+        let values_offset = lower
+            .find("values")
+            .map(|offset| at + offset)
+            .ok_or_else(|| Error::new("INSERT requires VALUES or DEFAULT VALUES"))?;
+        let mut value_at = skip_space(sql, values_offset + "values".len());
+        let mut rows = Vec::new();
+        loop {
+            if sql.as_bytes().get(value_at) != Some(&b'(') {
+                return Err(Error::new("INSERT VALUES requires parenthesized rows"));
+            }
+            let (body, after) = parenthesized(sql, value_at)?;
+            rows.push(body);
+            value_at = skip_space(sql, after);
+            if sql.as_bytes().get(value_at) != Some(&b',') {
+                break;
+            }
+            value_at = skip_space(sql, value_at + 1);
+        }
+        (value_at, Some(rows))
+    };
+    let rest = sql[value_at..].trim();
+    let returning = if rest.is_empty() {
+        None
+    } else if rest.to_ascii_lowercase().starts_with("returning") {
+        let names = rest["returning".len()..]
+            .split(',')
+            .map(|name| name.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        if names.iter().any(|name| name.is_empty()) {
+            return Err(Error::new("invalid RETURNING column list"));
+        }
+        Some(names)
+    } else {
+        return Err(Error::new("unsupported INSERT clause"));
+    };
+    Ok(ParsedInsert {
+        table_name: table.to_ascii_lowercase(),
+        columns,
+        values: values_sql,
+        returning,
+    })
+}
+
+fn parse_literal(literal: &str) -> Result<Scalar, Error> {
+    let literal = literal.trim();
+    let lower = literal.to_ascii_lowercase();
+    if lower == "null" {
+        return Ok(Scalar::Null);
+    }
+    if lower == "true" || lower == "false" {
+        return Ok(Scalar::Boolean(lower == "true"));
+    }
+    if lower == "now()" || lower == "current_timestamp" {
+        let micros = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| Error::new(format!("system clock before Unix epoch: {error}")))?
+            .as_micros();
+        return i64::try_from(micros)
+            .map(Scalar::Timestamp)
+            .map_err(|_| Error::new("timestamp overflow"));
+    }
+    let literal = literal
+        .strip_suffix("::timestamptz")
+        .or_else(|| literal.strip_suffix("::timestamp"))
+        .unwrap_or(literal)
+        .trim();
+    if literal.starts_with('\'') && literal.ends_with('\'') && literal.len() >= 2 {
+        let content = literal[1..literal.len() - 1].replace("''", "'");
+        return Ok(Scalar::Text(content));
+    }
+    if let Ok(value) = literal.parse::<i64>() {
+        return Ok(Scalar::Long(value));
+    }
+    if let Ok(value) = literal.parse::<f64>() {
+        return Ok(Scalar::Double(value));
+    }
+    Err(Error::new("unsupported INSERT value expression"))
+}
+
+fn row_json(columns: &[String], row: &[Scalar]) -> String {
+    let mut out = String::from("{");
+    for (index, (column, value)) in columns.iter().zip(row).enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        push_json_string(&mut out, column);
+        out.push(':');
+        match value {
+            Scalar::Null => out.push_str("null"),
+            Scalar::Boolean(value) => out.push_str(if *value { "true" } else { "false" }),
+            Scalar::Text(text) => push_json_string(&mut out, text),
+            Scalar::Date(_) | Scalar::Timestamp(_) => {
+                push_json_string(&mut out, &value.to_string())
+            }
+            Scalar::Float(value) if value.is_finite() => out.push_str(&value.to_string()),
+            Scalar::Double(value) if value.is_finite() => out.push_str(&value.to_string()),
+            Scalar::Float(_) | Scalar::Double(_) => out.push_str("null"),
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    out.push('}');
+    out
+}
+
+fn push_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch <= '\u{1f}' => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
+fn json_wrapper_insert(sql: &str) -> Result<&str, Error> {
+    let lower = sql.to_ascii_lowercase();
+    let open = lower
+        .find("(")
+        .ok_or_else(|| Error::new("invalid JSON INSERT wrapper"))?;
+    let (inner, _) = parenthesized(sql, open)?;
+    if !inner
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("insert into ")
+    {
+        return Err(Error::new("unsupported CTE; expected INSERT"));
+    }
+    Ok(inner)
+}
+
+fn json_wrapper_mutation(sql: &str) -> Result<&str, Error> {
+    let open = sql
+        .find('(')
+        .ok_or_else(|| Error::new("invalid JSON mutation wrapper"))?;
+    let (inner, _) = parenthesized(sql, open)?;
+    let lower = inner.trim_start().to_ascii_lowercase();
+    if lower.starts_with("update ") || lower.starts_with("delete from ") {
+        Ok(inner)
+    } else {
+        Err(Error::new("unsupported CTE; expected UPDATE or DELETE"))
+    }
+}
+
+fn is_json_returning_wrapper(sql: &str) -> bool {
+    let lower = sql.trim_start().to_ascii_lowercase();
+    (lower.starts_with("with ins as (")
+        || lower.starts_with("with upd as (")
+        || lower.starts_with("with w as ("))
+        && lower.contains("returning *")
+        && (lower.contains("select to_jsonb(ins)::text from ins")
+            || lower.contains("select to_jsonb(upd)::text from upd")
+            || lower.contains("select to_jsonb(w)::text from w"))
+}
+
+fn is_json_insert_wrapper(sql: &str) -> bool {
+    if !is_json_returning_wrapper(sql) {
+        return false;
+    }
+    let Some(open) = sql.find('(') else {
+        return false;
+    };
+    parenthesized(sql, open).is_ok_and(|(inner, _)| {
+        inner
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("insert into ")
+    })
+}
+
+fn is_json_mutation_wrapper(sql: &str) -> bool {
+    let lower = sql.trim_start().to_ascii_lowercase();
+    (lower.starts_with("with upd as (") || lower.starts_with("with w as ("))
+        && lower.contains("returning *")
+        && lower.contains("select to_jsonb(")
+}
+
+fn is_update(sql: &str) -> bool {
+    sql.trim_start().to_ascii_lowercase().starts_with("update ")
+}
+fn is_delete(sql: &str) -> bool {
+    sql.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("delete from ")
+}
+fn is_drop(sql: &str) -> bool {
+    sql.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("drop table ")
+}
+
+fn is_json_select_wrapper(sql: &str) -> bool {
+    let lower = sql.trim_start().to_ascii_lowercase();
+    lower.starts_with("select to_jsonb(t)::text from (")
+        || lower.starts_with("select coalesce(jsonb_agg(t), '[]'::jsonb)::text from (")
+        || is_json_pluck_wrapper(sql)
+}
+
+fn is_json_pluck_wrapper(sql: &str) -> bool {
+    sql.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("select coalesce(jsonb_agg(x.")
+}
+
+fn execute_json_pluck(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    let (inner, column) = json_pluck_inner(sql)?;
+    let selected = execute_unlocked(data_dir, inner)?;
+    let index = selected
+        .columns
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(&column))
+        .ok_or_else(|| Error::new(format!("column `{column}` does not exist")))?;
+    let values = selected
+        .rows
+        .iter()
+        .map(|row| scalar_json(&row[index]))
+        .collect::<Vec<_>>();
+    Ok(QueryResult {
+        columns: vec!["coalesce".into()],
+        column_types: vec![qdb_types::TAG_STRING],
+        timestamp_index: -1,
+        rows: vec![vec![Scalar::Text(format!("[{}]", values.join(",")))]],
+    })
+}
+
+fn json_pluck_inner(sql: &str) -> Result<(&str, String), Error> {
+    const PREFIX: &str = "select coalesce(jsonb_agg(x.";
+    const MIDDLE: &str = "), '[]'::jsonb)::text from ";
+    let trimmed = sql.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with(PREFIX) {
+        return Err(Error::new("unsupported JSON pluck wrapper"));
+    }
+    let (column, column_end) = read_identifier(trimmed, PREFIX.len())?;
+    let middle_at = skip_space(trimmed, column_end);
+    if !lower[middle_at..].starts_with(MIDDLE) {
+        return Err(Error::new("unsupported JSON pluck wrapper"));
+    }
+    let open = skip_space(trimmed, middle_at + MIDDLE.len());
+    let (inner, end) = parenthesized(trimmed, open)?;
+    if !trimmed[end..].trim().eq_ignore_ascii_case("x") {
+        return Err(Error::new("unsupported JSON pluck wrapper"));
+    }
+    Ok((inner, column))
+}
+
+fn scalar_json(value: &Scalar) -> String {
+    match value {
+        Scalar::Null => "null".into(),
+        Scalar::Boolean(value) => value.to_string(),
+        Scalar::Text(value) => {
+            let mut out = String::new();
+            push_json_string(&mut out, value);
+            out
+        }
+        Scalar::Float(value) if value.is_finite() => value.to_string(),
+        Scalar::Double(value) if value.is_finite() => value.to_string(),
+        Scalar::Float(_) | Scalar::Double(_) => "null".into(),
+        other => other.to_string(),
+    }
+}
+
+struct WithManyQuery {
+    base_sql: String,
+    child_table: String,
+    foreign_key: String,
+    json_key: String,
+}
+
+fn execute_json_with_many(
+    data_dir: &Path,
+    sql: &str,
+    aggregate: bool,
+) -> Result<Option<String>, Error> {
+    let query = parse_with_many_query(sql)?;
+    let parents = execute_select(data_dir, &query.base_sql)?;
+    let parent_id_index = parents
+        .columns
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case("id"))
+        .ok_or_else(|| Error::new("with_many parent query requires an id column"))?;
+    let child = open_table(data_dir, &query.child_table)?;
+    let foreign_key_index = child
+        .column_index(&query.foreign_key)
+        .ok_or_else(|| Error::new(format!("column `{}` does not exist", query.foreign_key)))?;
+    let mut json_rows = Vec::with_capacity(parents.rows.len());
+    for parent in &parents.rows {
+        let id = &parent[parent_id_index];
+        let child_json = (0..child.row_count())
+            .filter(|row_index| scalar_equal(&child.columns[foreign_key_index][*row_index], id))
+            .map(|row_index| {
+                let row = child
+                    .columns
+                    .iter()
+                    .map(|column| column[row_index].clone())
+                    .collect::<Vec<_>>();
+                row_json(
+                    &child
+                        .meta
+                        .columns
+                        .iter()
+                        .map(|column| column.name.clone())
+                        .collect::<Vec<_>>(),
+                    &row,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut parent_json = row_json(&parents.columns, parent);
+        parent_json.pop();
+        if parent_json.len() > 1 {
+            parent_json.push(',');
+        }
+        push_json_string(&mut parent_json, &query.json_key);
+        parent_json.push(':');
+        parent_json.push('[');
+        parent_json.push_str(&child_json.join(","));
+        parent_json.push_str("]}");
+        json_rows.push(parent_json);
+    }
+    if aggregate {
+        Ok(Some(format!("[{}]", json_rows.join(","))))
+    } else {
+        Ok(json_rows.into_iter().next())
+    }
+}
+
+fn parse_with_many_query(sql: &str) -> Result<WithManyQuery, Error> {
+    let from_at = find_keyword_outside(sql, 6, "from")
+        .ok_or_else(|| Error::new("with_many query requires FROM"))?;
+    let projections = split_top_level(&sql[6..from_at], b',')?;
+    if projections.len() != 2 || !projections[0].trim().eq_ignore_ascii_case("t.*") {
+        return Err(Error::new("unsupported Seawater with_many projection"));
+    }
+    const PREFIX: &str = "coalesce((select jsonb_agg(c) from ";
+    const SUFFIX: &str = "), '[]'::jsonb) as ";
+    let extra = projections[1].trim();
+    let lower = extra.to_ascii_lowercase();
+    if !lower.starts_with(PREFIX) {
+        return Err(Error::new("unsupported Seawater with_many expression"));
+    }
+    let mut at = PREFIX.len();
+    let (child_table, end) = read_identifier(extra, at)?;
+    at = skip_keyword(&lower, end, "c")?;
+    at = skip_keyword(&lower, at, "where")?;
+    let (child_alias, end) = read_identifier(extra, at)?;
+    if !child_alias.eq_ignore_ascii_case("c") || extra.as_bytes().get(end) != Some(&b'.') {
+        return Err(Error::new("unsupported Seawater with_many child reference"));
+    }
+    let (foreign_key, end) = read_identifier(extra, end + 1)?;
+    at = skip_space(extra, end);
+    if extra.as_bytes().get(at) != Some(&b'=') {
+        return Err(Error::new("unsupported Seawater with_many predicate"));
+    }
+    let (parent_alias, end) = read_identifier(extra, at + 1)?;
+    if !parent_alias.eq_ignore_ascii_case("t") || extra.as_bytes().get(end) != Some(&b'.') {
+        return Err(Error::new(
+            "unsupported Seawater with_many parent reference",
+        ));
+    }
+    let (parent_key, end) = read_identifier(extra, end + 1)?;
+    if !parent_key.eq_ignore_ascii_case("id") {
+        return Err(Error::new(
+            "Seawater with_many currently requires parent id",
+        ));
+    }
+    at = skip_space(extra, end);
+    if !lower[at..].starts_with(SUFFIX) {
+        return Err(Error::new(
+            "unsupported Seawater with_many aggregate suffix",
+        ));
+    }
+    at = skip_space(extra, at + SUFFIX.len());
+    let (json_key, end) = read_identifier(extra, at)?;
+    if !extra[end..].trim().is_empty() {
+        return Err(Error::new("unsupported Seawater with_many clause"));
+    }
+    Ok(WithManyQuery {
+        base_sql: format!("SELECT * {}", &sql[from_at..]),
+        child_table: child_table.to_ascii_lowercase(),
+        foreign_key: foreign_key.to_ascii_lowercase(),
+        json_key: json_key.to_ascii_lowercase(),
+    })
+}
+
+struct WithOneQuery {
+    base_sql: String,
+    parent_table: String,
+    foreign_key: String,
+    json_key: String,
+}
+
+fn execute_json_with_one(
+    data_dir: &Path,
+    sql: &str,
+    aggregate: bool,
+) -> Result<Option<String>, Error> {
+    let query = parse_with_one_query(sql)?;
+    let children = execute_select(data_dir, &query.base_sql)?;
+    let foreign_key_index = children
+        .columns
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(&query.foreign_key))
+        .ok_or_else(|| Error::new(format!("column `{}` does not exist", query.foreign_key)))?;
+    let parent = open_table(data_dir, &query.parent_table)?;
+    let id_index = parent
+        .column_index("id")
+        .ok_or_else(|| Error::new("with_one parent table requires an id column"))?;
+    let parent_columns = parent
+        .meta
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect::<Vec<_>>();
+    let mut json_rows = Vec::with_capacity(children.rows.len());
+    for child_row in &children.rows {
+        let foreign_key = &child_row[foreign_key_index];
+        let related = (0..parent.row_count())
+            .find(|row_index| scalar_equal(&parent.columns[id_index][*row_index], foreign_key))
+            .map(|row_index| {
+                let row = parent
+                    .columns
+                    .iter()
+                    .map(|column| column[row_index].clone())
+                    .collect::<Vec<_>>();
+                row_json(&parent_columns, &row)
+            })
+            .unwrap_or_else(|| "null".into());
+        json_rows.push(row_json_with_extra(
+            &children.columns,
+            child_row,
+            &query.json_key,
+            &related,
+        ));
+    }
+    if aggregate {
+        Ok(Some(format!("[{}]", json_rows.join(","))))
+    } else {
+        Ok(json_rows.into_iter().next())
+    }
+}
+
+fn parse_with_one_query(sql: &str) -> Result<WithOneQuery, Error> {
+    let from_at = find_keyword_outside(sql, 6, "from")
+        .ok_or_else(|| Error::new("with_one query requires FROM"))?;
+    let projections = split_top_level(&sql[6..from_at], b',')?;
+    if projections.len() != 2 || !projections[0].trim().eq_ignore_ascii_case("t.*") {
+        return Err(Error::new("unsupported Seawater with_one projection"));
+    }
+    const PREFIX: &str = "(select to_jsonb(p) from ";
+    const SUFFIX: &str = ") as ";
+    let extra = projections[1].trim();
+    let lower = extra.to_ascii_lowercase();
+    if !lower.starts_with(PREFIX) {
+        return Err(Error::new("unsupported Seawater with_one expression"));
+    }
+    let (parent_table, end) = read_identifier(extra, PREFIX.len())?;
+    let mut at = skip_keyword(&lower, end, "p")?;
+    at = skip_keyword(&lower, at, "where")?;
+    let (parent_alias, end) = read_identifier(extra, at)?;
+    if !parent_alias.eq_ignore_ascii_case("p") || extra.as_bytes().get(end) != Some(&b'.') {
+        return Err(Error::new("unsupported Seawater with_one parent reference"));
+    }
+    let (parent_id, end) = read_identifier(extra, end + 1)?;
+    if !parent_id.eq_ignore_ascii_case("id") {
+        return Err(Error::new("Seawater with_one currently requires parent id"));
+    }
+    at = skip_space(extra, end);
+    if extra.as_bytes().get(at) != Some(&b'=') {
+        return Err(Error::new("unsupported Seawater with_one predicate"));
+    }
+    let (child_alias, end) = read_identifier(extra, at + 1)?;
+    if !child_alias.eq_ignore_ascii_case("t") || extra.as_bytes().get(end) != Some(&b'.') {
+        return Err(Error::new("unsupported Seawater with_one child reference"));
+    }
+    let (foreign_key, end) = read_identifier(extra, end + 1)?;
+    at = skip_space(extra, end);
+    if !lower[at..].starts_with(SUFFIX) {
+        return Err(Error::new("unsupported Seawater with_one suffix"));
+    }
+    at = skip_space(extra, at + SUFFIX.len());
+    let (json_key, end) = read_identifier(extra, at)?;
+    if !extra[end..].trim().is_empty() {
+        return Err(Error::new("unsupported Seawater with_one clause"));
+    }
+    Ok(WithOneQuery {
+        base_sql: format!("SELECT * {}", &sql[from_at..]),
+        parent_table: parent_table.to_ascii_lowercase(),
+        foreign_key: foreign_key.to_ascii_lowercase(),
+        json_key: json_key.to_ascii_lowercase(),
+    })
+}
+
+fn row_json_with_extra(columns: &[String], row: &[Scalar], key: &str, json_value: &str) -> String {
+    let mut result = row_json(columns, row);
+    result.pop();
+    if result.len() > 1 {
+        result.push(',');
+    }
+    push_json_string(&mut result, key);
+    result.push(':');
+    result.push_str(json_value);
+    result.push('}');
+    result
+}
+
+fn is_schema_columns_query(sql: &str) -> bool {
+    sql.to_ascii_lowercase()
+        .contains("from information_schema.columns")
+}
+
+fn schema_columns(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    let lower = sql.to_ascii_lowercase();
+    let key = "table_name";
+    let key_at = lower
+        .find(key)
+        .ok_or_else(|| Error::new("information_schema.columns requires table_name"))?;
+    let after_key = skip_space(sql, key_at + key.len());
+    if sql.as_bytes().get(after_key) != Some(&b'=') {
+        return Err(Error::new(
+            "information_schema.columns supports table_name equality only",
+        ));
+    }
+    let value_start = skip_space(sql, after_key + 1);
+    let value_end = lower[value_start..]
+        .find(" order by ")
+        .map_or(sql.len(), |offset| value_start + offset);
+    let table_name = match parse_literal(sql[value_start..value_end].trim())? {
+        Scalar::Text(value) => value,
+        _ => {
+            return Err(Error::new(
+                "information_schema.columns table_name must be text",
+            ))
+        }
+    };
+    let table = open_table(data_dir, &table_name)?;
+    let rows = table
+        .meta
+        .columns
+        .iter()
+        .map(|column| {
+            vec![
+                Scalar::Text(column.name.clone()),
+                Scalar::Text(postgres_data_type(column.tag).to_string()),
+            ]
+        })
+        .collect();
+    Ok(QueryResult {
+        columns: vec!["column_name".into(), "data_type".into()],
+        column_types: vec![qdb_types::TAG_STRING, qdb_types::TAG_STRING],
+        timestamp_index: -1,
+        rows,
+    })
+}
+
+fn postgres_data_type(tag: i32) -> &'static str {
+    match qdb_types::type_tag(tag) {
+        qdb_types::TAG_BOOLEAN => "boolean",
+        qdb_types::TAG_BYTE | qdb_types::TAG_SHORT => "smallint",
+        qdb_types::TAG_CHAR => "character",
+        qdb_types::TAG_INT => "integer",
+        qdb_types::TAG_LONG => "bigint",
+        qdb_types::TAG_DATE => "date",
+        qdb_types::TAG_TIMESTAMP => "timestamp with time zone",
+        qdb_types::TAG_FLOAT => "real",
+        qdb_types::TAG_DOUBLE => "double precision",
+        qdb_types::TAG_STRING | qdb_types::TAG_SYMBOL | qdb_types::TAG_VARCHAR => "text",
+        _ => "USER-DEFINED",
+    }
+}
+
+fn json_select_inner(sql: &str) -> Result<(&str, bool), Error> {
+    let lower = sql.trim_start().to_ascii_lowercase();
+    let aggregate = lower.starts_with("select coalesce(jsonb_agg(t), '[]'::jsonb)::text from (");
+    let offset = if aggregate {
+        "select coalesce(jsonb_agg(t), '[]'::jsonb)::text from ".len()
+    } else {
+        "select to_jsonb(t)::text from ".len()
+    };
+    let trimmed = sql.trim_start();
+    let open = skip_space(trimmed, offset);
+    let (inner, end) = parenthesized(trimmed, open)?;
+    let suffix = trimmed[end..].trim().to_ascii_lowercase();
+    if aggregate {
+        if suffix != "t" && suffix != "as t" {
+            return Err(Error::new("unsupported JSON aggregate wrapper"));
+        }
+    } else if suffix != "t" && suffix != "as t" && suffix != "t limit 1" && suffix != "as t limit 1"
+    {
+        return Err(Error::new("unsupported JSON row wrapper"));
+    }
+    Ok((inner, aggregate))
+}
+
+fn is_create(sql: &str) -> bool {
+    sql.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("create table")
+}
+
+fn is_alter(sql: &str) -> bool {
+    sql.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("alter table ")
+}
+
+fn is_insert(sql: &str) -> bool {
+    sql.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("insert into")
+}
+
+fn is_transaction_control(sql: &str) -> bool {
+    matches!(
+        sql.trim()
+            .trim_end_matches(';')
+            .to_ascii_lowercase()
+            .as_str(),
+        "begin" | "begin transaction" | "commit" | "commit transaction" | "rollback"
+    )
+}
+
+fn empty_result() -> QueryResult {
+    QueryResult {
+        columns: Vec::new(),
+        column_types: Vec::new(),
+        timestamp_index: -1,
+        rows: Vec::new(),
+    }
+}
+
+fn split_statements(sql: &str) -> Result<Vec<&str>, Error> {
+    let mut statements = Vec::new();
+    let mut start = 0;
+    let mut in_string = false;
+    let mut depth = 0_i32;
+    let bytes = sql.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' => {
+                if in_string && bytes.get(index + 1) == Some(&b'\'') {
+                    index += 1;
+                } else {
+                    in_string = !in_string;
+                }
+            }
+            b'(' if !in_string => depth += 1,
+            b')' if !in_string => depth -= 1,
+            b';' if !in_string && depth == 0 => {
+                statements.push(sql[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if in_string || depth != 0 {
+        return Err(Error::new("unterminated SQL string or parentheses"));
+    }
+    statements.push(sql[start..].trim());
+    Ok(statements
+        .into_iter()
+        .filter(|statement| !statement.is_empty())
+        .collect())
+}
+
+pub fn final_statement(sql: &str) -> Option<&str> {
+    split_statements(sql).ok()?.into_iter().last()
+}
+
+fn split_top_level(input: &str, delimiter: u8) -> Result<Vec<&str>, Error> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_string = false;
+    let mut depth = 0_i32;
+    let bytes = input.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' => {
+                if in_string && bytes.get(index + 1) == Some(&b'\'') {
+                    index += 1;
+                } else {
+                    in_string = !in_string;
+                }
+            }
+            b'(' if !in_string => depth += 1,
+            b')' if !in_string => depth -= 1,
+            byte if byte == delimiter && !in_string && depth == 0 => {
+                parts.push(&input[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if in_string || depth != 0 {
+        return Err(Error::new("unterminated SQL string or parentheses"));
+    }
+    parts.push(&input[start..]);
+    Ok(parts)
+}
+
+fn parenthesized(input: &str, open: usize) -> Result<(&str, usize), Error> {
+    if input.as_bytes().get(open) != Some(&b'(') {
+        return Err(Error::new("expected `(`"));
+    }
+    let bytes = input.as_bytes();
+    let mut depth = 0_i32;
+    let mut in_string = false;
+    let mut index = open;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' => {
+                if in_string && bytes.get(index + 1) == Some(&b'\'') {
+                    index += 1;
+                } else {
+                    in_string = !in_string;
+                }
+            }
+            b'(' if !in_string => depth += 1,
+            b')' if !in_string => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((&input[open + 1..index], index + 1));
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    Err(Error::new("unterminated SQL parentheses"))
+}
+
+fn skip_space(input: &str, mut at: usize) -> usize {
+    while input
+        .as_bytes()
+        .get(at)
+        .is_some_and(u8::is_ascii_whitespace)
+    {
+        at += 1;
+    }
+    at
+}
+
+fn skip_keyword(input: &str, at: usize, keyword: &str) -> Result<usize, Error> {
+    let at = skip_space(input, at);
+    if input[at..]
+        .get(..keyword.len())
+        .is_some_and(|part| part.eq_ignore_ascii_case(keyword))
+        && input
+            .as_bytes()
+            .get(at + keyword.len())
+            .is_some_and(u8::is_ascii_whitespace)
+    {
+        Ok(skip_space(input, at + keyword.len()))
+    } else {
+        Err(Error::new(format!("expected `{keyword}`")))
+    }
+}
+
+fn read_identifier(input: &str, at: usize) -> Result<(String, usize), Error> {
+    let start = skip_space(input, at);
+    let bytes = input.as_bytes();
+    let mut end = start;
+    if bytes.get(start) == Some(&b'"') {
+        end += 1;
+        let content_start = end;
+        while end < bytes.len() && bytes[end] != b'"' {
+            end += 1;
+        }
+        if end == bytes.len() {
+            return Err(Error::new("unterminated quoted identifier"));
+        }
+        return Ok((input[content_start..end].to_string(), end + 1));
+    }
+    while bytes
+        .get(end)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    {
+        end += 1;
+    }
+    if end == start {
+        return Err(Error::new("expected SQL identifier"));
+    }
+    Ok((input[start..end].to_string(), end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn data_dir() -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-crud-test-{nonce}"))
+    }
+
+    #[test]
+    fn creates_native_table_and_insert_returning_persists_rows() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE posts (id bigserial PRIMARY KEY, title text NOT NULL, body text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now())",
+        )
+        .unwrap();
+        let result = execute(
+            &root,
+            "WITH ins AS (INSERT INTO posts (title, body) VALUES ('hello', 'world') RETURNING *) SELECT to_jsonb(ins)::text FROM ins",
+        )
+        .unwrap();
+        assert_eq!(result.columns, vec!["to_jsonb"]);
+        assert!(
+            matches!(&result.rows[0][0], Scalar::Text(json) if json.contains("\"id\":1") && json.contains("\"title\":\"hello\"") && json.contains("\"body\":\"world\""))
+        );
+
+        let stored = open_table(&root, "posts").unwrap();
+        assert_eq!(stored.row_count(), 1);
+        assert_eq!(stored.meta.timestamp_index, -1);
+        assert_eq!(stored.columns[0], vec![Scalar::Long(1)]);
+        assert_eq!(stored.columns[1], vec![Scalar::Text("hello".into())]);
+        assert_eq!(stored.columns[2], vec![Scalar::Text("world".into())]);
+        assert!(matches!(stored.columns[3][0], Scalar::Timestamp(_)));
+
+        let read = execute_select(&root, "SELECT id, title, body FROM posts").unwrap();
+        assert_eq!(read.rows.len(), 1);
+        assert_eq!(read.rows[0][0], Scalar::Long(1));
+        assert_eq!(read.rows[0][1], Scalar::Text("hello".into()));
+        let one = execute(
+            &root,
+            "SELECT to_jsonb(t)::text FROM (SELECT * FROM posts WHERE id = 1) t LIMIT 1",
+        )
+        .unwrap();
+        assert!(
+            matches!(&one.rows[0][0], Scalar::Text(json) if json.contains("\"title\":\"hello\""))
+        );
+        let all = execute(
+            &root,
+            "SELECT coalesce(jsonb_agg(t), '[]'::jsonb)::text FROM (SELECT * FROM posts ORDER BY id DESC) t",
+        )
+        .unwrap();
+        assert!(
+            matches!(&all.rows[0][0], Scalar::Text(json) if json.starts_with("[{") && json.contains("\"id\":1"))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn seawater_uniqueness_select_one_returns_one_for_each_match() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE posts (id bigserial, slug text)").unwrap();
+        execute(
+            &root,
+            "INSERT INTO posts (slug) VALUES ('same'), ('same'), ('other')",
+        )
+        .unwrap();
+
+        let duplicate = execute_select(
+            &root,
+            "SELECT 1 FROM posts WHERE slug = 'same' AND id <> 1 LIMIT 1",
+        )
+        .unwrap();
+        assert_eq!(duplicate.columns, vec!["1"]);
+        assert_eq!(duplicate.column_types, vec![TAG_INT]);
+        assert_eq!(duplicate.rows, vec![vec![Scalar::Int(1)]]);
+
+        let unique_for_record = execute_select(
+            &root,
+            "SELECT 1 FROM posts WHERE slug = 'same' AND id <> 2 LIMIT 1",
+        )
+        .unwrap();
+        assert_eq!(unique_for_record.rows, vec![vec![Scalar::Int(1)]]);
+
+        let no_duplicate = execute_select(
+            &root,
+            "SELECT 1 FROM posts WHERE slug = 'other' AND id <> 3 LIMIT 1",
+        )
+        .unwrap();
+        assert!(no_duplicate.rows.is_empty());
+    }
+
+    #[test]
+    fn multi_values_insert_validates_then_publishes_native_rows_and_returns_each() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE comments (id bigserial, article_id bigint, body text)",
+        )
+        .unwrap();
+        let inserted = execute(
+            &root,
+            "INSERT INTO comments (article_id, body) VALUES (7, 'uno'), (7, 'dos, también') RETURNING id, body",
+        )
+        .unwrap();
+        assert_eq!(inserted.rows.len(), 2);
+        assert_eq!(
+            inserted.rows[0],
+            vec![Scalar::Long(1), Scalar::Text("uno".into())]
+        );
+        assert_eq!(
+            inserted.rows[1],
+            vec![Scalar::Long(2), Scalar::Text("dos, también".into())]
+        );
+
+        let stored = open_table(&root, "comments").unwrap();
+        assert_eq!(stored.row_count(), 2);
+        assert_eq!(stored.columns[0], vec![Scalar::Long(1), Scalar::Long(2)]);
+
+        let wrapped = execute(
+            &root,
+            "WITH ins AS (INSERT INTO comments (article_id, body) VALUES (8, 'tres'), (8, 'cuatro') RETURNING *) SELECT to_jsonb(ins)::text FROM ins",
+        )
+        .unwrap();
+        assert_eq!(wrapped.rows.len(), 2);
+        assert!(matches!(&wrapped.rows[0][0], Scalar::Text(json) if json.contains("\"id\":3")));
+        assert!(matches!(&wrapped.rows[1][0], Scalar::Text(json) if json.contains("\"id\":4")));
+
+        let before_bad_batch = open_table(&root, "comments").unwrap().row_count();
+        let invalid = execute(
+            &root,
+            "INSERT INTO comments (article_id, body) VALUES (8, 'valid'), ('not a number', 'invalid')",
+        );
+        assert!(invalid.is_err());
+        assert_eq!(
+            open_table(&root, "comments").unwrap().row_count(),
+            before_bad_batch
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rust_written_multi_values_table_reopens_in_the_native_fixture() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/h1_write/multi_values");
+        let result = execute_select(
+            &fixture,
+            "SELECT id, article_id, body FROM comments ORDER BY id",
+        )
+        .unwrap();
+        assert_eq!(result.columns, vec!["id", "article_id", "body"]);
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![Scalar::Long(1), Scalar::Long(7), Scalar::Text("uno".into())],
+                vec![
+                    Scalar::Long(2),
+                    Scalar::Long(7),
+                    Scalar::Text("dos, también".into())
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn describe_insert_does_not_execute_it() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE posts (id bigserial, title text)").unwrap();
+        let description = describe(
+            &root,
+            "WITH ins AS (INSERT INTO posts (title) VALUES ('hello') RETURNING *) SELECT to_jsonb(ins)::text FROM ins",
+        )
+        .unwrap();
+        assert_eq!(description.columns, vec!["to_jsonb"]);
+        assert_eq!(open_table(&root, "posts").unwrap().row_count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn updates_and_deletes_rows_in_native_table_and_return_json() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE posts (id bigserial, title text)").unwrap();
+        execute(&root, "INSERT INTO posts (title) VALUES ('first')").unwrap();
+        execute(&root, "INSERT INTO posts (title) VALUES ('second')").unwrap();
+        let updated = execute(&root, "WITH w AS (UPDATE posts SET title = 'changed' WHERE id = 1 RETURNING *) SELECT to_jsonb(w)::text FROM w").unwrap();
+        assert!(
+            matches!(&updated.rows[0][0], Scalar::Text(json) if json.contains("\"title\":\"changed\""))
+        );
+        let stored = open_table(&root, "posts").unwrap();
+        assert_eq!(stored.row_count(), 2);
+        assert_eq!(stored.columns[1][0], Scalar::Text("changed".into()));
+        assert_eq!(stored.columns[1][1], Scalar::Text("second".into()));
+        let deleted = execute(&root, "DELETE FROM posts WHERE id = 2").unwrap();
+        assert_eq!(deleted.rows.len(), 1);
+        let stored = open_table(&root, "posts").unwrap();
+        assert_eq!(stored.row_count(), 1);
+        assert_eq!(stored.columns[0], vec![Scalar::Long(1)]);
+        let no_match = execute(&root, "WITH w AS (UPDATE posts SET title = 'missing' WHERE id = 99 RETURNING *) SELECT to_jsonb(w)::text FROM w").unwrap();
+        assert!(no_match.rows.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn delete_all_without_where_rewrites_native_table_to_zero_rows() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE comments (id bigserial, body text)").unwrap();
+        execute(&root, "INSERT INTO comments (body) VALUES ('uno'), ('dos')").unwrap();
+        let deleted = execute(&root, "DELETE FROM \"comments\"").unwrap();
+        assert_eq!(deleted.rows.len(), 2);
+        assert_eq!(open_table(&root, "comments").unwrap().row_count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn describe_update_does_not_rewrite_rows() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE posts (id bigserial, title text)").unwrap();
+        execute(&root, "INSERT INTO posts (title) VALUES ('before')").unwrap();
+        let description = describe(&root, "WITH w AS (UPDATE posts SET title = 'after' WHERE id = 1 RETURNING *) SELECT to_jsonb(w)::text FROM w").unwrap();
+        assert_eq!(description.columns, vec!["to_jsonb"]);
+        assert_eq!(
+            open_table(&root, "posts").unwrap().columns[1][0],
+            Scalar::Text("before".into())
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reports_seawater_information_schema_columns_in_ordinal_order() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE posts (id bigserial, title text, created_at timestamptz)",
+        )
+        .unwrap();
+        let sql = "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'posts' ORDER BY ordinal_position";
+        let result = execute(&root, sql).unwrap();
+        assert_eq!(result.columns, vec!["column_name", "data_type"]);
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![Scalar::Text("id".into()), Scalar::Text("bigint".into())],
+                vec![Scalar::Text("title".into()), Scalar::Text("text".into())],
+                vec![
+                    Scalar::Text("created_at".into()),
+                    Scalar::Text("timestamp with time zone".into())
+                ],
+            ]
+        );
+        assert_eq!(describe(&root, sql).unwrap().rows.len(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn seawater_pluck_wrapper_returns_a_json_array_of_values() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE posts (id bigserial, title text)").unwrap();
+        execute(
+            &root,
+            "INSERT INTO posts (title) VALUES ('uno'), ('dos, también')",
+        )
+        .unwrap();
+        let result = execute(
+            &root,
+            "SELECT coalesce(jsonb_agg(x.\"title\"), '[]'::jsonb)::text FROM (SELECT t.* FROM \"posts\" t ORDER BY t.\"id\" ASC) x",
+        )
+        .unwrap();
+        assert_eq!(result.columns, vec!["coalesce"]);
+        assert_eq!(
+            describe(
+                &root,
+                "SELECT coalesce(jsonb_agg(x.\"title\"), '[]'::jsonb)::text FROM (SELECT t.* FROM \"posts\" t ORDER BY t.\"id\" ASC) x"
+            )
+            .unwrap()
+            .columns,
+            vec!["coalesce"]
+        );
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Text("[\"uno\",\"dos, también\"]".into())]]
+        );
+        let all = execute(
+            &root,
+            "SELECT coalesce(jsonb_agg(t), '[]'::jsonb)::text FROM (SELECT t.* FROM \"posts\" t ORDER BY t.\"id\" ASC) t",
+        )
+        .unwrap();
+        assert_eq!(
+            all.rows,
+            vec![vec![Scalar::Text(
+                "[{\"id\":1,\"title\":\"uno\"},{\"id\":2,\"title\":\"dos, también\"}]".into()
+            )]]
+        );
+        let empty = execute(
+            &root,
+            "SELECT coalesce(jsonb_agg(x.\"title\"), '[]'::jsonb)::text FROM (SELECT t.* FROM \"posts\" t WHERE t.\"id\" > 10) x",
+        )
+        .unwrap();
+        assert_eq!(empty.rows, vec![vec![Scalar::Text("[]".into())]]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn seawater_with_many_wrapper_embeds_matching_children_as_json() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE posts (id bigserial, title text)").unwrap();
+        execute(
+            &root,
+            "CREATE TABLE comments (id bigserial, article_id bigint, body text)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO posts (title) VALUES ('uno'), ('dos')").unwrap();
+        execute(
+            &root,
+            "INSERT INTO comments (article_id, body) VALUES (1, 'hijo uno'), (1, 'hijo dos')",
+        )
+        .unwrap();
+        let result = execute(
+            &root,
+            "SELECT coalesce(jsonb_agg(t), '[]'::jsonb)::text FROM (SELECT t.*, coalesce((SELECT jsonb_agg(c) FROM \"comments\" c WHERE c.\"article_id\" = t.id), '[]'::jsonb) AS \"comments\" FROM \"posts\" t ORDER BY t.\"id\" ASC) t",
+        )
+        .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Text(
+                "[{\"id\":1,\"title\":\"uno\",\"comments\":[{\"id\":1,\"article_id\":1,\"body\":\"hijo uno\"},{\"id\":2,\"article_id\":1,\"body\":\"hijo dos\"}]},{\"id\":2,\"title\":\"dos\",\"comments\":[]}]"
+                    .into()
+            )]]
+        );
+        let first = execute(
+            &root,
+            "SELECT to_jsonb(t)::text FROM (SELECT t.*, coalesce((SELECT jsonb_agg(c) FROM \"comments\" c WHERE c.\"article_id\" = t.id), '[]'::jsonb) AS \"comments\" FROM \"posts\" t WHERE t.\"id\" = 1 LIMIT 1) t",
+        )
+        .unwrap();
+        assert_eq!(
+            first.rows,
+            vec![vec![Scalar::Text(
+                "{\"id\":1,\"title\":\"uno\",\"comments\":[{\"id\":1,\"article_id\":1,\"body\":\"hijo uno\"},{\"id\":2,\"article_id\":1,\"body\":\"hijo dos\"}]}".into()
+            )]]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn seawater_with_one_wrapper_embeds_parent_or_json_null() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE posts (id bigserial, title text)").unwrap();
+        execute(
+            &root,
+            "CREATE TABLE comments (id bigserial, article_id bigint, body text)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO posts (title) VALUES ('parent')").unwrap();
+        execute(
+            &root,
+            "INSERT INTO comments (article_id, body) VALUES (1, 'child'), (99, 'orphan')",
+        )
+        .unwrap();
+        let result = execute(
+            &root,
+            "SELECT coalesce(jsonb_agg(t), '[]'::jsonb)::text FROM (SELECT t.*, (SELECT to_jsonb(p) FROM \"posts\" p WHERE p.id = t.\"article_id\") AS \"article\" FROM \"comments\" t ORDER BY t.\"id\" ASC) t",
+        )
+        .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Text(
+                "[{\"id\":1,\"article_id\":1,\"body\":\"child\",\"article\":{\"id\":1,\"title\":\"parent\"}},{\"id\":2,\"article_id\":99,\"body\":\"orphan\",\"article\":null}]".into()
+            )]]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn update_all_and_delete_all_use_the_sql_filter_and_return_affected_counts() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE posts (id bigserial, title text, published boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO posts (title, published) VALUES ('one', true)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO posts (title, published) VALUES ('two', true)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO posts (title, published) VALUES ('three', false)",
+        )
+        .unwrap();
+        let updated = execute(
+            &root,
+            "UPDATE posts SET title = 'contains where and returning words' WHERE published = true RETURNING id, title",
+        )
+        .unwrap();
+        assert_eq!(updated.rows.len(), 2);
+        assert_eq!(
+            updated.rows[0],
+            vec![
+                Scalar::Long(1),
+                Scalar::Text("contains where and returning words".into())
+            ]
+        );
+        assert_eq!(
+            updated.rows[1],
+            vec![
+                Scalar::Long(2),
+                Scalar::Text("contains where and returning words".into())
+            ]
+        );
+        let deleted = execute(
+            &root,
+            "DELETE FROM posts WHERE title = 'contains where and returning words'",
+        )
+        .unwrap();
+        assert_eq!(deleted.rows.len(), 2);
+        let remaining = open_table(&root, "posts").unwrap();
+        assert_eq!(remaining.row_count(), 1);
+        assert_eq!(remaining.columns[0], vec![Scalar::Long(3)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn executes_seawater_migration_batch_and_persists_version_row() {
+        let root = data_dir();
+        execute(
+            &root,
+            "BEGIN; CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()); CREATE TABLE posts (id bigserial PRIMARY KEY, title text NOT NULL, body text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now()); INSERT INTO schema_migrations (version) VALUES ('001'); COMMIT",
+        )
+        .unwrap();
+        let versions = open_table(&root, "schema_migrations").unwrap();
+        assert_eq!(versions.row_count(), 1);
+        assert_eq!(versions.columns[0], vec![Scalar::Text("001".into())]);
+        assert!(matches!(versions.columns[1][0], Scalar::Timestamp(_)));
+        let posts = open_table(&root, "posts").unwrap();
+        assert_eq!(posts.row_count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn seawater_record_default_values_use_native_id_boolean_and_timestamp_columns() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE records (id bigserial PRIMARY KEY, enabled boolean DEFAULT false, created_at timestamptz DEFAULT now())",
+        )
+        .unwrap();
+
+        let inserted = execute(
+            &root,
+            "WITH w AS (INSERT INTO records DEFAULT VALUES RETURNING *) SELECT to_jsonb(w)::text FROM w",
+        )
+        .unwrap();
+        assert_eq!(inserted.rows.len(), 1);
+        assert!(
+            matches!(&inserted.rows[0][0], Scalar::Text(json)
+            if json.contains("\"id\":1")
+                && json.contains("\"enabled\":false")
+                && json.contains("\"created_at\":\"")),
+            "{inserted:?}"
+        );
+
+        let stored = open_table(&root, "records").unwrap();
+        assert_eq!(stored.columns[0], vec![Scalar::Long(1)]);
+        assert_eq!(stored.columns[1], vec![Scalar::Boolean(false)]);
+        assert!(matches!(stored.columns[2][0], Scalar::Timestamp(_)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_schema_defaults_survive_commit_and_explicit_null_bypasses_default() {
+        let root = data_dir();
+        execute(
+            &root,
+            "BEGIN; CREATE TABLE articles (id bigserial PRIMARY KEY, title text NOT NULL DEFAULT 'untitled', rating int DEFAULT 7, note text DEFAULT 'n/a'); COMMIT",
+        )
+        .unwrap();
+        let inserted = execute(&root, "INSERT INTO articles DEFAULT VALUES RETURNING *").unwrap();
+        assert_eq!(
+            inserted.rows,
+            vec![vec![
+                Scalar::Long(1),
+                Scalar::Text("untitled".into()),
+                Scalar::Int(7),
+                Scalar::Text("n/a".into()),
+            ]]
+        );
+
+        let explicit_null = execute(
+            &root,
+            "INSERT INTO articles (title, rating, note) VALUES ('explicit', NULL, NULL) RETURNING *",
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_null.rows,
+            vec![vec![
+                Scalar::Long(2),
+                Scalar::Text("explicit".into()),
+                Scalar::Null,
+                Scalar::Null,
+            ]]
+        );
+        assert!(
+            open_table(&root, SCHEMA_DEFAULTS_TABLE)
+                .unwrap()
+                .row_count()
+                >= 3
+        );
+
+        execute(&root, "DROP TABLE articles").unwrap();
+        execute(&root, "CREATE TABLE articles (id bigserial, title text)").unwrap();
+        let recreated = execute(&root, "INSERT INTO articles DEFAULT VALUES RETURNING *").unwrap();
+        assert_eq!(recreated.rows, vec![vec![Scalar::Long(1), Scalar::Null]]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn alter_add_column_rewrites_native_rows_and_publishes_schema_atomically() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE posts (id bigint PRIMARY KEY, title text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO posts (id, title) VALUES (1, 'Ada'), (2, 'Grace')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "ALTER TABLE posts ADD COLUMN active boolean NOT NULL DEFAULT false",
+        )
+        .unwrap();
+        let selected = execute(&root, "SELECT id, active FROM posts ORDER BY id").unwrap();
+        assert_eq!(
+            selected.rows,
+            vec![
+                vec![Scalar::Long(1), Scalar::Boolean(false)],
+                vec![Scalar::Long(2), Scalar::Boolean(false)],
+            ]
+        );
+        execute(
+            &root,
+            "INSERT INTO posts (id, title) VALUES (3, 'Katherine')",
+        )
+        .unwrap();
+        assert!(execute(&root, "ALTER TABLE posts ADD COLUMN required text NOT NULL").is_err());
+        assert!(open_table(&root, "posts")
+            .unwrap()
+            .column_index("required")
+            .is_none());
+        execute(
+            &root,
+            "ALTER TABLE posts ADD COLUMN IF NOT EXISTS active boolean DEFAULT true",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "ALTER TABLE posts ADD COLUMN rolled_back text DEFAULT 'x'",
+            )
+            .unwrap();
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert!(open_table(&root, "posts")
+            .unwrap()
+            .column_index("rolled_back")
+            .is_none());
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "ALTER TABLE posts ADD COLUMN code text UNIQUE")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        execute(
+            &root,
+            "INSERT INTO posts (id, title, code) VALUES (4, 'Lin', 'same')",
+        )
+        .unwrap();
+        assert!(execute(
+            &root,
+            "INSERT INTO posts (id, title, code) VALUES (5, 'Dorothy', 'same')",
+        )
+        .is_err());
+        let stored = open_table(&root, "posts").unwrap();
+        assert_eq!(stored.row_count(), 4);
+        assert_eq!(stored.meta.columns.len(), 4);
+        assert_eq!(stored.columns[2][0], Scalar::Boolean(false));
+        assert_eq!(stored.columns[2][2], Scalar::Boolean(false));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn alter_add_constraint_validates_existing_rows_and_is_transactional() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE parents (id bigint PRIMARY KEY)").unwrap();
+        execute(&root, "INSERT INTO parents VALUES (1)").unwrap();
+        execute(
+            &root,
+            "CREATE TABLE children (id bigserial PRIMARY KEY, parent_id bigint)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO children (parent_id) VALUES (1)").unwrap();
+
+        let mut session = Session::new();
+        session.execute(&root, "BEGIN").unwrap();
+        session
+            .execute(
+                &root,
+                "ALTER TABLE children ADD CONSTRAINT children_parent_fk FOREIGN KEY (parent_id) REFERENCES parents(id)",
+            )
+            .unwrap();
+        session.execute(&root, "ROLLBACK").unwrap();
+        execute(&root, "INSERT INTO children (parent_id) VALUES (404)").unwrap();
+
+        assert!(execute(
+            &root,
+            "ALTER TABLE children ADD CONSTRAINT children_parent_fk FOREIGN KEY (parent_id) REFERENCES parents(id)"
+        )
+        .is_err());
+        execute(&root, "DELETE FROM children WHERE parent_id = 404").unwrap();
+        execute(
+            &root,
+            "ALTER TABLE children ADD CONSTRAINT children_parent_fk FOREIGN KEY (parent_id) REFERENCES parents(id)",
+        )
+        .unwrap();
+        assert!(execute(&root, "INSERT INTO children (parent_id) VALUES (404)").is_err());
+        assert!(execute(
+            &root,
+            "ALTER TABLE children ADD CONSTRAINT another_parent_fk FOREIGN KEY (parent_id) REFERENCES parents(id)"
+        )
+        .is_err());
+
+        execute(
+            &root,
+            "CREATE TABLE labels (id bigserial PRIMARY KEY, value text DEFAULT 'same')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO labels (value) VALUES ('same'), ('same')",
+        )
+        .unwrap();
+        assert!(execute(
+            &root,
+            "ALTER TABLE labels ADD CONSTRAINT labels_value_unique UNIQUE (value)"
+        )
+        .is_err());
+        execute(&root, "UPDATE labels SET value = 'other' WHERE id = 2").unwrap();
+
+        let mut session = Session::new();
+        session.execute(&root, "BEGIN").unwrap();
+        session
+            .execute(
+                &root,
+                "ALTER TABLE labels ADD CONSTRAINT labels_value_unique UNIQUE (value)",
+            )
+            .unwrap();
+        session.execute(&root, "COMMIT").unwrap();
+        assert!(execute(&root, "INSERT INTO labels (value) VALUES ('same')").is_err());
+        assert!(execute(&root, "INSERT INTO labels DEFAULT VALUES").is_err());
+        assert!(execute(
+            &root,
+            "ALTER TABLE labels ADD CONSTRAINT deferred_value_unique UNIQUE (value) DEFERRABLE"
+        )
+        .is_err());
+        assert_eq!(open_table(&root, "labels").unwrap().row_count(), 2);
+
+        execute(&root, "CREATE TABLE natural_keys (value text)").unwrap();
+        execute(&root, "INSERT INTO natural_keys VALUES ('a')").unwrap();
+        execute(
+            &root,
+            "ALTER TABLE natural_keys ADD CONSTRAINT natural_keys_pk PRIMARY KEY (value)",
+        )
+        .unwrap();
+        assert!(execute(&root, "INSERT INTO natural_keys VALUES ('a')").is_err());
+        assert!(execute(&root, "INSERT INTO natural_keys VALUES (NULL)").is_err());
+        execute(&root, "ALTER TABLE natural_keys ADD COLUMN second text").unwrap();
+        assert!(execute(
+            &root,
+            "ALTER TABLE natural_keys ADD CONSTRAINT second_pk PRIMARY KEY (second)"
+        )
+        .is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_not_null_and_primary_key_constraints_validate_before_publish() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE people (id bigserial PRIMARY KEY, name text NOT NULL)",
+        )
+        .unwrap();
+        assert!(execute(&root, "INSERT INTO people DEFAULT VALUES").is_err());
+        assert_eq!(open_table(&root, "people").unwrap().row_count(), 0);
+
+        execute(&root, "INSERT INTO people (name) VALUES ('Ada'), ('Grace')").unwrap();
+        assert!(execute(
+            &root,
+            "INSERT INTO people (id, name) VALUES (10, 'one'), (10, 'duplicate')"
+        )
+        .is_err());
+        assert!(execute(&root, "UPDATE people SET name = NULL WHERE id = 1").is_err());
+        assert!(execute(&root, "UPDATE people SET id = 2 WHERE id = 1").is_err());
+
+        let stored = open_table(&root, "people").unwrap();
+        assert_eq!(stored.row_count(), 2);
+        assert_eq!(stored.columns[0], vec![Scalar::Long(1), Scalar::Long(2)]);
+        assert_eq!(
+            stored.columns[1],
+            vec![Scalar::Text("Ada".into()), Scalar::Text("Grace".into())]
+        );
+
+        execute(
+            &root,
+            "CREATE TABLE memberships (member_id bigint, PRIMARY KEY (member_id))",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO memberships (member_id) VALUES (7)").unwrap();
+        assert!(execute(&root, "INSERT INTO memberships (member_id) VALUES (7)").is_err());
+
+        execute(
+            &root,
+            "CREATE TABLE serials (id bigserial PRIMARY KEY, label text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO serials (id, label) VALUES (9, 'manual')",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO serials (label) VALUES ('generated')").unwrap();
+        assert_eq!(
+            open_table(&root, "serials").unwrap().columns[0],
+            vec![Scalar::Long(9), Scalar::Long(10)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_unique_constraint_validates_inserts_and_updates_but_allows_nulls() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE accounts (id bigint PRIMARY KEY, email text UNIQUE)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO accounts (id, email) VALUES (1, 'a@example.test'), (2, NULL), (3, NULL)",
+        )
+        .unwrap();
+
+        assert!(execute(
+            &root,
+            "INSERT INTO accounts (id, email) VALUES (4, 'a@example.test')",
+        )
+        .is_err());
+        assert!(execute(
+            &root,
+            "UPDATE accounts SET email = 'a@example.test' WHERE id = 2"
+        )
+        .is_err());
+        assert_eq!(open_table(&root, "accounts").unwrap().row_count(), 3);
+
+        execute(&root, "CREATE TABLE aliases (id bigint, name text, CONSTRAINT aliases_name_key UNIQUE (name))")
+            .unwrap();
+        execute(&root, "INSERT INTO aliases (id, name) VALUES (1, 'one')").unwrap();
+        assert!(execute(&root, "INSERT INTO aliases (id, name) VALUES (2, 'one')").is_err());
+        assert_eq!(
+            open_table(&root, SCHEMA_DEFAULTS_TABLE)
+                .unwrap()
+                .column_index("unique"),
+            Some(5)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_foreign_key_validates_mutations_and_blocks_orphaning_transactions() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE parents (id bigint PRIMARY KEY)").unwrap();
+        execute(
+            &root,
+            "CREATE TABLE children (id bigint PRIMARY KEY, parent_id bigint REFERENCES parents(id))",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE tree (id bigint PRIMARY KEY, parent_id bigint REFERENCES tree(id))",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO tree (id, parent_id) VALUES (1, NULL), (2, 1)",
+        )
+        .unwrap();
+        assert!(execute(&root, "DELETE FROM tree WHERE id = 1").is_err());
+        execute(&root, "DELETE FROM tree WHERE id = 2").unwrap();
+        execute(&root, "DELETE FROM tree WHERE id = 1").unwrap();
+        execute(&root, "INSERT INTO parents (id) VALUES (1), (2)").unwrap();
+        execute(
+            &root,
+            "INSERT INTO children (id, parent_id) VALUES (10, 1), (11, NULL)",
+        )
+        .unwrap();
+        assert!(execute(
+            &root,
+            "INSERT INTO children (id, parent_id) VALUES (12, 99)"
+        )
+        .is_err());
+        assert!(execute(&root, "UPDATE children SET parent_id = 99 WHERE id = 10").is_err());
+        assert!(execute(&root, "DELETE FROM parents WHERE id = 1").is_err());
+        assert!(execute(&root, "UPDATE parents SET id = 3 WHERE id = 1").is_err());
+        assert!(execute(&root, "DROP TABLE parents").is_err());
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        assert!(transaction
+            .execute(
+                &root,
+                "INSERT INTO children (id, parent_id) VALUES (12, 99)",
+            )
+            .is_err());
+        assert_eq!(transaction.status(), b'E');
+        assert!(transaction.execute(&root, "COMMIT").is_err());
+        assert_eq!(transaction.status(), b'I');
+        assert_eq!(open_table(&root, "children").unwrap().row_count(), 2);
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "DELETE FROM children WHERE id = 10")
+            .unwrap();
+        transaction
+            .execute(&root, "DELETE FROM parents WHERE id = 1")
+            .unwrap();
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(open_table(&root, "parents").unwrap().row_count(), 2);
+        assert_eq!(open_table(&root, "children").unwrap().row_count(), 2);
+
+        execute(&root, "DELETE FROM children WHERE id = 10").unwrap();
+        execute(&root, "DELETE FROM parents WHERE id = 1").unwrap();
+        execute(&root, "CREATE TABLE child_links (id bigint, parent_id bigint, CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES parents(id))").unwrap();
+        assert!(execute(
+            &root,
+            "INSERT INTO child_links (id, parent_id) VALUES (1, 99)"
+        )
+        .is_err());
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "CREATE TABLE tx_parents (id bigint PRIMARY KEY)")
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "CREATE TABLE tx_children (id bigint, parent_id bigint REFERENCES tx_parents(id))",
+            )
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO tx_parents (id) VALUES (7)")
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "INSERT INTO tx_children (id, parent_id) VALUES (8, 7)",
+            )
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(open_table(&root, "tx_parents").unwrap().row_count(), 1);
+        assert_eq!(open_table(&root, "tx_children").unwrap().row_count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn schema_catalog_upgrade_preserves_existing_native_defaults() {
+        let root = data_dir();
+        create_table(
+            &root,
+            SCHEMA_DEFAULTS_TABLE,
+            &[
+                ColumnDefinition {
+                    name: "table_name".into(),
+                    type_tag: qdb_types::TAG_STRING,
+                },
+                ColumnDefinition {
+                    name: "column_name".into(),
+                    type_tag: qdb_types::TAG_STRING,
+                },
+                ColumnDefinition {
+                    name: "default_expr".into(),
+                    type_tag: qdb_types::TAG_STRING,
+                },
+            ],
+        )
+        .unwrap();
+        append_fixed_row(
+            &root,
+            SCHEMA_DEFAULTS_TABLE,
+            &[
+                Scalar::Text("legacy".into()),
+                Scalar::Text("title".into()),
+                Scalar::Text("'retained'".into()),
+            ],
+        )
+        .unwrap();
+
+        execute(
+            &root,
+            "CREATE TABLE fresh (id bigserial PRIMARY KEY, title text NOT NULL)",
+        )
+        .unwrap();
+        execute(&root, "CREATE TABLE legacy (id bigserial, title text)").unwrap();
+        let inserted = execute(&root, "INSERT INTO legacy DEFAULT VALUES RETURNING title").unwrap();
+        assert_eq!(inserted.rows, vec![vec![Scalar::Text("retained".into())]]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn schema_catalog_upgrade_from_five_columns_preserves_constraints() {
+        let root = data_dir();
+        create_table(
+            &root,
+            SCHEMA_DEFAULTS_TABLE,
+            &[
+                ColumnDefinition {
+                    name: "table_name".into(),
+                    type_tag: qdb_types::TAG_STRING,
+                },
+                ColumnDefinition {
+                    name: "column_name".into(),
+                    type_tag: qdb_types::TAG_STRING,
+                },
+                ColumnDefinition {
+                    name: "default_expr".into(),
+                    type_tag: qdb_types::TAG_STRING,
+                },
+                ColumnDefinition {
+                    name: "not_null".into(),
+                    type_tag: qdb_types::TAG_BOOLEAN,
+                },
+                ColumnDefinition {
+                    name: "primary_key".into(),
+                    type_tag: qdb_types::TAG_BOOLEAN,
+                },
+            ],
+        )
+        .unwrap();
+        append_fixed_row(
+            &root,
+            SCHEMA_DEFAULTS_TABLE,
+            &[
+                Scalar::Text("legacy".into()),
+                Scalar::Text("value".into()),
+                Scalar::Text("@QDBMETA1|'kept'".into()),
+                Scalar::Boolean(true),
+                Scalar::Boolean(false),
+            ],
+        )
+        .unwrap();
+        create_table(
+            &root,
+            "legacy",
+            &[ColumnDefinition {
+                name: "value".into(),
+                type_tag: qdb_types::TAG_STRING,
+            }],
+        )
+        .unwrap();
+
+        execute(&root, "CREATE TABLE fresh (id bigint UNIQUE)").unwrap();
+        assert!(execute(&root, "INSERT INTO legacy (value) VALUES (NULL)").is_err());
+        let inserted = execute(&root, "INSERT INTO legacy DEFAULT VALUES RETURNING value").unwrap();
+        assert_eq!(inserted.rows, vec![vec![Scalar::Text("kept".into())]]);
+        assert_eq!(
+            open_table(&root, SCHEMA_DEFAULTS_TABLE)
+                .unwrap()
+                .meta
+                .columns
+                .len(),
+            7
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn schema_catalog_upgrade_from_six_columns_preserves_unique_constraints() {
+        let root = data_dir();
+        create_table(
+            &root,
+            SCHEMA_DEFAULTS_TABLE,
+            &[
+                ColumnDefinition {
+                    name: "table_name".into(),
+                    type_tag: qdb_types::TAG_STRING,
+                },
+                ColumnDefinition {
+                    name: "column_name".into(),
+                    type_tag: qdb_types::TAG_STRING,
+                },
+                ColumnDefinition {
+                    name: "default_expr".into(),
+                    type_tag: qdb_types::TAG_STRING,
+                },
+                ColumnDefinition {
+                    name: "not_null".into(),
+                    type_tag: qdb_types::TAG_BOOLEAN,
+                },
+                ColumnDefinition {
+                    name: "primary_key".into(),
+                    type_tag: qdb_types::TAG_BOOLEAN,
+                },
+                ColumnDefinition {
+                    name: "unique".into(),
+                    type_tag: qdb_types::TAG_BOOLEAN,
+                },
+            ],
+        )
+        .unwrap();
+        append_fixed_row(
+            &root,
+            SCHEMA_DEFAULTS_TABLE,
+            &[
+                Scalar::Text("legacy".into()),
+                Scalar::Text("name".into()),
+                Scalar::Text("@QDBMETA1|".into()),
+                Scalar::Boolean(false),
+                Scalar::Boolean(false),
+                Scalar::Boolean(true),
+            ],
+        )
+        .unwrap();
+        create_table(
+            &root,
+            "legacy",
+            &[ColumnDefinition {
+                name: "name".into(),
+                type_tag: qdb_types::TAG_STRING,
+            }],
+        )
+        .unwrap();
+
+        execute(&root, "CREATE TABLE fresh (id bigint UNIQUE)").unwrap();
+        execute(&root, "INSERT INTO legacy (name) VALUES ('one')").unwrap();
+        assert!(execute(&root, "INSERT INTO legacy (name) VALUES ('one')").is_err());
+        assert_eq!(
+            open_table(&root, SCHEMA_DEFAULTS_TABLE)
+                .unwrap()
+                .meta
+                .columns
+                .len(),
+            7
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generated_bigserial_id_is_not_reused_after_deleting_the_last_row() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE posts (id bigserial PRIMARY KEY, title text)",
+        )
+        .unwrap();
+        let first = execute(
+            &root,
+            "INSERT INTO posts (title) VALUES ('first') RETURNING id",
+        )
+        .unwrap();
+        assert_eq!(first.rows, vec![vec![Scalar::Long(1)]]);
+
+        execute(&root, "DELETE FROM posts WHERE id = 1").unwrap();
+        let second = execute(
+            &root,
+            "INSERT INTO posts (title) VALUES ('second') RETURNING id",
+        )
+        .unwrap();
+        assert_eq!(second.rows.len(), 1);
+        assert!(matches!(second.rows[0].as_slice(), [Scalar::Long(id)] if *id > 1));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn seawater_record_demo_crud_contract_runs_on_native_tables() {
+        let root = data_dir();
+        execute(
+            &root,
+            "DROP TABLE IF EXISTS rd_comments; DROP TABLE IF EXISTS rd_articles",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE rd_articles (id bigserial PRIMARY KEY, title text NOT NULL, slug text, views bigint, price numeric, published boolean DEFAULT false, created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now())",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE rd_comments (id bigserial PRIMARY KEY, article_id bigint, body text)",
+        )
+        .unwrap();
+
+        for (title, slug) in [("Primero", "primero"), ("Segundo", "segundo")] {
+            let sql = format!(
+                "WITH w AS (INSERT INTO \"rd_articles\" (\"title\", \"slug\", \"views\", \"price\") VALUES ('{title}', '{slug}', NULL, 9.50) RETURNING *) SELECT to_jsonb(w)::text FROM w"
+            );
+            let inserted = execute(&root, &sql).unwrap();
+            assert_eq!(inserted.rows.len(), 1);
+            assert!(matches!(&inserted.rows[0][0], Scalar::Text(json) if json.contains("\"id\"")));
+        }
+
+        let found = execute(
+            &root,
+            "SELECT to_jsonb(t)::text FROM (SELECT * FROM \"rd_articles\" WHERE \"id\" = 1 LIMIT 1) t",
+        )
+        .unwrap();
+        assert!(
+            matches!(&found.rows[0][0], Scalar::Text(json) if json.contains("\"title\":\"Primero\""))
+        );
+        let updated = execute(
+            &root,
+            "WITH w AS (UPDATE \"rd_articles\" SET \"title\" = 'Primero editado', \"updated_at\" = now() WHERE id = 1 RETURNING *) SELECT to_jsonb(w)::text FROM w",
+        )
+        .unwrap();
+        assert!(
+            matches!(&updated.rows[0][0], Scalar::Text(json) if json.contains("Primero editado"))
+        );
+
+        execute(
+            &root,
+            "INSERT INTO \"rd_comments\" (\"article_id\", \"body\") VALUES (1, 'uno'), (1, 'dos')",
+        )
+        .unwrap();
+        let has_many = execute(
+            &root,
+            "SELECT coalesce(jsonb_agg(t), '[]'::jsonb)::text FROM (SELECT t.* FROM \"rd_comments\" t WHERE t.\"article_id\" = 1) t",
+        )
+        .unwrap();
+        assert!(
+            matches!(&has_many.rows[0][0], Scalar::Text(json) if json.contains("\"body\":\"dos\""))
+        );
+        let belongs_to = execute(
+            &root,
+            "SELECT to_jsonb(t)::text FROM (SELECT * FROM \"rd_articles\" WHERE \"id\" = 1 LIMIT 1) t",
+        )
+        .unwrap();
+        assert!(
+            matches!(&belongs_to.rows[0][0], Scalar::Text(json) if json.contains("Primero editado"))
+        );
+
+        let count = execute(
+            &root,
+            "SELECT count(*) FROM \"rd_articles\" t WHERE t.\"slug\" = 'segundo'",
+        )
+        .unwrap();
+        assert_eq!(count.rows[0][0], Scalar::Long(1));
+        let pluck = execute(
+            &root,
+            "SELECT coalesce(jsonb_agg(x.\"title\"), '[]'::jsonb)::text FROM (SELECT t.* FROM \"rd_articles\" t ORDER BY t.\"id\" ASC) x",
+        )
+        .unwrap();
+        assert!(
+            matches!(&pluck.rows[0][0], Scalar::Text(json) if json == "[\"Primero editado\",\"Segundo\"]")
+        );
+        let with_many = execute(
+            &root,
+            "SELECT to_jsonb(t)::text FROM (SELECT t.*, coalesce((SELECT jsonb_agg(c) FROM \"rd_comments\" c WHERE c.\"article_id\" = t.id), '[]'::jsonb) AS \"comments\" FROM \"rd_articles\" t WHERE t.\"id\" = 1 LIMIT 1) t",
+        )
+        .unwrap();
+        assert!(
+            matches!(&with_many.rows[0][0], Scalar::Text(json) if json.contains("\"comments\":[{"))
+        );
+        let page = execute(
+            &root,
+            "SELECT coalesce(jsonb_agg(t), '[]'::jsonb)::text FROM (SELECT t.* FROM \"rd_articles\" t ORDER BY t.\"id\" ASC LIMIT 1 OFFSET 1) t",
+        )
+        .unwrap();
+        assert!(matches!(&page.rows[0][0], Scalar::Text(json) if json.contains("Segundo")));
+
+        let updated_all = execute(
+            &root,
+            "UPDATE \"rd_articles\" SET \"published\" = true WHERE \"id\" > 0",
+        )
+        .unwrap();
+        assert_eq!(updated_all.rows.len(), 2);
+        let published = execute(
+            &root,
+            "SELECT count(*) FROM \"rd_articles\" t WHERE t.\"published\" = true",
+        )
+        .unwrap();
+        assert_eq!(published.rows[0][0], Scalar::Long(2));
+
+        let mut session = Session::new();
+        session.execute(&root, "BEGIN").unwrap();
+        session
+            .execute(&root, "DELETE FROM \"rd_articles\" WHERE id = 2")
+            .unwrap();
+        let during = session
+            .execute(&root, "SELECT count(*) FROM rd_articles")
+            .unwrap();
+        assert_eq!(during.rows[0][0], Scalar::Long(1));
+        session.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(open_table(&root, "rd_articles").unwrap().row_count(), 2);
+
+        let destroyed = execute(&root, "DELETE FROM \"rd_articles\" WHERE id = 2").unwrap();
+        assert_eq!(destroyed.rows.len(), 1);
+        let deleted_comments = execute(&root, "DELETE FROM \"rd_comments\"").unwrap();
+        assert_eq!(deleted_comments.rows.len(), 2);
+        execute(
+            &root,
+            "DROP TABLE \"rd_comments\"; DROP TABLE \"rd_articles\"",
+        )
+        .unwrap();
+        assert!(open_table(&root, "rd_articles").is_err());
+        assert!(open_table(&root, "rd_comments").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migration_transaction_commit_and_rollback_are_atomic() {
+        let root = data_dir();
+        execute(&root, "BEGIN; CREATE TABLE committed (id bigserial, title text); INSERT INTO committed (title) VALUES ('ok'); COMMIT").unwrap();
+        assert_eq!(open_table(&root, "committed").unwrap().row_count(), 1);
+
+        execute(
+            &root,
+            "BEGIN; CREATE TABLE discarded (id bigserial); ROLLBACK",
+        )
+        .unwrap();
+        assert!(!root.join("db/discarded").exists());
+
+        let failed = execute(&root, "BEGIN; CREATE TABLE must_rollback (id bigserial); INSERT INTO missing (id) VALUES (1); COMMIT");
+        assert!(failed.is_err());
+        assert!(!root.join("db/must_rollback").exists());
+        assert_eq!(open_table(&root, "committed").unwrap().row_count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn committed_transaction_batch_returns_rows_from_last_returning_statement() {
+        let root = data_dir();
+        let result = execute(
+            &root,
+            "BEGIN; CREATE TABLE posts (id bigserial, title text); INSERT INTO posts (title) VALUES ('committed') RETURNING id, title; COMMIT",
+        )
+        .unwrap();
+        assert_eq!(result.columns, vec!["id", "title"]);
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Long(1), Scalar::Text("committed".into())]]
+        );
+        assert_eq!(open_table(&root, "posts").unwrap().row_count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_removes_abandoned_native_transaction_snapshot() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE posts (id bigserial, title text)").unwrap();
+        execute(&root, "INSERT INTO posts (title) VALUES ('committed')").unwrap();
+        let orphan = root.join(".qdb-rust-txn-stage-abandoned");
+        copy_native_tree(&root.join("db"), &orphan.join("db")).unwrap();
+
+        let result = execute(&root, "SELECT count(*) FROM posts").unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Long(1)]]);
+        assert!(!orphan.exists());
+        assert_eq!(open_table(&root, "posts").unwrap().row_count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn drop_table_removes_native_table_and_if_exists_is_idempotent() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE posts (id bigserial, title text)").unwrap();
+        execute(&root, "INSERT INTO posts (title) VALUES ('hello')").unwrap();
+
+        execute(&root, "DROP TABLE posts").unwrap();
+        assert!(!root.join("db/posts").exists());
+        execute(&root, "DROP TABLE IF EXISTS posts").unwrap();
+        assert!(open_table(&root, "posts").is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_transaction_requires_rollback_and_releases_session_state() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE posts (id bigserial, title text)").unwrap();
+        execute(&root, "INSERT INTO posts (title) VALUES ('committed')").unwrap();
+
+        let mut session = Session::new();
+        session.execute(&root, "BEGIN").unwrap();
+        session
+            .execute(&root, "INSERT INTO posts (title) VALUES ('pending')")
+            .unwrap();
+        assert!(session
+            .execute(&root, "INSERT INTO missing (title) VALUES ('failure')")
+            .is_err());
+        assert_eq!(session.status(), b'E');
+        assert!(session.execute(&root, "SELECT * FROM posts").is_err());
+        assert!(session.execute(&root, "COMMIT").is_err());
+        assert_eq!(session.status(), b'I');
+        assert_eq!(open_table(&root, "posts").unwrap().row_count(), 1);
+
+        session.execute(&root, "BEGIN").unwrap();
+        session
+            .execute(&root, "INSERT INTO posts (title) VALUES ('after rollback')")
+            .unwrap();
+        session.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(session.status(), b'I');
+        assert_eq!(open_table(&root, "posts").unwrap().row_count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dropping_session_discards_uncommitted_native_snapshot_and_releases_lock() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE posts (id bigserial, title text)").unwrap();
+        {
+            let mut session = Session::new();
+            session.execute(&root, "BEGIN").unwrap();
+            session
+                .execute(&root, "INSERT INTO posts (title) VALUES ('pending')")
+                .unwrap();
+            assert_eq!(session.status(), b'T');
+        }
+        assert_eq!(open_table(&root, "posts").unwrap().row_count(), 0);
+        execute(&root, "INSERT INTO posts (title) VALUES ('committed')").unwrap();
+        assert_eq!(open_table(&root, "posts").unwrap().row_count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_reader_waits_for_commit_and_never_reads_uncommitted_rows() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = data_dir();
+        execute(&root, "CREATE TABLE posts (id bigserial, title text)").unwrap();
+        let mut writer = Session::new();
+        writer.execute(&root, "BEGIN").unwrap();
+        writer
+            .execute(&root, "INSERT INTO posts (title) VALUES ('pending')")
+            .unwrap();
+
+        let reader_root = root.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = execute(&reader_root, "SELECT count(*) FROM posts");
+            result_tx.send(result).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(result_rx.recv_timeout(Duration::from_millis(100)).is_err());
+
+        writer.execute(&root, "COMMIT").unwrap();
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Long(1)]]);
+        reader.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+}

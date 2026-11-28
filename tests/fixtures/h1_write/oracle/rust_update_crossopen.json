@@ -1,0 +1,1 @@
+{"query":"SELECT id, title FROM crosscheck","columns":[{"name":"id","type":"LONG"},{"name":"title","type":"STRING"}],"timestamp":-1,"dataset":[[1,"after rewrite"]],"count":1}
