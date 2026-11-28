@@ -2270,3 +2270,9 @@ El catálogo nativo `_qdb_rust_defaults` persiste ahora nombres de PRIMARY KEY, 
 Verificación: `tools/check.sh` (Clippy y suite completa), `cargo fmt --all -- --check`, `git diff --check` y repetición focalizada de la integración ILP. La prueba ILP falló una vez durante la ejecución anterior sin stderr capturado y pasó en las dos ejecuciones posteriores; el test ahora incluye el stderr del servidor en ese fallo para facilitar diagnóstico.
 
 Límites: constraints individuales de una columna; sin restricciones compuestas, CASCADE ni semántica de nombres entrecomillados sensible a mayúsculas. Los metadatos son una codificación privada en una columna STRING de una tabla QuestDB nativa; no se declara escritura compatible con QuestDB.
+
+## 2026-11-28 — ciclo DDL de constraints por PostgreSQL Wire
+
+La regresión `simple_query_transaction_spans_commands_and_publishes_on_commit` también ejercita `ALTER TABLE ... DROP CONSTRAINT` por la conexión PostgreSQL Wire: después de ROLLBACK, repetir la clave UNIQUE sigue fallando; después de COMMIT, INSERT multi-VALUES con duplicados se confirma. La prueba comprueba ReadyForQuery en estado `T` mientras la transacción está abierta y `I` después de COMMIT/ROLLBACK. Así queda cubierto el ciclo CRUD transaccional tanto en `Session` como en el protocolo usado por Seawater.
+
+Verificación: test focalizado, `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. El contrato sigue limitado a constraints individuales y archivos nativos QuestDB no-WAL.

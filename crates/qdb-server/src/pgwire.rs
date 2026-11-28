@@ -1805,12 +1805,59 @@ mod tests {
             .iter()
             .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
         assert_eq!(committed.last().unwrap().1, [b'I']);
+
+        for (query, expected_status) in [
+            ("CREATE TABLE tx_unique (id bigint UNIQUE)", b'I'),
+            ("INSERT INTO tx_unique VALUES (1)", b'I'),
+            ("BEGIN", b'T'),
+            (
+                "ALTER TABLE tx_unique DROP CONSTRAINT tx_unique_id_key",
+                b'T',
+            ),
+            ("ROLLBACK", b'I'),
+        ] {
+            let mut body = Vec::new();
+            put_cstr(&mut body, query);
+            send_message(&mut client, b'Q', &body).unwrap();
+            let messages = read_until_ready(&mut client);
+            assert_eq!(messages.last().unwrap().1, [expected_status], "{query}");
+            assert!(!messages.iter().any(|(kind, _)| *kind == b'E'), "{query}");
+        }
+        let mut duplicate = Vec::new();
+        put_cstr(&mut duplicate, "INSERT INTO tx_unique VALUES (1)");
+        send_message(&mut client, b'Q', &duplicate).unwrap();
+        let rolled_back_drop = read_until_ready(&mut client);
+        assert!(rolled_back_drop.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(rolled_back_drop.last().unwrap().1, [b'I']);
+
+        for (query, expected_status) in [
+            ("BEGIN", b'T'),
+            (
+                "ALTER TABLE tx_unique DROP CONSTRAINT tx_unique_id_key",
+                b'T',
+            ),
+            ("COMMIT", b'I'),
+            ("INSERT INTO tx_unique VALUES (1), (1)", b'I'),
+        ] {
+            let mut body = Vec::new();
+            put_cstr(&mut body, query);
+            send_message(&mut client, b'Q', &body).unwrap();
+            let messages = read_until_ready(&mut client);
+            assert_eq!(messages.last().unwrap().1, [expected_status], "{query}");
+            assert!(!messages.iter().any(|(kind, _)| *kind == b'E'), "{query}");
+        }
         client.shutdown(std::net::Shutdown::Both).unwrap();
         server.join().unwrap();
 
         let table = qdb_storage::open_table(&root, "tx_posts").unwrap();
         assert_eq!(table.row_count(), 1);
         assert_eq!(table.columns[1], vec![Scalar::Text("inside".into())]);
+        assert_eq!(
+            qdb_storage::open_table(&root, "tx_unique")
+                .unwrap()
+                .row_count(),
+            3
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
