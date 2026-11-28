@@ -127,7 +127,7 @@ fn connection_loop(stream: &mut TcpStream, data_dir: &Path) -> std::io::Result<(
                 if query.trim().is_empty() {
                     send_message(stream, b'I', &[0])?;
                 } else {
-                    match session.execute(data_dir, query) {
+                    match session.execute_simple_query_message(data_dir, query) {
                         Ok(result) => send_result(stream, query, &result)?,
                         Err(error) => send_error(stream, &error)?,
                     }
@@ -1323,6 +1323,18 @@ mod tests {
                 "INSERT INTO implicit_rows VALUES (3); INSERT INTO implicit_rows VALUES (4); SELECT count(*) FROM implicit_rows",
                 false,
             ),
+            (
+                "INSERT INTO implicit_rows VALUES (5); BEGIN; INSERT INTO implicit_rows VALUES (6); ROLLBACK; INSERT INTO implicit_rows VALUES (7); SELECT count(*) FROM implicit_rows",
+                false,
+            ),
+            (
+                "BEGIN; INSERT INTO implicit_rows VALUES (8); COMMIT; INSERT INTO implicit_rows VALUES (9); SELECT count(*) FROM implicit_rows",
+                false,
+            ),
+            (
+                "INSERT INTO implicit_rows VALUES (10); SELECT missing FROM implicit_rows; INSERT INTO implicit_rows VALUES (11)",
+                true,
+            ),
         ] {
             let mut body = Vec::new();
             put_cstr(&mut body, query);
@@ -1335,7 +1347,33 @@ mod tests {
                     .iter()
                     .any(|(kind, body)| *kind == b'D' && body.ends_with(b"2")));
             }
+            if query.starts_with("INSERT INTO implicit_rows VALUES (5)") {
+                assert!(messages
+                    .iter()
+                    .any(|(kind, body)| *kind == b'D' && body.ends_with(b"3")));
+            }
+            if query.starts_with("BEGIN; INSERT INTO implicit_rows VALUES (8)") {
+                assert!(messages
+                    .iter()
+                    .any(|(kind, body)| *kind == b'D' && body.ends_with(b"5")));
+            }
         }
+
+        let mut body = Vec::new();
+        put_cstr(
+            &mut body,
+            "BEGIN; INSERT INTO implicit_rows VALUES (12); SELECT missing FROM implicit_rows; ROLLBACK",
+        );
+        send_message(&mut client, b'Q', &body).unwrap();
+        let messages = read_until_ready(&mut client);
+        assert!(messages.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(messages.last().unwrap().1, [b'E']);
+        let mut rollback = Vec::new();
+        put_cstr(&mut rollback, "ROLLBACK");
+        send_message(&mut client, b'Q', &rollback).unwrap();
+        let messages = read_until_ready(&mut client);
+        assert_eq!(messages.last().unwrap().1, [b'I']);
+
         client.shutdown(std::net::Shutdown::Both).unwrap();
         server.join().unwrap();
 
@@ -1343,7 +1381,13 @@ mod tests {
             qdb_storage::open_table(&root, "implicit_rows")
                 .unwrap()
                 .columns[0],
-            vec![Scalar::Long(3), Scalar::Long(4)]
+            vec![
+                Scalar::Long(3),
+                Scalar::Long(4),
+                Scalar::Long(7),
+                Scalar::Long(8),
+                Scalar::Long(9),
+            ]
         );
         std::fs::remove_dir_all(root).unwrap();
     }

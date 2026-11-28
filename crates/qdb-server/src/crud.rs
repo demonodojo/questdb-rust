@@ -931,6 +931,91 @@ impl Session {
         }
     }
 
+    /// Executes one PostgreSQL simple-query message, whose statements share
+    /// implicit transaction blocks until an explicit boundary is reached.
+    pub fn execute_simple_query_message(
+        &mut self,
+        data_dir: &Path,
+        sql: &str,
+    ) -> Result<QueryResult, Error> {
+        let statements = split_statements(sql)?;
+        if statements.len() <= 1 {
+            return self.execute(data_dir, sql);
+        }
+
+        let mut implicit_block = false;
+        let mut result = empty_result();
+        for statement in statements {
+            if is_transaction_begin(statement) {
+                if implicit_block {
+                    // PostgreSQL treats a BEGIN in the message as making the
+                    // already-open implicit block explicit retroactively.
+                    implicit_block = false;
+                    if let Some(options) = parse_transaction_begin(statement) {
+                        if !self.transaction_started {
+                            if let Some(isolation) = options.isolation {
+                                self.isolation = isolation;
+                            }
+                            if let Some(read_only) = options.read_only {
+                                self.read_only = read_only;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if self.transaction_root.is_none() {
+                    self.execute(data_dir, statement)?;
+                }
+                // BEGIN in an already explicit transaction is a no-op.
+                continue;
+            }
+
+            if is_transaction_commit(statement) || is_transaction_rollback(statement) {
+                if implicit_block {
+                    if let Err(error) = self.execute(data_dir, statement) {
+                        if self.transaction_root.is_some() {
+                            let _ = self.execute(data_dir, "ROLLBACK");
+                        }
+                        return Err(error);
+                    }
+                    implicit_block = false;
+                } else {
+                    let _ = self.execute(data_dir, statement)?;
+                }
+                continue;
+            }
+
+            if self.transaction_root.is_none()
+                && (!is_transaction_control(statement)
+                    || is_set_session_characteristics(statement)
+                    || is_set_transaction(statement))
+            {
+                self.execute(data_dir, "BEGIN")?;
+                implicit_block = true;
+            }
+
+            match self.execute(data_dir, statement) {
+                Ok(next) => result = next,
+                Err(error) => {
+                    if implicit_block {
+                        let _ = self.execute(data_dir, "ROLLBACK");
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        if implicit_block {
+            if let Err(error) = self.execute(data_dir, "COMMIT") {
+                if self.transaction_root.is_some() {
+                    let _ = self.execute(data_dir, "ROLLBACK");
+                }
+                return Err(error);
+            }
+        }
+        Ok(result)
+    }
+
     pub fn execute(&mut self, data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         let statements = split_statements(sql)?;
         if statements.is_empty() {

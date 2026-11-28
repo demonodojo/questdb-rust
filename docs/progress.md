@@ -2350,7 +2350,7 @@ Verificación focalizada: tests de sesión y PostgreSQL Wire, `cargo fmt --all -
 
 Un mensaje Session con varias sentencias ordinarias, sin BEGIN/COMMIT/SAVEPOINT, ahora abre un staging implícito, ejecuta en orden y confirma al final. Ante el primer error, descarta lo anterior, no ejecuta lo posterior y deja ReadyForQuery en estado idle. `SET SESSION CHARACTERISTICS` dentro del batch queda pendiente del mismo commit implícito y se descarta ante error. `simple_query_batches_are_implicit_transactions` cubre errores, no ejecución posterior, éxito y rollback del ajuste de sesión; `simple_query_multistatement_message_commits_or_rolls_back_as_one_unit` verifica el protocolo PostgreSQL Wire.
 
-Verificación: `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. Pendiente: mensajes simples mixtos con controles explícitos necesitan modelar el paso entre bloques implícitos y explícitos; también falta emitir CommandComplete para cada sentencia del mensaje.
+Verificación: `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. Queda pendiente emitir CommandComplete para cada sentencia del mensaje.
 
 
 ## 2026-11-28 — modo de acceso en autocommit individual
@@ -2358,3 +2358,10 @@ Verificación: `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --chec
 Las mutaciones ordinarias individuales de `Session` ahora se ejecutan mediante una transacción implícita, usando los defaults de la conexión. Un `READ ONLY` de sesión rechaza una mutación autocommit antes de abrir staging y deja ReadyForQuery en estado idle; `READ WRITE` permite la siguiente mutación. Las lecturas autocommit conservan la ruta directa de solo lectura y no crean staging. `session_transaction_characteristics_apply_to_future_transactions` y `simple_query_transaction_spans_commands_and_publishes_on_commit` cubren el comportamiento por Session y PostgreSQL Wire.
 
 Verificación: tests focalizados, `tools/check.sh`, formato y diff-check.
+
+
+## 2026-11-28 — bloques implícitos y explícitos en simple-query
+
+PostgreSQL Wire procesa ahora un mensaje simple de varias sentencias siguiendo transiciones entre bloques: `BEGIN` convierte el bloque implícito abierto en explícito (incluidas las sentencias anteriores del mensaje), `COMMIT`/`ROLLBACK` lo cierra y las sentencias siguientes abren otro bloque implícito. Un error revierte el bloque implícito completo y detiene el mensaje; dentro de un bloque explícito deja estado `E` y no ejecuta un `ROLLBACK` posterior del mismo mensaje. `simple_query_multistatement_message_commits_or_rolls_back_as_one_unit` verifica rollback retroactivo, commit explícito y autocommit posterior, error implícito y error explícito.
+
+Verificación focalizada: test de PostgreSQL Wire. Pendiente: emitir CommandComplete para cada sentencia individual del mensaje, ajustar `DEFERRABLE` y añadir SSI para `SERIALIZABLE`; el aislamiento serializable actual no es equivalente al de PostgreSQL.
