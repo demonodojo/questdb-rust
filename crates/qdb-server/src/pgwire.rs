@@ -302,10 +302,16 @@ fn send_command_complete(
         "DROP TABLE".to_string()
     } else if upper.starts_with("BEGIN") {
         "BEGIN".to_string()
-    } else if upper.starts_with("COMMIT") {
+    } else if upper.starts_with("START TRANSACTION") {
+        "START TRANSACTION".to_string()
+    } else if upper.starts_with("COMMIT") || upper.starts_with("END") {
         "COMMIT".to_string()
-    } else if upper.starts_with("ROLLBACK") {
+    } else if upper.starts_with("ROLLBACK") || upper.starts_with("ABORT") {
         "ROLLBACK".to_string()
+    } else if upper.starts_with("SAVEPOINT") {
+        "SAVEPOINT".to_string()
+    } else if upper.starts_with("RELEASE") {
+        "RELEASE".to_string()
     } else {
         "OK".to_string()
     };
@@ -1829,6 +1835,14 @@ mod tests {
                 "INSERT 0 1",
                 b'T',
             ),
+            ("SAVEPOINT tx_mark", "SAVEPOINT", b'T'),
+            (
+                "INSERT INTO tx_posts (title) VALUES ('rolled back to savepoint')",
+                "INSERT 0 1",
+                b'T',
+            ),
+            ("ROLLBACK TO SAVEPOINT tx_mark", "ROLLBACK", b'T'),
+            ("RELEASE SAVEPOINT tx_mark", "RELEASE", b'T'),
         ] {
             let mut body = Vec::new();
             put_cstr(&mut body, query);

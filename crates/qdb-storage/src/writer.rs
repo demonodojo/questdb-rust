@@ -38,6 +38,18 @@ pub struct DatabaseLock {
 }
 
 impl DatabaseLock {
+    pub fn try_exclusive(data_dir: &Path) -> Result<Option<Self>, Error> {
+        fs::create_dir_all(data_dir)
+            .map_err(|error| Error::new(format!("cannot create data directory: {error}")))?;
+        let file = std::fs::File::open(data_dir)
+            .map_err(|error| Error::new(format!("cannot open data directory: {error}")))?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(true) => Ok(Some(Self { _file: file })),
+            Ok(false) => Ok(None),
+            Err(error) => Err(Error::new(format!("cannot lock data directory: {error}"))),
+        }
+    }
+
     pub fn exclusive(data_dir: &Path) -> Result<Self, Error> {
         fs::create_dir_all(data_dir)
             .map_err(|error| Error::new(format!("cannot create data directory: {error}")))?;
