@@ -2317,3 +2317,9 @@ Pruebas nuevas: `savepoints_restore_nested_transaction_state_and_recover_failed_
 Mientras la transacción no haya escrito, cada sentencia (incluida la primera escritura) refresca la copia desde el último commit y actualiza la huella base. La regresión concurrente cubre un commit ocurrido entre BEGIN y la primera escritura: conserva ambas escrituras y confirma correctamente.
 
 Brechas para compatibilidad PostgreSQL completa: después de una escritura local la sesión no ve commits concurrentes nuevos por sentencia; los conflictos se detectan a nivel de base completa y rechazan incluso escrituras independientes; faltan niveles y modos de aislamiento, SSI SERIALIZABLE, READ ONLY/WRITE, BEGIN con modos, límites de transacción implícita completos y errores/SQLSTATE exactos. El objetivo continúa abierto y acotado a tablas no particionadas.
+
+## 2026-11-28 — modos de BEGIN y transacciones de solo lectura
+
+`BEGIN` y `START TRANSACTION` aceptan `ISOLATION LEVEL READ UNCOMMITTED/READ COMMITTED/REPEATABLE READ/SERIALIZABLE` y `READ ONLY/READ WRITE`, en ambas posiciones de opciones. READ UNCOMMITTED usa el comportamiento READ COMMITTED de PostgreSQL; REPEATABLE READ y SERIALIZABLE conservan la copia inicial; READ ONLY rechaza mutaciones y deja la transacción en estado abortado hasta ROLLBACK. `transaction_modes_keep_repeatable_snapshot_and_enforce_read_only` cubre snapshot repetible, rechazo de escritura/estado `E` y transacción serializable de escritura.
+
+Verificación focalizada: `cargo test -p qdb-server transaction_modes_keep_repeatable_snapshot_and_enforce_read_only`, formato y diff-check. La etiqueta SERIALIZABLE actualmente solo da snapshot fijo y conflicto optimista de base completa al confirmar; no implementa SSI ni garantías equivalentes a PostgreSQL. `SET TRANSACTION`, `SET SESSION CHARACTERISTICS`, DEFERRABLE efectivo y demás reglas temporales de configuración siguen pendientes.

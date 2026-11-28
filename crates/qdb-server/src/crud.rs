@@ -59,15 +59,98 @@ fn is_transaction_batch(statements: &[&str]) -> bool {
             || is_transaction_rollback(statements[statements.len() - 1]))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransactionIsolation {
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+#[derive(Clone, Copy)]
+struct TransactionOptions {
+    isolation: TransactionIsolation,
+    read_only: bool,
+}
+
+fn parse_transaction_begin(sql: &str) -> Option<TransactionOptions> {
+    let normalized = sql.trim().trim_end_matches(';').trim().to_ascii_lowercase();
+    let words = normalized.split_whitespace().collect::<Vec<_>>();
+    let mut index = 0;
+    match *words.get(index)? {
+        "begin" | "start" => {}
+        _ => return None,
+    }
+    if words[index] == "start" {
+        index += 1;
+        if *words.get(index)? != "transaction" {
+            return None;
+        }
+    }
+    index += 1;
+    if words
+        .get(index)
+        .is_some_and(|word| matches!(*word, "work" | "transaction"))
+    {
+        index += 1;
+    }
+    let mut options = TransactionOptions {
+        isolation: TransactionIsolation::ReadCommitted,
+        read_only: false,
+    };
+    let mut isolation_seen = false;
+    let mut access_seen = false;
+    while let Some(word) = words.get(index).copied() {
+        index += 1;
+        match word {
+            "isolation" if !isolation_seen && words.get(index) == Some(&"level") => {
+                index += 1;
+                options.isolation = match words.get(index).copied()? {
+                    "read" => {
+                        index += 1;
+                        match words.get(index).copied()? {
+                            "uncommitted" | "committed" => {
+                                index += 1;
+                                TransactionIsolation::ReadCommitted
+                            }
+                            _ => return None,
+                        }
+                    }
+                    "repeatable" if words.get(index + 1) == Some(&"read") => {
+                        index += 2;
+                        TransactionIsolation::RepeatableRead
+                    }
+                    "serializable" => {
+                        index += 1;
+                        TransactionIsolation::Serializable
+                    }
+                    _ => return None,
+                };
+                isolation_seen = true;
+            }
+            "read" if !access_seen => {
+                options.read_only = match words.get(index).copied()? {
+                    "only" => {
+                        index += 1;
+                        true
+                    }
+                    "write" => {
+                        index += 1;
+                        false
+                    }
+                    _ => return None,
+                };
+                access_seen = true;
+            }
+            "not" if words.get(index) == Some(&"deferrable") => index += 1,
+            "deferrable" => {}
+            _ => return None,
+        }
+    }
+    Some(options)
+}
+
 fn is_transaction_begin(sql: &str) -> bool {
-    matches!(
-        sql.trim()
-            .trim_end_matches(';')
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "begin" | "begin work" | "begin transaction" | "start transaction"
-    )
+    parse_transaction_begin(sql).is_some()
 }
 
 fn is_transaction_commit(sql: &str) -> bool {
@@ -642,6 +725,8 @@ pub struct Session {
     stage_lock: Option<qdb_storage::DatabaseLock>,
     savepoints: Vec<Savepoint>,
     base_fingerprint: Option<u64>,
+    isolation: TransactionIsolation,
+    read_only: bool,
     dirty: bool,
     failed: bool,
 }
@@ -659,6 +744,8 @@ impl Session {
             stage_lock: None,
             savepoints: Vec::new(),
             base_fingerprint: None,
+            isolation: TransactionIsolation::ReadCommitted,
+            read_only: false,
             dirty: false,
             failed: false,
         }
@@ -691,6 +778,7 @@ impl Session {
             return execute_transaction_batch(data_dir, &statements);
         }
         if self.transaction_root.is_none() && is_transaction_begin(statements[0]) {
+            let options = parse_transaction_begin(statements[0]).unwrap();
             let (root, stage_lock, base_fingerprint) = {
                 let _guard = TABLE_LOCK
                     .write()
@@ -706,6 +794,8 @@ impl Session {
             self.stage_lock = Some(stage_lock);
             self.savepoints.clear();
             self.base_fingerprint = Some(base_fingerprint);
+            self.isolation = options.isolation;
+            self.read_only = options.read_only;
             self.dirty = false;
             self.failed = false;
             if statements.len() == 1 {
@@ -810,7 +900,9 @@ impl Session {
                         }
                     };
                     let root = self.transaction_root.as_ref().unwrap().clone();
-                    let restore = if self.savepoints[index].dirty {
+                    let restore = if self.savepoints[index].dirty
+                        || self.isolation != TransactionIsolation::ReadCommitted
+                    {
                         restore_savepoint_snapshot(&root, &self.savepoints[index].snapshot)
                     } else {
                         let _guard = TABLE_LOCK
@@ -917,7 +1009,7 @@ impl Session {
             ));
         }
         let root = self.transaction_root.as_ref().unwrap().clone();
-        if !self.dirty {
+        if !self.dirty && self.isolation == TransactionIsolation::ReadCommitted {
             let _guard = TABLE_LOCK
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -938,6 +1030,12 @@ impl Session {
                 return Err(error);
             }
         }
+        if self.read_only && is_transactional_write(sql) {
+            self.failed = true;
+            return Err(Error::new(
+                "cannot execute write in a read-only transaction",
+            ));
+        }
         match execute_unlocked(&root, sql) {
             Ok(result) => {
                 self.dirty |= is_transactional_write(sql);
@@ -955,7 +1053,7 @@ impl Session {
             return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
         }
         if let Some(root) = self.transaction_root.clone() {
-            if !self.dirty {
+            if !self.dirty && self.isolation == TransactionIsolation::ReadCommitted {
                 let _guard = TABLE_LOCK
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -987,6 +1085,8 @@ impl Session {
         self.stage_lock.take();
         self.base_fingerprint = None;
         self.dirty = false;
+        self.isolation = TransactionIsolation::ReadCommitted;
+        self.read_only = false;
         self.failed = false;
         self.savepoints.clear();
         cleanup.map(|_| ())
@@ -6684,6 +6784,52 @@ mod tests {
                 Scalar::Long(4)
             ]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transaction_modes_keep_repeatable_snapshot_and_enforce_read_only() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE mode_rows (id bigint PRIMARY KEY)").unwrap();
+        execute(&root, "INSERT INTO mode_rows VALUES (1)").unwrap();
+
+        let mut reader = Session::new();
+        reader
+            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .unwrap();
+        assert_eq!(
+            reader
+                .execute(&root, "SELECT count(*) FROM mode_rows")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(1)]]
+        );
+        execute(&root, "INSERT INTO mode_rows VALUES (2)").unwrap();
+        assert_eq!(
+            reader
+                .execute(&root, "SELECT count(*) FROM mode_rows")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(1)]]
+        );
+        assert!(reader
+            .execute(&root, "INSERT INTO mode_rows VALUES (3)")
+            .is_err());
+        assert_eq!(reader.status(), b'E');
+        reader.execute(&root, "ROLLBACK").unwrap();
+
+        let mut serializable = Session::new();
+        serializable
+            .execute(
+                &root,
+                "START TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE",
+            )
+            .unwrap();
+        serializable
+            .execute(&root, "INSERT INTO mode_rows VALUES (3)")
+            .unwrap();
+        serializable.execute(&root, "COMMIT").unwrap();
+        assert_eq!(open_table(&root, "mode_rows").unwrap().row_count(), 3);
         fs::remove_dir_all(root).unwrap();
     }
 }
