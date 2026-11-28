@@ -312,7 +312,9 @@ fn send_command_complete(
         "SAVEPOINT".to_string()
     } else if upper.starts_with("RELEASE") {
         "RELEASE".to_string()
-    } else if upper.starts_with("SET TRANSACTION") {
+    } else if upper.starts_with("SET TRANSACTION")
+        || upper.starts_with("SET SESSION CHARACTERISTICS")
+    {
         "SET".to_string()
     } else {
         "OK".to_string()
@@ -1995,6 +1997,39 @@ mod tests {
                 .count(),
             0
         );
+
+        for (query, expected_tag, expected_status, expect_error) in [
+            (
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+                Some("SET"),
+                b'I',
+                false,
+            ),
+            ("BEGIN", Some("BEGIN"), b'T', false),
+            (
+                "INSERT INTO tx_posts (title) VALUES ('read only')",
+                None,
+                b'E',
+                true,
+            ),
+            ("ROLLBACK", Some("ROLLBACK"), b'I', false),
+        ] {
+            let mut body = Vec::new();
+            put_cstr(&mut body, query);
+            send_message(&mut client, b'Q', &body).unwrap();
+            let messages = read_until_ready(&mut client);
+            assert_eq!(messages.last().unwrap().1, [expected_status], "{query}");
+            assert_eq!(
+                messages.iter().any(|(kind, _)| *kind == b'E'),
+                expect_error,
+                "{query}"
+            );
+            if let Some(tag) = expected_tag {
+                assert!(messages
+                    .iter()
+                    .any(|(kind, body)| *kind == b'C' && cstr(body) == Some(tag)));
+            }
+        }
         client.shutdown(std::net::Shutdown::Both).unwrap();
         server.join().unwrap();
 

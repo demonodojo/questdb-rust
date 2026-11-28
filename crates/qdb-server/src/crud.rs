@@ -68,13 +68,23 @@ enum TransactionIsolation {
 }
 
 #[derive(Clone, Copy)]
+struct TransactionDefaults {
+    isolation: TransactionIsolation,
+    read_only: bool,
+}
+
+#[derive(Clone, Copy)]
 struct TransactionOptions {
     isolation: Option<TransactionIsolation>,
     read_only: Option<bool>,
 }
 
 fn parse_transaction_begin(sql: &str) -> Option<TransactionOptions> {
-    let normalized = sql.trim().trim_end_matches(';').trim().to_ascii_lowercase();
+    let raw = sql.trim().trim_end_matches(';').trim().to_ascii_lowercase();
+    if raw.trim_end().ends_with(',') || raw.contains(",,") {
+        return None;
+    }
+    let normalized = raw.replace(',', " ");
     let words = normalized.split_whitespace().collect::<Vec<_>>();
     let mut index = 0;
     match *words.get(index)? {
@@ -168,6 +178,27 @@ fn parse_set_transaction(sql: &str) -> Option<TransactionOptions> {
         .eq_ignore_ascii_case("set transaction")
         || options.is_empty()
     {
+        return None;
+    }
+    parse_transaction_begin(&format!("BEGIN {options}"))
+}
+
+fn is_set_session_characteristics(sql: &str) -> bool {
+    sql.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("set session characteristics")
+}
+
+fn parse_set_session_characteristics(sql: &str) -> Option<TransactionOptions> {
+    const PREFIX: &str = "set session characteristics as transaction";
+    let normalized = sql.trim().trim_end_matches(';').trim();
+    if normalized.len() <= PREFIX.len()
+        || !normalized.get(..PREFIX.len())?.eq_ignore_ascii_case(PREFIX)
+    {
+        return None;
+    }
+    let options = normalized[PREFIX.len()..].trim();
+    if options.is_empty() {
         return None;
     }
     parse_transaction_begin(&format!("BEGIN {options}"))
@@ -847,6 +878,8 @@ pub struct Session {
     base_entries: Option<HashMap<OsString, u64>>,
     isolation: TransactionIsolation,
     read_only: bool,
+    default_transaction: TransactionDefaults,
+    pending_default_transaction: Option<TransactionDefaults>,
     transaction_started: bool,
     dirty: bool,
     failed: bool,
@@ -857,6 +890,7 @@ struct Savepoint {
     snapshot: PathBuf,
     dirty: bool,
     base_entries: HashMap<OsString, u64>,
+    pending_default_transaction: Option<TransactionDefaults>,
 }
 
 impl Session {
@@ -868,6 +902,11 @@ impl Session {
             base_entries: None,
             isolation: TransactionIsolation::ReadCommitted,
             read_only: false,
+            default_transaction: TransactionDefaults {
+                isolation: TransactionIsolation::ReadCommitted,
+                read_only: false,
+            },
+            pending_default_transaction: None,
             transaction_started: false,
             dirty: false,
             failed: false,
@@ -900,6 +939,18 @@ impl Session {
         if self.transaction_root.is_none() && is_transaction_batch(&statements) {
             return execute_transaction_batch(data_dir, &statements);
         }
+        if self.transaction_root.is_none()
+            && statements.len() > 1
+            && statements
+                .iter()
+                .any(|statement| is_transaction_control(statement))
+        {
+            let mut result = empty_result();
+            for statement in statements {
+                result = self.execute(data_dir, statement)?;
+            }
+            return Ok(result);
+        }
         if self.transaction_root.is_none() && is_transaction_begin(statements[0]) {
             let options = parse_transaction_begin(statements[0]).unwrap();
             let (root, stage_lock, base_entries) = {
@@ -919,8 +970,11 @@ impl Session {
             self.base_entries = Some(base_entries);
             self.isolation = options
                 .isolation
-                .unwrap_or(TransactionIsolation::ReadCommitted);
-            self.read_only = options.read_only.unwrap_or(false);
+                .unwrap_or(self.default_transaction.isolation);
+            self.read_only = options
+                .read_only
+                .unwrap_or(self.default_transaction.read_only);
+            self.pending_default_transaction = None;
             self.transaction_started = false;
             self.dirty = false;
             self.failed = false;
@@ -952,6 +1006,20 @@ impl Session {
             if is_set_transaction(statements[0]) {
                 return Err(Error::new("SET TRANSACTION requires an active transaction"));
             }
+            if is_set_session_characteristics(statements[0]) {
+                let Some(options) = parse_set_session_characteristics(statements[0]) else {
+                    return Err(Error::new(
+                        "invalid SET SESSION CHARACTERISTICS characteristics",
+                    ));
+                };
+                if let Some(isolation) = options.isolation {
+                    self.default_transaction.isolation = isolation;
+                }
+                if let Some(read_only) = options.read_only {
+                    self.default_transaction.read_only = read_only;
+                }
+                return Ok(empty_result());
+            }
             return execute(data_dir, sql);
         }
         if statements.len() == 1 && is_transaction_rollback(statements[0]) {
@@ -966,6 +1034,9 @@ impl Session {
                 ));
             }
             if !self.dirty {
+                if let Some(defaults) = self.pending_default_transaction.take() {
+                    self.default_transaction = defaults;
+                }
                 self.discard_transaction()?;
                 return Ok(empty_result());
             }
@@ -997,6 +1068,7 @@ impl Session {
                     self.stage_lock.take();
                     self.base_entries = None;
                     self.savepoints.clear();
+                    self.pending_default_transaction = None;
                     self.failed = false;
                     drop(database_guard);
                     drop(guard);
@@ -1041,6 +1113,7 @@ impl Session {
                 self.stage_lock.take();
                 self.base_entries = None;
                 self.savepoints.clear();
+                self.pending_default_transaction = None;
                 self.failed = false;
                 drop(database_guard);
                 drop(guard);
@@ -1062,7 +1135,36 @@ impl Session {
             self.base_entries = None;
             self.failed = false;
             self.savepoints.clear();
+            if result.is_ok() {
+                if let Some(defaults) = self.pending_default_transaction.take() {
+                    self.default_transaction = defaults;
+                }
+            } else {
+                self.pending_default_transaction = None;
+            }
             return result.map(|()| empty_result());
+        }
+        if statements.len() == 1 && is_set_session_characteristics(statements[0]) {
+            if self.failed {
+                return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
+            }
+            let Some(options) = parse_set_session_characteristics(statements[0]) else {
+                self.failed = true;
+                return Err(Error::new(
+                    "invalid SET SESSION CHARACTERISTICS characteristics",
+                ));
+            };
+            let mut defaults = self
+                .pending_default_transaction
+                .unwrap_or(self.default_transaction);
+            if let Some(isolation) = options.isolation {
+                defaults.isolation = isolation;
+            }
+            if let Some(read_only) = options.read_only {
+                defaults.read_only = read_only;
+            }
+            self.pending_default_transaction = Some(defaults);
+            return Ok(empty_result());
         }
         if statements.len() == 1 && is_set_transaction(statements[0]) {
             if self.failed {
@@ -1111,6 +1213,8 @@ impl Session {
                         return Err(error);
                     }
                     self.base_entries = Some(saved_base);
+                    self.pending_default_transaction =
+                        self.savepoints[index].pending_default_transaction;
                     let refresh = if !saved_dirty
                         && self.isolation == TransactionIsolation::ReadCommitted
                     {
@@ -1165,6 +1269,7 @@ impl Session {
                         snapshot,
                         dirty: self.dirty,
                         base_entries: self.base_entries.as_ref().unwrap().clone(),
+                        pending_default_transaction: self.pending_default_transaction,
                     });
                     return Ok(empty_result());
                 }
@@ -1305,6 +1410,7 @@ impl Session {
         self.isolation = TransactionIsolation::ReadCommitted;
         self.read_only = false;
         self.transaction_started = false;
+        self.pending_default_transaction = None;
         self.failed = false;
         self.savepoints.clear();
         cleanup.map(|_| ())
@@ -5021,6 +5127,7 @@ fn is_transaction_control(sql: &str) -> bool {
             | "abort transaction"
     ) || parse_savepoint_command(sql).ok().flatten().is_some()
         || is_set_transaction(sql)
+        || is_set_session_characteristics(sql)
 }
 
 fn is_transactional_write(sql: &str) -> bool {
@@ -7121,6 +7228,90 @@ mod tests {
             .unwrap();
         serializable.execute(&root, "COMMIT").unwrap();
         assert_eq!(open_table(&root, "mode_rows").unwrap().row_count(), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn session_transaction_characteristics_apply_to_future_transactions() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE session_modes (id bigint PRIMARY KEY)").unwrap();
+        execute(
+            &root,
+            "CREATE TABLE session_modes_external (id bigint PRIMARY KEY)",
+        )
+        .unwrap();
+        let mut session = Session::new();
+        session
+            .execute(
+                &root,
+                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE",
+            )
+            .unwrap();
+
+        session.execute(&root, "BEGIN").unwrap();
+        assert_eq!(
+            session
+                .execute(&root, "SELECT count(*) FROM session_modes_external")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(0)]]
+        );
+        execute(&root, "INSERT INTO session_modes_external VALUES (1)").unwrap();
+        assert_eq!(
+            session
+                .execute(&root, "SELECT count(*) FROM session_modes_external")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(0)]]
+        );
+        session
+            .execute(
+                &root,
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+            )
+            .unwrap();
+        session.execute(&root, "SAVEPOINT session_config").unwrap();
+        session
+            .execute(
+                &root,
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            )
+            .unwrap();
+        session
+            .execute(&root, "ROLLBACK TO SAVEPOINT session_config")
+            .unwrap();
+        session
+            .execute(&root, "INSERT INTO session_modes VALUES (2)")
+            .unwrap();
+        session.execute(&root, "COMMIT").unwrap();
+
+        session.execute(&root, "BEGIN").unwrap();
+        assert!(session
+            .execute(&root, "INSERT INTO session_modes VALUES (3)")
+            .is_err());
+        session.execute(&root, "ROLLBACK").unwrap();
+
+        session.execute(&root, "BEGIN").unwrap();
+        session
+            .execute(
+                &root,
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            )
+            .unwrap();
+        session.execute(&root, "ROLLBACK").unwrap();
+        session.execute(&root, "BEGIN").unwrap();
+        assert!(session
+            .execute(&root, "INSERT INTO session_modes VALUES (4)")
+            .is_err());
+        session.execute(&root, "ROLLBACK").unwrap();
+
+        assert_eq!(open_table(&root, "session_modes").unwrap().row_count(), 1);
+        assert_eq!(
+            open_table(&root, "session_modes_external")
+                .unwrap()
+                .row_count(),
+            1
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -2322,7 +2322,7 @@ Brechas para compatibilidad PostgreSQL completa: después de una escritura local
 
 `BEGIN` y `START TRANSACTION` aceptan `ISOLATION LEVEL READ UNCOMMITTED/READ COMMITTED/REPEATABLE READ/SERIALIZABLE` y `READ ONLY/READ WRITE`, en ambas posiciones de opciones. READ UNCOMMITTED usa el comportamiento READ COMMITTED de PostgreSQL; REPEATABLE READ y SERIALIZABLE conservan la copia inicial; READ ONLY rechaza mutaciones y deja la transacción en estado abortado hasta ROLLBACK. `transaction_modes_keep_repeatable_snapshot_and_enforce_read_only` cubre snapshot repetible, rechazo de escritura/estado `E` y transacción serializable de escritura.
 
-Verificación focalizada: `cargo test -p qdb-server transaction_modes_keep_repeatable_snapshot_and_enforce_read_only`, formato y diff-check. SERIALIZABLE conserva snapshot fijo y rechaza al confirmar cualquier cambio concurrente de la base completa; esta validación optimista evita pérdida/escritura sesgada bajo conflictos observados, pero no implementa SSI ni garantías equivalentes a PostgreSQL. `SET SESSION CHARACTERISTICS`, DEFERRABLE efectivo y demás reglas temporales de configuración siguen pendientes.
+Verificación focalizada: `cargo test -p qdb-server transaction_modes_keep_repeatable_snapshot_and_enforce_read_only`, formato y diff-check. SERIALIZABLE conserva snapshot fijo y rechaza al confirmar cualquier cambio concurrente de la base completa; esta validación optimista evita pérdida/escritura sesgada bajo conflictos observados, pero no implementa SSI ni garantías equivalentes a PostgreSQL. DEFERRABLE efectivo y demás reglas temporales de configuración siguen pendientes.
 
 
 ## 2026-11-28 — merge READ COMMITTED por entrada nativa
@@ -2336,4 +2336,11 @@ Límite: la unidad de conflicto es una entrada de primer nivel (normalmente una 
 
 La sesión PostgreSQL acepta `SET TRANSACTION ISOLATION LEVEL ...` y `SET TRANSACTION READ ONLY/READ WRITE` antes de ejecutar una consulta o mutación. Los ajustes parciales conservan las demás características; un intento tardío aborta la transacción y requiere ROLLBACK. El command tag PostgreSQL es `SET`. `transaction_modes_keep_repeatable_snapshot_and_enforce_read_only` cubre configuración previa y rechazo tardío en Session; `simple_query_transaction_spans_commands_and_publishes_on_commit` verifica tags y estado `T/E/I` de SET por PostgreSQL Wire.
 
-Verificación focalizada: test de modos y `cargo check -p qdb-server`. Sigue pendiente `SET SESSION CHARACTERISTICS`.
+Verificación focalizada: test de modos y `cargo check -p qdb-server`. La configuración de sesión ya se verifica abajo; siguen pendientes DEFERRABLE efectivo y demás reglas temporales de configuración.
+
+
+## 2026-11-28 — defaults transaccionales de sesión
+
+`SET SESSION CHARACTERISTICS AS TRANSACTION` configura por conexión los valores predeterminados de aislamiento y READ ONLY/WRITE para transacciones futuras; modos explícitos en BEGIN o SET TRANSACTION prevalecen. Dentro de una transacción, los cambios quedan pendientes hasta COMMIT, ROLLBACK los descarta y ROLLBACK TO restaura el valor guardado en savepoint. La regresión `session_transaction_characteristics_apply_to_future_transactions` cubre aislamiento por defecto, snapshot repetible, acceso por defecto, commit/rollback del ajuste y separación entre el modo actual y el próximo. `simple_query_transaction_spans_commands_and_publishes_on_commit` verifica tag SET, persistencia por conexión y rechazo READ ONLY por PostgreSQL Wire.
+
+Verificación focalizada: tests de sesión y PostgreSQL Wire, `cargo fmt --all -- --check` y `git diff --check`.
