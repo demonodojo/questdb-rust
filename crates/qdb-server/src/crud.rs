@@ -941,6 +941,33 @@ impl Session {
         }
         if self.transaction_root.is_none()
             && statements.len() > 1
+            && !statements.iter().any(|statement| {
+                is_transaction_control(statement) && !is_set_session_characteristics(statement)
+            })
+        {
+            self.execute(data_dir, "BEGIN")?;
+            let mut result = empty_result();
+            for statement in statements {
+                match self.execute(data_dir, statement) {
+                    Ok(next) => result = next,
+                    Err(error) => {
+                        let _ = self.execute(data_dir, "ROLLBACK");
+                        return Err(error);
+                    }
+                }
+            }
+            return match self.execute(data_dir, "COMMIT") {
+                Ok(_) => Ok(result),
+                Err(error) => {
+                    if self.transaction_root.is_some() {
+                        let _ = self.execute(data_dir, "ROLLBACK");
+                    }
+                    Err(error)
+                }
+            };
+        }
+        if self.transaction_root.is_none()
+            && statements.len() > 1
             && statements
                 .iter()
                 .any(|statement| is_transaction_control(statement))
@@ -6817,6 +6844,47 @@ mod tests {
         .unwrap();
         assert!(open_table(&root, "rd_articles").is_err());
         assert!(open_table(&root, "rd_comments").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn simple_query_batches_are_implicit_transactions() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE implicit_rows (id bigint PRIMARY KEY)").unwrap();
+        let mut session = Session::new();
+
+        assert!(session
+            .execute(
+                &root,
+                "INSERT INTO implicit_rows VALUES (1); INSERT INTO implicit_rows VALUES (1); INSERT INTO implicit_rows VALUES (2)",
+            )
+            .is_err());
+        assert_eq!(session.status(), b'I');
+        assert_eq!(open_table(&root, "implicit_rows").unwrap().row_count(), 0);
+
+        let result = session
+            .execute(
+                &root,
+                "INSERT INTO implicit_rows VALUES (3); INSERT INTO implicit_rows VALUES (4); SELECT count(*) FROM implicit_rows",
+            )
+            .unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Long(2)]]);
+        assert_eq!(session.status(), b'I');
+        assert_eq!(open_table(&root, "implicit_rows").unwrap().row_count(), 2);
+
+        assert!(session
+            .execute(
+                &root,
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY; INSERT INTO implicit_rows VALUES (5); INSERT INTO implicit_rows VALUES (5)",
+            )
+            .is_err());
+        assert_eq!(session.status(), b'I');
+        session.execute(&root, "BEGIN").unwrap();
+        session
+            .execute(&root, "INSERT INTO implicit_rows VALUES (5)")
+            .unwrap();
+        session.execute(&root, "COMMIT").unwrap();
+        assert_eq!(open_table(&root, "implicit_rows").unwrap().row_count(), 3);
         fs::remove_dir_all(root).unwrap();
     }
 

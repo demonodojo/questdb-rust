@@ -2344,3 +2344,10 @@ Verificación focalizada: test de modos y `cargo check -p qdb-server`. La config
 `SET SESSION CHARACTERISTICS AS TRANSACTION` configura por conexión los valores predeterminados de aislamiento y READ ONLY/WRITE para transacciones futuras; modos explícitos en BEGIN o SET TRANSACTION prevalecen. Dentro de una transacción, los cambios quedan pendientes hasta COMMIT, ROLLBACK los descarta y ROLLBACK TO restaura el valor guardado en savepoint. La regresión `session_transaction_characteristics_apply_to_future_transactions` cubre aislamiento por defecto, snapshot repetible, acceso por defecto, commit/rollback del ajuste y separación entre el modo actual y el próximo. `simple_query_transaction_spans_commands_and_publishes_on_commit` verifica tag SET, persistencia por conexión y rechazo READ ONLY por PostgreSQL Wire.
 
 Verificación focalizada: tests de sesión y PostgreSQL Wire, `cargo fmt --all -- --check` y `git diff --check`.
+
+
+## 2026-11-28 — transacción implícita para batches simples
+
+Un mensaje Session con varias sentencias ordinarias, sin BEGIN/COMMIT/SAVEPOINT, ahora abre un staging implícito, ejecuta en orden y confirma al final. Ante el primer error, descarta lo anterior, no ejecuta lo posterior y deja ReadyForQuery en estado idle. `SET SESSION CHARACTERISTICS` dentro del batch queda pendiente del mismo commit implícito y se descarta ante error. `simple_query_batches_are_implicit_transactions` cubre errores, no ejecución posterior, éxito y rollback del ajuste de sesión; `simple_query_multistatement_message_commits_or_rolls_back_as_one_unit` verifica el protocolo PostgreSQL Wire.
+
+Verificación: `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. Pendiente: mensajes simples mixtos con controles explícitos necesitan modelar el paso entre bloques implícitos y explícitos; también falta emitir CommandComplete para cada sentencia del mensaje y aplicar modos READ ONLY a una sentencia autocommit individual.

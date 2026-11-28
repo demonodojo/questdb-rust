@@ -1291,6 +1291,64 @@ mod tests {
     }
 
     #[test]
+    fn simple_query_multistatement_message_commits_or_rolls_back_as_one_unit() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-implicit-txn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            connection_loop(&mut stream, &server_root).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut startup = Vec::new();
+        put_i32(&mut startup, PROTOCOL_V3);
+        startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+        let mut packet = Vec::new();
+        put_i32(&mut packet, startup.len() as i32 + 4);
+        packet.extend_from_slice(&startup);
+        client.write_all(&packet).unwrap();
+        read_until_ready(&mut client);
+
+        for (query, should_error) in [
+            ("CREATE TABLE implicit_rows (id bigint PRIMARY KEY)", false),
+            (
+                "INSERT INTO implicit_rows VALUES (1); INSERT INTO implicit_rows VALUES (1); INSERT INTO implicit_rows VALUES (2)",
+                true,
+            ),
+            (
+                "INSERT INTO implicit_rows VALUES (3); INSERT INTO implicit_rows VALUES (4); SELECT count(*) FROM implicit_rows",
+                false,
+            ),
+        ] {
+            let mut body = Vec::new();
+            put_cstr(&mut body, query);
+            send_message(&mut client, b'Q', &body).unwrap();
+            let messages = read_until_ready(&mut client);
+            assert_eq!(messages.last().unwrap().1, [b'I'], "{query}");
+            assert_eq!(messages.iter().any(|(kind, _)| *kind == b'E'), should_error);
+            if query.starts_with("INSERT INTO implicit_rows VALUES (3)") {
+                assert!(messages
+                    .iter()
+                    .any(|(kind, body)| *kind == b'D' && body.ends_with(b"2")));
+            }
+        }
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(
+            qdb_storage::open_table(&root, "implicit_rows")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(3), Scalar::Long(4)]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn extended_query_creates_native_table_and_inserts_once_with_returning() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
