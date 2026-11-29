@@ -2807,7 +2807,10 @@ impl Session {
         }
         if statements.len() == 1 && is_set_session_characteristics(statements[0]) {
             if self.failed {
-                return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
+                return Err(Error::with_sqlstate(
+                    "25P02",
+                    "current transaction is aborted; issue ROLLBACK",
+                ));
             }
             let Some(options) = parse_set_session_characteristics(statements[0]) else {
                 self.failed = true;
@@ -2832,7 +2835,10 @@ impl Session {
         }
         if statements.len() == 1 && is_set_constraints(statements[0]) {
             if self.failed {
-                return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
+                return Err(Error::with_sqlstate(
+                    "25P02",
+                    "current transaction is aborted; issue ROLLBACK",
+                ));
             }
             let constraints = match parse_set_constraints(statements[0]) {
                 Ok(Some(constraints)) => constraints,
@@ -2858,7 +2864,10 @@ impl Session {
         }
         if statements.len() == 1 && is_set_transaction(statements[0]) {
             if self.failed {
-                return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
+                return Err(Error::with_sqlstate(
+                    "25P02",
+                    "current transaction is aborted; issue ROLLBACK",
+                ));
             }
             if self.transaction_started {
                 self.failed = true;
@@ -2998,7 +3007,10 @@ impl Session {
                 }
                 Ok(Some(SavepointCommand::Create(name))) => {
                     if self.failed {
-                        return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
+                        return Err(Error::with_sqlstate(
+                            "25P02",
+                            "current transaction is aborted; issue ROLLBACK",
+                        ));
                     }
                     let snapshot =
                         match create_savepoint_snapshot(self.transaction_root.as_ref().unwrap()) {
@@ -3025,7 +3037,10 @@ impl Session {
                 }
                 Ok(Some(SavepointCommand::Release(name))) => {
                     if self.failed {
-                        return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
+                        return Err(Error::with_sqlstate(
+                            "25P02",
+                            "current transaction is aborted; issue ROLLBACK",
+                        ));
                     }
                     let Some(index) = self
                         .savepoints
@@ -3064,7 +3079,10 @@ impl Session {
             return Ok(result);
         }
         if self.failed {
-            return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
+            return Err(Error::with_sqlstate(
+                "25P02",
+                "current transaction is aborted; issue ROLLBACK",
+            ));
         }
         if statements
             .iter()
@@ -3186,7 +3204,10 @@ impl Session {
 
     pub fn describe(&mut self, data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         if self.failed {
-            return Err(Error::new("current transaction is aborted; issue ROLLBACK"));
+            return Err(Error::with_sqlstate(
+                "25P02",
+                "current transaction is aborted; issue ROLLBACK",
+            ));
         }
         if let Some(root) = self.transaction_root.clone() {
             if self.isolation == TransactionIsolation::ReadCommitted {
@@ -6592,10 +6613,13 @@ fn validate_schema_rows(
         if (option.not_null || option.primary_key)
             && rows.iter().any(|row| row[column_index].is_null())
         {
-            return Err(Error::new(format!(
-                "null value in column `{}` violates not-null constraint",
-                column.name
-            )));
+            return Err(Error::with_sqlstate(
+                "23502",
+                format!(
+                    "null value in column \"{}\" of relation \"{table_name}\" violates not-null constraint",
+                    column.name
+                ),
+            ));
         }
         if option.primary_key {
             key_groups
@@ -6633,7 +6657,7 @@ fn validate_schema_rows(
                 .push(column_index);
         }
     }
-    for (indexes, primary, deferred) in key_groups.into_values() {
+    for (constraint_name, (indexes, primary, deferred)) in key_groups {
         if deferred {
             continue;
         }
@@ -6650,10 +6674,10 @@ fn validate_schema_rows(
                     .iter()
                     .all(|index| scalar_equal(&prior[*index], &rows[row_index][*index]))
             }) {
-                return Err(Error::new(format!(
-                    "duplicate value violates {} constraint",
-                    if primary { "primary key" } else { "unique" }
-                )));
+                return Err(Error::with_sqlstate(
+                    "23505",
+                    format!("duplicate key value violates unique constraint \"{constraint_name}\""),
+                ));
             }
         }
     }
@@ -6676,7 +6700,7 @@ fn validate_schema_rows(
             *deferred |= option.reference_deferrable && option.reference_deferred;
         }
     }
-    for ((_, parent_name), (members, deferred)) in fk_groups {
+    for ((constraint_name, parent_name), (members, deferred)) in fk_groups {
         if deferred {
             continue;
         }
@@ -6717,9 +6741,12 @@ fn validate_schema_rows(
                     .zip(&child_values)
                     .all(|(index, value)| scalar_equal(&parent_row[*index], value))
             }) {
-                return Err(Error::new(format!(
-                    "foreign key has no matching row in `{parent_name}`"
-                )));
+                return Err(Error::with_sqlstate(
+                    "23503",
+                    format!(
+                        "insert or update on table \"{table_name}\" violates foreign key constraint \"{constraint_name}\""
+                    ),
+                ));
             }
         }
     }
@@ -8829,6 +8856,42 @@ mod tests {
     }
 
     #[test]
+    fn native_constraint_violations_use_postgresql_sqlstates() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE sqlstate_parent (id bigint PRIMARY KEY)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE sqlstate_child (id bigint PRIMARY KEY, parent_id bigint NOT NULL, CONSTRAINT sqlstate_child_parent_fk FOREIGN KEY (parent_id) REFERENCES sqlstate_parent(id))",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO sqlstate_parent VALUES (1)").unwrap();
+        execute(&root, "INSERT INTO sqlstate_child VALUES (1, 1)").unwrap();
+
+        let mut session = Session::new();
+        let not_null = session
+            .execute(&root, "INSERT INTO sqlstate_child VALUES (2, NULL)")
+            .unwrap_err();
+        assert_eq!(not_null.sqlstate.as_deref(), Some("23502"));
+
+        let mut session = Session::new();
+        let duplicate = session
+            .execute(&root, "INSERT INTO sqlstate_parent VALUES (1)")
+            .unwrap_err();
+        assert_eq!(duplicate.sqlstate.as_deref(), Some("23505"));
+
+        let mut session = Session::new();
+        let foreign_key = session
+            .execute(&root, "INSERT INTO sqlstate_child VALUES (2, 99)")
+            .unwrap_err();
+        assert_eq!(foreign_key.sqlstate.as_deref(), Some("23503"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn native_unique_constraint_validates_inserts_and_updates_but_allows_nulls() {
         let root = data_dir();
         execute(
@@ -9990,7 +10053,8 @@ mod tests {
             .execute(&root, "INSERT INTO missing (title) VALUES ('failure')")
             .is_err());
         assert_eq!(session.status(), b'E');
-        assert!(session.execute(&root, "SELECT * FROM posts").is_err());
+        let aborted_error = session.execute(&root, "SELECT * FROM posts").unwrap_err();
+        assert_eq!(aborted_error.sqlstate.as_deref(), Some("25P02"));
         session.execute(&root, "COMMIT").unwrap();
         assert_eq!(session.status(), b'I');
         assert_eq!(open_table(&root, "posts").unwrap().row_count(), 1);

@@ -2460,3 +2460,10 @@ Verificación focalizada: `cargo test -p qdb-server serializable_primary_key_ran
 Al refrescar/publicar una transacción, las modificaciones concurrentes del mismo archivo nativo se reconcilian por tupla PK si el esquema sigue igual y la tabla es no-WAL `PARTITION BY NONE` sin timestamp designado. Se combinan INSERT/UPDATE/DELETE en claves disjuntas y se devuelve `40001` cuando ambos snapshots cambiaron la misma fila; tablas sin PK o cambios de esquema siguen en el fallback conservador. `read_committed_merges_concurrent_disjoint_inserts_without_lost_updates` comprueba inserciones simultáneas disjuntas y snapshot nuevo por sentencia; `repeatable_read_merges_disjoint_row_updates_and_rejects_same_row_updates` cubre el merge de filas disjuntas y el rechazo de actualización concurrente de la misma fila.
 
 Verificación focalizada: `cargo test -p qdb-server read_committed_merges_concurrent_disjoint_inserts_without_lost_updates`, `cargo test -p qdb-server repeatable_read_merges_disjoint_row_updates_and_rejects_same_row_updates` y `cargo test -p qdb-server repeatable_read_`. Pendiente: paridad de UPDATE READ COMMITTED que espera/re-evalúa una fila concurrente, conflicto de INSERT con SQLSTATE de unicidad, alcance de tablas sin PK y cierre de restricciones diferibles al mezclar commits concurrentes.
+
+
+## 2026-11-29 — SQLSTATE de constraints y bloque transaccional abortado
+
+Las violaciones de NOT NULL, PK/UNIQUE y FK emiten ahora SQLSTATE `23502`, `23505` y `23503`; comandos posteriores a un error dentro de una transacción abortada emiten `25P02`. Las pruebas `native_constraint_violations_use_postgresql_sqlstates` y `failed_transaction_requires_rollback_and_releases_session_state` verifican los estados en Session; `extended_query_foreign_key_failure_aborts_and_valid_insert_commits` y `invalid_bind_aborts_open_transaction_until_rollback` comprueban los campos de error en PostgreSQL Wire.
+
+Verificación focalizada: las cuatro regresiones anteriores. Sigue pendiente la paridad de mensajes/detalles/posiciones y los SQLSTATE de las demás clases de error.

@@ -2618,6 +2618,11 @@ mod tests {
         let blocked = read_until_ready(&mut client);
         assert_eq!(blocked.last().unwrap().1, [b'E']);
         assert!(blocked.iter().any(|(kind, _)| *kind == b'E'));
+        let blocked_error = blocked.iter().find(|(kind, _)| *kind == b'E').unwrap();
+        assert!(blocked_error
+            .1
+            .windows(b"C25P02\0".len())
+            .any(|field| field == b"C25P02\0"));
 
         let mut rollback = Vec::new();
         put_cstr(&mut rollback, "ROLLBACK");
@@ -2760,6 +2765,11 @@ mod tests {
         send_message(&mut client, b'S', &[]).unwrap();
         let rejected = read_until_ready(&mut client);
         assert!(rejected.iter().any(|(kind, _)| *kind == b'E'));
+        let error = rejected.iter().find(|(kind, _)| *kind == b'E').unwrap();
+        assert!(error
+            .1
+            .windows(b"C23503\0".len())
+            .any(|field| field == b"C23503\0"));
         assert_eq!(rejected.last().unwrap().1, [b'E']);
 
         let mut rollback = Vec::new();
