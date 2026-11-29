@@ -1,11 +1,11 @@
 //! Initial PostgreSQL DDL/INSERT path over QuestDB-native table files.
 
-use qdb_sql::{execute as execute_sql, parse_query, QueryResult};
+use qdb_sql::{execute as execute_sql, parse_query, CmpOp, Filter, QueryResult};
 use qdb_storage::{
     append_fixed_row, create_table, drop_table, open_table, replace_table_rows,
     replace_table_schema, ColumnDefinition, ColumnMeta, Table,
 };
-use qdb_types::{Error, Scalar, TAG_INT};
+use qdb_types::{Error, Scalar, TAG_BYTE, TAG_CHAR, TAG_INT, TAG_LONG, TAG_SHORT};
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
@@ -88,14 +88,20 @@ struct SerializableState {
     transactions: Vec<SerializableTransaction>,
 }
 
+type SerializableRowKey = Vec<CascadeValueKey>;
+type SerializableRowSets = HashMap<OsString, HashSet<SerializableRowKey>>;
+type SerializableRowState = HashMap<SerializableRowKey, Vec<Scalar>>;
+
 struct SerializableTransaction {
     id: u64,
     database: PathBuf,
     started: u64,
     finished: Option<u64>,
     reads: HashSet<OsString>,
+    read_rows: SerializableRowSets,
     reads_all: bool,
     writes: HashSet<OsString>,
+    write_rows: SerializableRowSets,
     edges: HashSet<u64>,
 }
 
@@ -119,29 +125,52 @@ fn serializable_begin(database: PathBuf) -> u64 {
         started,
         finished: None,
         reads: HashSet::new(),
+        read_rows: HashMap::new(),
         reads_all: false,
         writes: HashSet::new(),
+        write_rows: HashMap::new(),
         edges: HashSet::new(),
     });
     id
 }
 
-fn serializable_set_reads(id: u64, reads: &HashSet<OsString>, reads_all: bool) {
+fn serializable_set_reads(
+    id: u64,
+    reads: &HashSet<OsString>,
+    read_rows: &SerializableRowSets,
+    reads_all: bool,
+) {
     let mut state = SERIALIZABLE_STATE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(transaction) = state.transactions.iter_mut().find(|tx| tx.id == id) {
         transaction.reads.clone_from(reads);
+        transaction.read_rows.clone_from(read_rows);
         transaction.reads_all = reads_all;
     }
 }
 
-fn serializable_write_read_conflict(
+fn serializable_access_conflict(
     reads: &HashSet<OsString>,
+    read_rows: &HashMap<OsString, HashSet<Vec<CascadeValueKey>>>,
     reads_all: bool,
     writes: &HashSet<OsString>,
+    write_rows: &SerializableRowSets,
 ) -> bool {
-    !writes.is_empty() && (reads_all || reads.iter().any(|read| writes.contains(read)))
+    if reads_all {
+        return !writes.is_empty() || write_rows.values().any(|keys| !keys.is_empty());
+    }
+    if writes.iter().any(|write| {
+        reads.contains(write) || read_rows.get(write).is_some_and(|keys| !keys.is_empty())
+    }) {
+        return true;
+    }
+    write_rows.iter().any(|(table, keys)| {
+        reads.contains(table)
+            || read_rows
+                .get(table)
+                .is_some_and(|read_keys| read_keys.iter().any(|key| keys.contains(key)))
+    })
 }
 
 fn serializable_path_exists(
@@ -162,7 +191,11 @@ fn serializable_path_exists(
     })
 }
 
-fn serializable_would_cycle(id: u64, writes: &HashSet<OsString>) -> bool {
+fn serializable_would_cycle(
+    id: u64,
+    writes: &HashSet<OsString>,
+    write_rows: &SerializableRowSets,
+) -> bool {
     let state = SERIALIZABLE_STATE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -184,11 +217,23 @@ fn serializable_would_cycle(id: u64, writes: &HashSet<OsString>) -> bool {
         if !overlaps {
             continue;
         }
-        if serializable_write_read_conflict(&peer.reads, peer.reads_all, writes) {
+        if serializable_access_conflict(
+            &peer.reads,
+            &peer.read_rows,
+            peer.reads_all,
+            writes,
+            write_rows,
+        ) {
             edges.entry(peer.id).or_default().insert(id);
         }
         if peer.finished.is_some()
-            && serializable_write_read_conflict(&current.reads, current.reads_all, &peer.writes)
+            && serializable_access_conflict(
+                &current.reads,
+                &current.read_rows,
+                current.reads_all,
+                &peer.writes,
+                &peer.write_rows,
+            )
         {
             edges.entry(id).or_default().insert(peer.id);
         }
@@ -199,7 +244,7 @@ fn serializable_would_cycle(id: u64, writes: &HashSet<OsString>) -> bool {
     })
 }
 
-fn serializable_finish_commit(id: u64, writes: HashSet<OsString>) {
+fn serializable_finish_commit(id: u64, writes: HashSet<OsString>, write_rows: SerializableRowSets) {
     let mut state = SERIALIZABLE_STATE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -211,10 +256,13 @@ fn serializable_finish_commit(id: u64, writes: HashSet<OsString>) {
     let database = state.transactions[index].database.clone();
     state.transactions[index].finished = Some(finished);
     state.transactions[index].writes = writes;
+    state.transactions[index].write_rows = write_rows;
     let current_started = state.transactions[index].started;
     let current_reads = state.transactions[index].reads.clone();
+    let current_read_rows = state.transactions[index].read_rows.clone();
     let current_reads_all = state.transactions[index].reads_all;
     let current_writes = state.transactions[index].writes.clone();
+    let current_write_rows = state.transactions[index].write_rows.clone();
     for peer_index in 0..state.transactions.len() {
         if peer_index == index {
             continue;
@@ -227,17 +275,30 @@ fn serializable_finish_commit(id: u64, writes: HashSet<OsString>) {
         let peer_started = peer.started;
         let peer_finished = peer.finished;
         let peer_reads = peer.reads.clone();
+        let peer_read_rows = peer.read_rows.clone();
         let peer_reads_all = peer.reads_all;
         let peer_writes = peer.writes.clone();
+        let peer_write_rows = peer.write_rows.clone();
         let overlaps =
             peer_started < finished && current_started < peer_finished.unwrap_or(u64::MAX);
         if !overlaps {
             continue;
         }
-        let peer_to_current =
-            serializable_write_read_conflict(&peer_reads, peer_reads_all, &current_writes);
+        let peer_to_current = serializable_access_conflict(
+            &peer_reads,
+            &peer_read_rows,
+            peer_reads_all,
+            &current_writes,
+            &current_write_rows,
+        );
         let current_to_peer = peer_finished.is_some()
-            && serializable_write_read_conflict(&current_reads, current_reads_all, &peer_writes);
+            && serializable_access_conflict(
+                &current_reads,
+                &current_read_rows,
+                current_reads_all,
+                &peer_writes,
+                &peer_write_rows,
+            );
         if peer_to_current {
             state.transactions[peer_index].edges.insert(id);
         }
@@ -819,12 +880,93 @@ fn execute_select(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     execute_sql(data_dir, &normalized)
 }
 
-fn serializable_read_targets(sql: &str) -> (HashSet<OsString>, bool) {
+fn serializable_filter_point_keys(
+    filter: &Filter,
+    primary_key: &str,
+    primary_key_tag: i32,
+) -> Option<HashSet<SerializableRowKey>> {
+    fn key(value: &Scalar, tag: i32) -> CascadeValueKey {
+        match (tag, value) {
+            (TAG_BYTE, Scalar::Int(value)) => CascadeValueKey::Byte(*value as i8),
+            (TAG_SHORT, Scalar::Int(value)) => CascadeValueKey::Short(*value as i16),
+            (TAG_CHAR, Scalar::Int(value)) => CascadeValueKey::Char(*value as u16),
+            (TAG_INT, Scalar::Long(value)) => CascadeValueKey::Int(*value as i32),
+            (TAG_LONG, Scalar::Int(value)) => CascadeValueKey::Long(i64::from(*value)),
+            _ => CascadeValueKey::from(value),
+        }
+    }
+
+    fn collect(
+        filter: &Filter,
+        primary_key: &str,
+        primary_key_tag: i32,
+    ) -> Option<HashSet<CascadeValueKey>> {
+        match filter {
+            Filter::Compare {
+                column,
+                op: CmpOp::Eq,
+                literal,
+            } if column
+                .rsplit('.')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(primary_key)) =>
+            {
+                Some(HashSet::from([key(literal, primary_key_tag)]))
+            }
+            Filter::InList {
+                column,
+                items,
+                negated: false,
+                ..
+            } if column
+                .rsplit('.')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(primary_key)) =>
+            {
+                Some(
+                    items
+                        .iter()
+                        .map(|item| key(item, primary_key_tag))
+                        .collect(),
+                )
+            }
+            Filter::And(left, right) => {
+                match (
+                    collect(left, primary_key, primary_key_tag),
+                    collect(right, primary_key, primary_key_tag),
+                ) {
+                    (Some(left), Some(right)) => Some(left.intersection(&right).cloned().collect()),
+                    (Some(points), None) | (None, Some(points)) => Some(points),
+                    (None, None) => None,
+                }
+            }
+            Filter::Or(left, right) => {
+                let mut left = collect(left, primary_key, primary_key_tag)?;
+                left.extend(collect(right, primary_key, primary_key_tag)?);
+                Some(left)
+            }
+            _ => None,
+        }
+    }
+
+    Some(
+        collect(filter, primary_key, primary_key_tag)?
+            .into_iter()
+            .map(|key| vec![key])
+            .collect(),
+    )
+}
+
+fn serializable_read_targets(
+    data_dir: &Path,
+    sql: &str,
+) -> (HashSet<OsString>, SerializableRowSets, bool) {
     let mut reads = HashSet::new();
+    let mut read_rows = HashMap::<OsString, HashSet<SerializableRowKey>>::new();
     let mut reads_all = false;
     let statements = match split_statements(sql) {
         Ok(statements) => statements,
-        Err(_) => return (reads, true),
+        Err(_) => return (reads, read_rows, true),
     };
     for statement in statements {
         let statement = statement.trim();
@@ -851,14 +993,217 @@ fn serializable_read_targets(sql: &str) -> (HashSet<OsString>, bool) {
                 continue;
             }
         };
-        if query.long_sequence.is_none() && query.generate_series.is_none() {
-            reads.insert(OsString::from(query.table.to_ascii_lowercase()));
+        if query.long_sequence.is_some() || query.generate_series.is_some() {
+            continue;
+        }
+        let table_name = query.table.to_ascii_lowercase();
+        let table_key = OsString::from(&table_name);
+        let point_keys = if query.join.is_empty() && query.group_by.is_none() {
+            let table = open_table(data_dir, &table_name).ok();
+            table.and_then(|table| {
+                let options = load_schema_options(data_dir, &table_name, &table).ok()?;
+                let primary_keys = options
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, option)| option.primary_key.then_some(index))
+                    .collect::<Vec<_>>();
+                if primary_keys.len() != 1 {
+                    return None;
+                }
+                let filter = query.filter.as_ref()?;
+                serializable_filter_point_keys(
+                    filter,
+                    &table.meta.columns[primary_keys[0]].name,
+                    table.meta.columns[primary_keys[0]].tag,
+                )
+            })
+        } else {
+            None
+        };
+        if let Some(points) = point_keys {
+            read_rows.entry(table_key).or_default().extend(points);
+        } else {
+            reads.insert(table_key);
         }
         for join in query.join {
             reads.insert(OsString::from(join.right_table.to_ascii_lowercase()));
         }
     }
-    (reads, reads_all)
+    (reads, read_rows, reads_all)
+}
+
+fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRowSets {
+    let mut targets = SerializableRowSets::new();
+    let Ok(statements) = split_statements(sql) else {
+        return targets;
+    };
+    for statement in statements {
+        let Ok(mutation) = parse_mutation(statement) else {
+            continue;
+        };
+        let table_name = mutation.table_name.to_ascii_lowercase();
+        let Ok(table) = open_table(data_dir, &table_name) else {
+            continue;
+        };
+        let Ok(options) = load_schema_options(data_dir, &table_name, &table) else {
+            continue;
+        };
+        let primary_keys = options
+            .iter()
+            .enumerate()
+            .filter_map(|(index, option)| option.primary_key.then_some(index))
+            .collect::<Vec<_>>();
+        if primary_keys.len() != 1
+            || options.iter().enumerate().any(|(index, option)| {
+                option.unique && !option.primary_key && index != primary_keys[0]
+            })
+            || mutation.predicate.trim().is_empty()
+        {
+            continue;
+        }
+        // FK checks may read related rows, so retain the conservative table
+        // dependency whenever this table participates in a foreign key.
+        let mut has_foreign_key = options.iter().any(|option| option.reference.is_some());
+        if !has_foreign_key {
+            if let Ok(names) = native_constraint_table_names(data_dir) {
+                has_foreign_key = names.into_iter().any(|name| {
+                    open_table(data_dir, &name)
+                        .and_then(|table| load_schema_options(data_dir, &name, &table))
+                        .is_ok_and(|options| {
+                            options.iter().any(|option| {
+                                option
+                                    .reference
+                                    .as_deref()
+                                    .and_then(|reference| reference.split_once('.'))
+                                    .is_some_and(|(parent, _)| {
+                                        parent.eq_ignore_ascii_case(&table_name)
+                                    })
+                            })
+                        })
+                });
+            }
+        }
+        if has_foreign_key {
+            continue;
+        }
+        let primary_key = &table.meta.columns[primary_keys[0]].name;
+        let query_sql = format!("SELECT * FROM {table_name} WHERE {}", mutation.predicate);
+        let Ok(query) = parse_query(&query_sql) else {
+            continue;
+        };
+        if let Some(points) = query.filter.as_ref().and_then(|filter| {
+            serializable_filter_point_keys(
+                filter,
+                primary_key,
+                table.meta.columns[primary_keys[0]].tag,
+            )
+        }) {
+            targets
+                .entry(OsString::from(table_name))
+                .or_default()
+                .extend(points);
+        }
+    }
+    targets
+}
+
+fn serializable_row_state(data_dir: &Path, table_name: &str) -> Option<SerializableRowState> {
+    let table = open_table(data_dir, table_name).ok()?;
+    let options = load_schema_options(data_dir, table_name, &table).ok()?;
+    let primary_keys = options
+        .iter()
+        .enumerate()
+        .filter_map(|(index, option)| option.primary_key.then_some(index))
+        .collect::<Vec<_>>();
+    if primary_keys.len() != 1 {
+        return None;
+    }
+    let primary_key = primary_keys[0];
+    let mut rows = HashMap::new();
+    for row_index in 0..table.row_count() {
+        let row = table
+            .columns
+            .iter()
+            .map(|column| column[row_index].clone())
+            .collect::<Vec<_>>();
+        let key = vec![CascadeValueKey::from(&row[primary_key])];
+        rows.insert(key, row);
+    }
+    Some(rows)
+}
+
+fn serializable_write_candidates(sql: &str) -> HashSet<OsString> {
+    let mut candidates = HashSet::new();
+    let Ok(statements) = split_statements(sql) else {
+        return candidates;
+    };
+    for statement in statements {
+        let statement = statement.trim();
+        let lower = statement.to_ascii_lowercase();
+        let table = if lower.starts_with("insert") {
+            parse_insert(statement).ok().map(|insert| insert.table_name)
+        } else if lower.starts_with("update") || lower.starts_with("delete") {
+            parse_mutation(statement)
+                .ok()
+                .map(|mutation| mutation.table_name)
+        } else {
+            None
+        };
+        if let Some(table) = table {
+            candidates.insert(OsString::from(table.to_ascii_lowercase()));
+        }
+    }
+    candidates
+}
+
+fn serializable_has_untracked_write(sql: &str) -> bool {
+    let Ok(statements) = split_statements(sql) else {
+        return true;
+    };
+    statements.into_iter().any(|statement| {
+        if !is_transactional_write(statement) {
+            return false;
+        }
+        let trimmed = statement.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("insert") {
+            parse_insert(trimmed).is_err()
+        } else if lower.starts_with("update") || lower.starts_with("delete") {
+            parse_mutation(trimmed).is_err()
+        } else {
+            true
+        }
+    })
+}
+
+fn serializable_changed_row_keys(
+    before: &SerializableRowState,
+    after: &SerializableRowState,
+) -> HashSet<SerializableRowKey> {
+    before
+        .iter()
+        .filter_map(|(key, row)| (after.get(key) != Some(row)).then_some(key.clone()))
+        .chain(
+            after
+                .iter()
+                .filter_map(|(key, row)| (before.get(key) != Some(row)).then_some(key.clone())),
+        )
+        .collect()
+}
+
+fn serializable_broad_writes(
+    changed_tables: &HashSet<OsString>,
+    row_writes: &SerializableRowSets,
+    force_broad: bool,
+) -> HashSet<OsString> {
+    if force_broad {
+        return changed_tables.clone();
+    }
+    changed_tables
+        .iter()
+        .filter(|table| !row_writes.contains_key(*table))
+        .cloned()
+        .collect()
 }
 
 fn serializable_constraint_read_targets(
@@ -1380,7 +1725,10 @@ pub struct Session {
     active_transaction_database: Option<PathBuf>,
     serializable_transaction_id: Option<u64>,
     serializable_reads: HashSet<OsString>,
+    serializable_read_rows: SerializableRowSets,
     serializable_reads_all: bool,
+    serializable_write_tables: HashSet<OsString>,
+    serializable_write_rows: SerializableRowSets,
     default_transaction: TransactionDefaults,
     pending_default_transaction: Option<TransactionDefaults>,
     transaction_started: bool,
@@ -1395,7 +1743,10 @@ struct Savepoint {
     base_entries: HashMap<OsString, u64>,
     pending_default_transaction: Option<TransactionDefaults>,
     serializable_reads: HashSet<OsString>,
+    serializable_read_rows: SerializableRowSets,
     serializable_reads_all: bool,
+    serializable_write_tables: HashSet<OsString>,
+    serializable_write_rows: SerializableRowSets,
 }
 
 impl Session {
@@ -1413,7 +1764,10 @@ impl Session {
             active_transaction_database: None,
             serializable_transaction_id: None,
             serializable_reads: HashSet::new(),
+            serializable_read_rows: HashMap::new(),
             serializable_reads_all: false,
+            serializable_write_tables: HashSet::new(),
+            serializable_write_rows: HashMap::new(),
             default_transaction: TransactionDefaults {
                 isolation: TransactionIsolation::ReadCommitted,
                 read_only: false,
@@ -1769,7 +2123,10 @@ impl Session {
             self.safe_snapshot_acquired = wait_for_safe_snapshot;
             self.serializable_transaction_id = serializable_id;
             self.serializable_reads.clear();
+            self.serializable_read_rows.clear();
             self.serializable_reads_all = false;
+            self.serializable_write_tables.clear();
+            self.serializable_write_rows.clear();
             self.pending_default_transaction = None;
             self.transaction_started = false;
             self.dirty = false;
@@ -1894,14 +2251,14 @@ impl Session {
             if !self.dirty {
                 if let Some(id) = self.serializable_transaction_id {
                     let no_writes = HashSet::new();
-                    if serializable_would_cycle(id, &no_writes) {
+                    if serializable_would_cycle(id, &no_writes, &SerializableRowSets::new()) {
                         self.discard_transaction()?;
                         return Err(Error::with_sqlstate(
                             "40001",
                             "could not serialize access due to read/write dependencies among transactions",
                         ));
                     }
-                    serializable_finish_commit(id, no_writes);
+                    serializable_finish_commit(id, no_writes, SerializableRowSets::new());
                     self.serializable_transaction_id = None;
                 }
                 if let Some(defaults) = self.pending_default_transaction.take() {
@@ -1974,9 +2331,19 @@ impl Session {
                     "could not serialize transaction because the database changed concurrently",
                 ));
             }
+            let serializable_writes = serializable_broad_writes(
+                &local_changes,
+                &self.serializable_write_rows,
+                self.serializable_write_tables
+                    .contains(&OsString::from("*")),
+            );
             if local_changes.is_empty() {
                 if let Some(id) = self.serializable_transaction_id {
-                    if serializable_would_cycle(id, &local_changes) {
+                    if serializable_would_cycle(
+                        id,
+                        &serializable_writes,
+                        &self.serializable_write_rows,
+                    ) {
                         self.discard_transaction()?;
                         drop(database_guard);
                         drop(guard);
@@ -1993,7 +2360,11 @@ impl Session {
                         drop(guard);
                         return Err(error);
                     }
-                    serializable_finish_commit(id, local_changes.clone());
+                    serializable_finish_commit(
+                        id,
+                        serializable_writes.clone(),
+                        self.serializable_write_rows.clone(),
+                    );
                     self.serializable_transaction_id = None;
                 }
                 self.discard_transaction()?;
@@ -2002,7 +2373,8 @@ impl Session {
                 return Ok(empty_result());
             }
             if let Some(id) = self.serializable_transaction_id {
-                if serializable_would_cycle(id, &local_changes) {
+                if serializable_would_cycle(id, &serializable_writes, &self.serializable_write_rows)
+                {
                     self.discard_transaction()?;
                     drop(database_guard);
                     drop(guard);
@@ -2028,7 +2400,11 @@ impl Session {
             let result = publish_staged_database(data_dir, &root);
             if let Some(id) = self.serializable_transaction_id.take() {
                 if result.is_ok() {
-                    serializable_finish_commit(id, local_changes.clone());
+                    serializable_finish_commit(
+                        id,
+                        serializable_writes.clone(),
+                        self.serializable_write_rows.clone(),
+                    );
                 } else {
                     serializable_abort(id);
                 }
@@ -2137,7 +2513,10 @@ impl Session {
                     serializable_abort(id);
                 }
                 self.serializable_reads.clear();
+                self.serializable_read_rows.clear();
                 self.serializable_reads_all = false;
+                self.serializable_write_tables.clear();
+                self.serializable_write_rows.clear();
             }
             if let Some(isolation) = options.isolation {
                 self.isolation = isolation;
@@ -2169,7 +2548,11 @@ impl Session {
                     let saved_dirty = self.savepoints[index].dirty;
                     let saved_base = self.savepoints[index].base_entries.clone();
                     let saved_reads = self.savepoints[index].serializable_reads.clone();
+                    let saved_read_rows = self.savepoints[index].serializable_read_rows.clone();
                     let saved_reads_all = self.savepoints[index].serializable_reads_all;
+                    let saved_write_tables =
+                        self.savepoints[index].serializable_write_tables.clone();
+                    let saved_write_rows = self.savepoints[index].serializable_write_rows.clone();
                     if let Err(error) =
                         restore_savepoint_snapshot(&root, &self.savepoints[index].snapshot)
                     {
@@ -2178,11 +2561,15 @@ impl Session {
                     }
                     self.base_entries = Some(saved_base);
                     self.serializable_reads = saved_reads;
+                    self.serializable_read_rows = saved_read_rows;
                     self.serializable_reads_all = saved_reads_all;
+                    self.serializable_write_tables = saved_write_tables;
+                    self.serializable_write_rows = saved_write_rows;
                     if let Some(id) = self.serializable_transaction_id {
                         serializable_set_reads(
                             id,
                             &self.serializable_reads,
+                            &self.serializable_read_rows,
                             self.serializable_reads_all,
                         );
                     }
@@ -2244,7 +2631,10 @@ impl Session {
                         base_entries: self.base_entries.as_ref().unwrap().clone(),
                         pending_default_transaction: self.pending_default_transaction,
                         serializable_reads: self.serializable_reads.clone(),
+                        serializable_read_rows: self.serializable_read_rows.clone(),
                         serializable_reads_all: self.serializable_reads_all,
+                        serializable_write_tables: self.serializable_write_tables.clone(),
+                        serializable_write_rows: self.serializable_write_rows.clone(),
                     });
                     return Ok(empty_result());
                 }
@@ -2327,17 +2717,58 @@ impl Session {
                 "cannot execute write in a read-only transaction",
             ));
         }
+        let serializable_before_rows =
+            if self.serializable_transaction_id.is_some() && is_transactional_write(sql) {
+                serializable_write_candidates(sql)
+                    .into_iter()
+                    .filter_map(|table| {
+                        let name = table.to_string_lossy().into_owned();
+                        serializable_row_state(&root, &name).map(|rows| (table, rows))
+                    })
+                    .collect::<HashMap<OsString, SerializableRowState>>()
+            } else {
+                HashMap::new()
+            };
         match execute_unlocked(&root, sql) {
             Ok(result) => {
                 self.transaction_started = true;
                 self.dirty |= is_transactional_write(sql);
                 if let Some(id) = self.serializable_transaction_id {
-                    let (reads, reads_all) = serializable_read_targets(sql);
+                    let (reads, read_rows, reads_all) = serializable_read_targets(&root, sql);
                     self.serializable_reads.extend(reads);
+                    for (table, keys) in read_rows {
+                        self.serializable_read_rows
+                            .entry(table)
+                            .or_default()
+                            .extend(keys);
+                    }
                     self.serializable_reads_all |= reads_all;
                     if is_transactional_write(sql) {
+                        for (table, before) in &serializable_before_rows {
+                            let name = table.to_string_lossy();
+                            if let Some(after) = serializable_row_state(&root, &name) {
+                                let changed = serializable_changed_row_keys(before, &after);
+                                if !changed.is_empty() {
+                                    self.serializable_write_rows
+                                        .entry(table.clone())
+                                        .or_default()
+                                        .extend(changed);
+                                }
+                            }
+                        }
+                        if serializable_has_untracked_write(sql) {
+                            self.serializable_write_tables.insert(OsString::from("*"));
+                        }
+                        let dml_point_reads = serializable_dml_point_targets(&root, sql);
                         match serializable_constraint_read_targets(&root, sql) {
-                            Ok((reads, reads_all)) => {
+                            Ok((mut reads, reads_all)) => {
+                                for (table, keys) in dml_point_reads {
+                                    reads.remove(&table);
+                                    self.serializable_read_rows
+                                        .entry(table)
+                                        .or_default()
+                                        .extend(keys);
+                                }
                                 self.serializable_reads.extend(reads);
                                 self.serializable_reads_all |= reads_all;
                             }
@@ -2347,6 +2778,7 @@ impl Session {
                     serializable_set_reads(
                         id,
                         &self.serializable_reads,
+                        &self.serializable_read_rows,
                         self.serializable_reads_all,
                     );
                 }
@@ -2490,7 +2922,10 @@ impl Session {
             serializable_abort(id);
         }
         self.serializable_reads.clear();
+        self.serializable_read_rows.clear();
         self.serializable_reads_all = false;
+        self.serializable_write_tables.clear();
+        self.serializable_write_rows.clear();
         self.stage_lock.take();
         self.base_entries = None;
         self.dirty = false;
@@ -5077,7 +5512,7 @@ struct CascadeChange {
     after: Option<Vec<Scalar>>,
 }
 
-#[derive(Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 enum CascadeValueKey {
     Null,
     Boolean(bool),
@@ -9547,6 +9982,65 @@ mod tests {
         assert_eq!(
             open_table(&root, "ssi_right").unwrap().columns[1],
             vec![Scalar::Boolean(true)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_primary_key_points_avoid_false_table_level_cycles() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_point_rows (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_point_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_point_rows VALUES (1, true), (2, true)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO ssi_point_guard VALUES (1, true)").unwrap();
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        second
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        first
+            .execute(&root, "SELECT id FROM ssi_point_rows WHERE id = 1")
+            .unwrap();
+        second
+            .execute(&root, "SELECT id FROM ssi_point_guard WHERE id = 1")
+            .unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE ssi_point_guard SET active = false WHERE id = 1",
+            )
+            .unwrap();
+        second
+            .execute(
+                &root,
+                "UPDATE ssi_point_rows SET active = false WHERE id = 2",
+            )
+            .unwrap();
+        first.execute(&root, "COMMIT").unwrap();
+        second.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "ssi_point_rows").unwrap().columns[1],
+            vec![Scalar::Boolean(true), Scalar::Boolean(false)]
+        );
+        assert_eq!(
+            open_table(&root, "ssi_point_guard").unwrap().columns[1],
+            vec![Scalar::Boolean(false)]
         );
         fs::remove_dir_all(root).unwrap();
     }
