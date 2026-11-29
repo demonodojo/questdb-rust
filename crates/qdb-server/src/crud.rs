@@ -2218,7 +2218,9 @@ impl Session {
             ));
         }
         let root = self.transaction_root.as_ref().unwrap().clone();
-        if self.isolation == TransactionIsolation::ReadCommitted {
+        if self.isolation == TransactionIsolation::ReadCommitted
+            || (!self.transaction_started && !self.safe_snapshot_acquired)
+        {
             let _guard = TABLE_LOCK
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -9328,6 +9330,33 @@ mod tests {
             .unwrap();
         serializable.execute(&root, "COMMIT").unwrap();
         assert_eq!(open_table(&root, "mode_rows").unwrap().row_count(), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeatable_read_snapshot_starts_at_first_statement_after_set_transaction() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE snapshot_switch_rows (id bigint)").unwrap();
+        execute(&root, "INSERT INTO snapshot_switch_rows VALUES (1)").unwrap();
+
+        let mut reader = Session::new();
+        reader.execute(&root, "BEGIN").unwrap();
+        execute(&root, "INSERT INTO snapshot_switch_rows VALUES (2)").unwrap();
+        reader
+            .execute(&root, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        execute(&root, "INSERT INTO snapshot_switch_rows VALUES (3)").unwrap();
+
+        let count = |reader: &mut Session| {
+            reader
+                .execute(&root, "SELECT count(*) FROM snapshot_switch_rows")
+                .unwrap()
+                .rows
+        };
+        assert_eq!(count(&mut reader), vec![vec![Scalar::Long(3)]]);
+        execute(&root, "INSERT INTO snapshot_switch_rows VALUES (4)").unwrap();
+        assert_eq!(count(&mut reader), vec![vec![Scalar::Long(3)]]);
+        reader.execute(&root, "COMMIT").unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
