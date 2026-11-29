@@ -16,9 +16,71 @@ use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static TABLE_LOCK: RwLock<()> = RwLock::new(());
-static ACTIVE_TRANSACTIONS: Mutex<usize> = Mutex::new(0);
+static ACTIVE_TRANSACTIONS: Mutex<ActiveTransactionState> = Mutex::new(ActiveTransactionState {
+    counts: Vec::new(),
+    safe_snapshots: Vec::new(),
+});
 static ACTIVE_TRANSACTIONS_CHANGED: Condvar = Condvar::new();
 const SCHEMA_DEFAULTS_TABLE: &str = "_qdb_rust_defaults";
+
+struct ActiveTransactionState {
+    counts: Vec<(PathBuf, usize)>,
+    safe_snapshots: Vec<PathBuf>,
+}
+
+fn transaction_database_key(data_dir: &Path) -> PathBuf {
+    fs::canonicalize(data_dir).unwrap_or_else(|_| {
+        if data_dir.is_absolute() {
+            data_dir.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(data_dir)
+        }
+    })
+}
+
+fn active_transaction_count(state: &ActiveTransactionState, database: &Path) -> usize {
+    state
+        .counts
+        .iter()
+        .find(|(path, _)| path == database)
+        .map_or(0, |(_, count)| *count)
+}
+
+fn register_active_transaction(state: &mut ActiveTransactionState, database: PathBuf) {
+    if let Some((_, count)) = state.counts.iter_mut().find(|(path, _)| *path == database) {
+        *count += 1;
+    } else {
+        state.counts.push((database, 1));
+    }
+}
+
+fn unregister_active_transaction(state: &mut ActiveTransactionState, database: &Path) {
+    if let Some(index) = state.counts.iter().position(|(path, _)| path == database) {
+        if state.counts[index].1 > 1 {
+            state.counts[index].1 -= 1;
+        } else {
+            state.counts.swap_remove(index);
+        }
+    }
+}
+
+fn safe_snapshot_is_reserved(state: &ActiveTransactionState, database: &Path) -> bool {
+    state.safe_snapshots.iter().any(|path| path == database)
+}
+
+fn reserve_safe_snapshot(state: &mut ActiveTransactionState, database: PathBuf) {
+    state.safe_snapshots.push(database);
+}
+
+fn release_safe_snapshot(state: &mut ActiveTransactionState, database: &Path) {
+    if let Some(index) = state
+        .safe_snapshots
+        .iter()
+        .position(|path| path == database)
+    {
+        state.safe_snapshots.swap_remove(index);
+    }
+}
 
 #[derive(Clone, Default)]
 struct SchemaOptions {
@@ -26,8 +88,14 @@ struct SchemaOptions {
     not_null: bool,
     primary_key: bool,
     primary_key_name: Option<String>,
+    primary_key_deferrable: bool,
+    primary_key_initially_deferred: bool,
+    primary_key_deferred: bool,
     unique: bool,
     unique_name: Option<String>,
+    unique_deferrable: bool,
+    unique_initially_deferred: bool,
+    unique_deferred: bool,
     reference: Option<String>,
     reference_name: Option<String>,
     on_delete_cascade: bool,
@@ -43,8 +111,14 @@ impl SchemaOptions {
             && !self.not_null
             && !self.primary_key
             && self.primary_key_name.is_none()
+            && !self.primary_key_deferrable
+            && !self.primary_key_initially_deferred
+            && !self.primary_key_deferred
             && !self.unique
             && self.unique_name.is_none()
+            && !self.unique_deferrable
+            && !self.unique_initially_deferred
+            && !self.unique_deferred
             && self.reference.is_none()
             && self.reference_name.is_none()
             && !self.on_delete_cascade
@@ -972,6 +1046,7 @@ pub struct Session {
     deferrable: bool,
     safe_snapshot_acquired: bool,
     active_transaction_registered: bool,
+    active_transaction_database: Option<PathBuf>,
     default_transaction: TransactionDefaults,
     pending_default_transaction: Option<TransactionDefaults>,
     transaction_started: bool,
@@ -999,6 +1074,7 @@ impl Session {
             deferrable: false,
             safe_snapshot_acquired: false,
             active_transaction_registered: false,
+            active_transaction_database: None,
             default_transaction: TransactionDefaults {
                 isolation: TransactionIsolation::ReadCommitted,
                 read_only: false,
@@ -1224,23 +1300,31 @@ impl Session {
                 .unwrap_or(self.default_transaction.deferrable);
             let wait_for_safe_snapshot =
                 deferrable && isolation == TransactionIsolation::Serializable && read_only;
+            let database_key = transaction_database_key(data_dir);
             let mut active_transactions = ACTIVE_TRANSACTIONS
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut safe_snapshot_gate = if wait_for_safe_snapshot {
-                let mut active_transactions = active_transactions;
-                while *active_transactions != 0 {
+            if wait_for_safe_snapshot {
+                while active_transaction_count(&active_transactions, &database_key) != 0
+                    || safe_snapshot_is_reserved(&active_transactions, &database_key)
+                {
                     active_transactions = ACTIVE_TRANSACTIONS_CHANGED
                         .wait(active_transactions)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
-                Some(active_transactions)
-            } else {
-                *active_transactions += 1;
-                self.active_transaction_registered = true;
+                reserve_safe_snapshot(&mut active_transactions, database_key.clone());
                 drop(active_transactions);
-                None
-            };
+            } else {
+                while safe_snapshot_is_reserved(&active_transactions, &database_key) {
+                    active_transactions = ACTIVE_TRANSACTIONS_CHANGED
+                        .wait(active_transactions)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                register_active_transaction(&mut active_transactions, database_key.clone());
+                self.active_transaction_registered = true;
+                self.active_transaction_database = Some(database_key.clone());
+                drop(active_transactions);
+            }
             let staged = (|| {
                 let _guard = TABLE_LOCK
                     .write()
@@ -1258,13 +1342,25 @@ impl Session {
                     if self.active_transaction_registered {
                         self.release_active_transaction();
                     }
+                    if wait_for_safe_snapshot {
+                        let mut active_transactions = ACTIVE_TRANSACTIONS
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        release_safe_snapshot(&mut active_transactions, &database_key);
+                        ACTIVE_TRANSACTIONS_CHANGED.notify_all();
+                    }
                     return Err(error);
                 }
             };
-            if let Some(mut active_transactions) = safe_snapshot_gate.take() {
-                *active_transactions += 1;
+            if wait_for_safe_snapshot {
+                let mut active_transactions = ACTIVE_TRANSACTIONS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                release_safe_snapshot(&mut active_transactions, &database_key);
+                register_active_transaction(&mut active_transactions, database_key.clone());
                 self.active_transaction_registered = true;
-                drop(active_transactions);
+                self.active_transaction_database = Some(database_key.clone());
+                ACTIVE_TRANSACTIONS_CHANGED.notify_all();
             }
             self.transaction_root = Some(root);
             self.stage_lock = Some(stage_lock);
@@ -1335,19 +1431,30 @@ impl Session {
                     && self.default_transaction.read_only
                     && self.default_transaction.deferrable
                 {
+                    let database_key = transaction_database_key(data_dir);
                     let mut active_transactions = ACTIVE_TRANSACTIONS
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    while *active_transactions != 0 {
+                    while active_transaction_count(&active_transactions, &database_key) != 0
+                        || safe_snapshot_is_reserved(&active_transactions, &database_key)
+                    {
                         active_transactions = ACTIVE_TRANSACTIONS_CHANGED
                             .wait(active_transactions)
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                     }
-                    *active_transactions += 1;
+                    reserve_safe_snapshot(&mut active_transactions, database_key.clone());
+                    register_active_transaction(&mut active_transactions, database_key.clone());
                     self.active_transaction_registered = true;
+                    self.active_transaction_database = Some(database_key.clone());
+                    drop(active_transactions);
                     let result = execute(data_dir, sql);
-                    *active_transactions = active_transactions.saturating_sub(1);
+                    let mut active_transactions = ACTIVE_TRANSACTIONS
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    unregister_active_transaction(&mut active_transactions, &database_key);
+                    release_safe_snapshot(&mut active_transactions, &database_key);
                     self.active_transaction_registered = false;
+                    self.active_transaction_database = None;
                     ACTIVE_TRANSACTIONS_CHANGED.notify_all();
                     return result;
                 }
@@ -1817,14 +1924,19 @@ impl Session {
             ));
         }
         self.release_active_transaction();
+        let database_key = transaction_database_key(data_dir);
         let mut active_transactions = ACTIVE_TRANSACTIONS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *active_transactions != 0 {
+        while active_transaction_count(&active_transactions, &database_key) != 0
+            || safe_snapshot_is_reserved(&active_transactions, &database_key)
+        {
             active_transactions = ACTIVE_TRANSACTIONS_CHANGED
                 .wait(active_transactions)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+        reserve_safe_snapshot(&mut active_transactions, database_key.clone());
+        drop(active_transactions);
         let staged = (|| {
             let _guard = TABLE_LOCK
                 .write()
@@ -1845,9 +1957,14 @@ impl Session {
         let (root, stage_lock, fingerprints) = match staged {
             Ok(staged) => staged,
             Err(error) => {
-                *active_transactions += 1;
+                let mut active_transactions = ACTIVE_TRANSACTIONS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                release_safe_snapshot(&mut active_transactions, &database_key);
+                register_active_transaction(&mut active_transactions, database_key.clone());
                 self.active_transaction_registered = true;
-                drop(active_transactions);
+                self.active_transaction_database = Some(database_key);
+                ACTIVE_TRANSACTIONS_CHANGED.notify_all();
                 return Err(error);
             }
         };
@@ -1858,8 +1975,14 @@ impl Session {
         self.stage_lock = Some(stage_lock);
         self.base_entries = Some(fingerprints);
         self.dirty = false;
-        *active_transactions += 1;
+        let mut active_transactions = ACTIVE_TRANSACTIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        release_safe_snapshot(&mut active_transactions, &database_key);
+        register_active_transaction(&mut active_transactions, database_key.clone());
         self.active_transaction_registered = true;
+        self.active_transaction_database = Some(database_key);
+        ACTIVE_TRANSACTIONS_CHANGED.notify_all();
         drop(active_transactions);
         self.safe_snapshot_acquired = true;
         Ok(())
@@ -1872,7 +1995,9 @@ impl Session {
         let mut active_transactions = ACTIVE_TRANSACTIONS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *active_transactions = active_transactions.saturating_sub(1);
+        if let Some(database_key) = self.active_transaction_database.take() {
+            unregister_active_transaction(&mut active_transactions, &database_key);
+        }
         self.active_transaction_registered = false;
         ACTIVE_TRANSACTIONS_CHANGED.notify_all();
     }
@@ -2171,8 +2296,8 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     }
     let mut columns = Vec::new();
     let mut schema_options = Vec::new();
-    let mut primary_key_columns = Vec::<(Vec<String>, Option<String>)>::new();
-    let mut unique_columns = Vec::<(Vec<String>, Option<String>)>::new();
+    let mut primary_key_columns = Vec::<(Vec<String>, Option<String>, (bool, bool))>::new();
+    let mut unique_columns = Vec::<(Vec<String>, Option<String>, (bool, bool))>::new();
     let mut foreign_keys = Vec::<(Vec<String>, ReferenceDefinition, Option<String>)>::new();
     for definition in split_top_level(body, b',')? {
         let definition = definition.trim();
@@ -2185,11 +2310,13 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             let (constraint_name, body) = strip_constraint_name(definition)?;
             let mut recognized = false;
             if let Some(columns) = constraint_columns(body, "primary key")? {
-                primary_key_columns.push((columns, constraint_name.clone()));
+                let timing = parse_key_deferrability(body, "primary key")?;
+                primary_key_columns.push((columns, constraint_name.clone(), timing));
                 recognized = true;
             }
             if let Some(columns) = constraint_columns(body, "unique")? {
-                unique_columns.push((columns, constraint_name.clone()));
+                let timing = parse_key_deferrability(body, "unique")?;
+                unique_columns.push((columns, constraint_name.clone(), timing));
                 recognized = true;
             }
             if let Some(columns) = constraint_columns(body, "foreign key")? {
@@ -2233,20 +2360,8 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         let primary_key = find_keyword_outside(definition, 0, "primary key").is_some();
         let unique = find_keyword_outside(definition, 0, "unique").is_some();
         let reference = parse_references_clause(definition)?;
-        if let Some(deferrable_at) = find_keyword_outside(definition, 0, "deferrable") {
-            let key_at = ["primary key", "unique"]
-                .iter()
-                .filter_map(|keyword| find_keyword_outside(definition, 0, keyword))
-                .min();
-            let reference_at = find_keyword_outside(definition, 0, "references");
-            if key_at.is_some_and(|key_at| {
-                deferrable_at > key_at && reference_at.is_none_or(|ref_at| deferrable_at < ref_at)
-            }) {
-                return Err(Error::new(
-                    "DEFERRABLE PRIMARY KEY/UNIQUE constraints are not supported",
-                ));
-            }
-        }
+        let primary_key_timing = parse_key_deferrability(definition, "primary key")?;
+        let unique_timing = parse_key_deferrability(definition, "unique")?;
         let not_null = find_keyword_outside(definition, 0, "not null").is_some();
         let primary_key_name = named_inline_constraint(definition, "primary key")?;
         let unique_name = if primary_key {
@@ -2260,8 +2375,14 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             not_null,
             primary_key,
             primary_key_name,
+            primary_key_deferrable: primary_key_timing.0,
+            primary_key_initially_deferred: primary_key_timing.1,
+            primary_key_deferred: primary_key_timing.1,
             unique: unique || primary_key,
             unique_name,
+            unique_deferrable: !primary_key && unique_timing.0,
+            unique_initially_deferred: !primary_key && unique_timing.1,
+            unique_deferred: !primary_key && unique_timing.1,
             reference: reference.as_ref().map(|reference| reference.target.clone()),
             reference_name,
             on_delete_cascade: reference
@@ -2285,7 +2406,7 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             type_tag,
         });
     }
-    for (names, constraint_name) in unique_columns {
+    for (names, constraint_name, (deferrable, initially_deferred)) in unique_columns {
         let name = names.join("_");
         let constraint_name =
             constraint_name.unwrap_or_else(|| format!("{}_{}_key", table_name, name));
@@ -2296,9 +2417,12 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
                 .ok_or_else(|| Error::new(format!("UNIQUE column `{name}` does not exist")))?;
             schema_options[index].unique = true;
             schema_options[index].unique_name = Some(constraint_name.clone());
+            schema_options[index].unique_deferrable = deferrable;
+            schema_options[index].unique_initially_deferred = initially_deferred;
+            schema_options[index].unique_deferred = initially_deferred;
         }
     }
-    for (names, constraint_name) in primary_key_columns {
+    for (names, constraint_name, (deferrable, initially_deferred)) in primary_key_columns {
         let constraint_name = constraint_name.unwrap_or_else(|| format!("{}_pkey", table_name));
         for name in names {
             let index = columns
@@ -2308,6 +2432,9 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             schema_options[index].primary_key = true;
             schema_options[index].unique = true;
             schema_options[index].primary_key_name = Some(constraint_name.clone());
+            schema_options[index].primary_key_deferrable = deferrable;
+            schema_options[index].primary_key_initially_deferred = initially_deferred;
+            schema_options[index].primary_key_deferred = initially_deferred;
         }
     }
     for (names, reference, constraint_name) in foreign_keys {
@@ -2643,6 +2770,11 @@ fn execute_alter_add_constraint(
     } else {
         return Err(Error::new("unsupported ALTER TABLE constraint"));
     };
+    let key_timing = if kind == "foreign key" {
+        (false, false)
+    } else {
+        parse_key_deferrability(constraint, kind)?
+    };
     let column_indexes = column_names
         .iter()
         .map(|name| {
@@ -2663,6 +2795,9 @@ fn execute_alter_add_constraint(
                 options[*index].primary_key = true;
                 options[*index].unique = true;
                 options[*index].primary_key_name = Some(constraint_name.clone());
+                options[*index].primary_key_deferrable = key_timing.0;
+                options[*index].primary_key_initially_deferred = key_timing.1;
+                options[*index].primary_key_deferred = key_timing.1;
             }
         }
         "unique" => {
@@ -2674,6 +2809,9 @@ fn execute_alter_add_constraint(
                 }
                 options[*index].unique = true;
                 options[*index].unique_name = Some(constraint_name.clone());
+                options[*index].unique_deferrable = key_timing.0;
+                options[*index].unique_initially_deferred = key_timing.1;
+                options[*index].unique_deferred = key_timing.1;
             }
         }
         "foreign key" => {
@@ -2764,10 +2902,8 @@ fn ensure_constraint_has_no_tail(definition: &str, constraint: &str) -> Result<(
     let at = find_keyword_outside(definition, 0, constraint)
         .ok_or_else(|| Error::new("unsupported ALTER TABLE constraint"))?;
     let open = skip_space(definition, at + constraint.len());
-    let (_, close) = parenthesized(definition, open)?;
-    if !definition[close..].trim().is_empty() {
-        return Err(Error::new("unsupported ALTER TABLE constraint clause"));
-    }
+    let _ = parenthesized(definition, open)?;
+    parse_key_deferrability(definition, constraint)?;
     Ok(())
 }
 
@@ -2840,20 +2976,8 @@ fn parse_column_definition(definition: &str) -> Result<(ColumnDefinition, Schema
     let unique = find_keyword_outside(definition, 0, "unique").is_some();
     let not_null = find_keyword_outside(definition, 0, "not null").is_some();
     let reference = parse_references_clause(definition)?;
-    if let Some(deferrable_at) = find_keyword_outside(definition, 0, "deferrable") {
-        let key_at = ["primary key", "unique"]
-            .iter()
-            .filter_map(|keyword| find_keyword_outside(definition, 0, keyword))
-            .min();
-        let reference_at = find_keyword_outside(definition, 0, "references");
-        if key_at.is_some_and(|key_at| {
-            deferrable_at > key_at && reference_at.is_none_or(|ref_at| deferrable_at < ref_at)
-        }) {
-            return Err(Error::new(
-                "DEFERRABLE PRIMARY KEY/UNIQUE constraints are not supported",
-            ));
-        }
-    }
+    let primary_key_timing = parse_key_deferrability(definition, "primary key")?;
+    let unique_timing = parse_key_deferrability(definition, "unique")?;
     Ok((
         ColumnDefinition {
             name: column_name.to_ascii_lowercase(),
@@ -2864,12 +2988,18 @@ fn parse_column_definition(definition: &str) -> Result<(ColumnDefinition, Schema
             not_null,
             primary_key,
             primary_key_name: named_inline_constraint(definition, "primary key")?,
+            primary_key_deferrable: primary_key_timing.0,
+            primary_key_initially_deferred: primary_key_timing.1,
+            primary_key_deferred: primary_key_timing.1,
             unique: unique || primary_key,
             unique_name: if primary_key {
                 None
             } else {
                 named_inline_constraint(definition, "unique")?
             },
+            unique_deferrable: !primary_key && unique_timing.0,
+            unique_initially_deferred: !primary_key && unique_timing.1,
+            unique_deferred: !primary_key && unique_timing.1,
             reference: reference.as_ref().map(|reference| reference.target.clone()),
             reference_name: named_inline_constraint(definition, "references")?,
             on_delete_cascade: reference
@@ -2899,11 +3029,9 @@ fn constraint_columns(definition: &str, constraint: &str) -> Result<Option<Vec<S
     if definition.as_bytes().get(open) != Some(&b'(') {
         return Err(Error::new(format!("{constraint} requires a column list")));
     }
-    let (columns, close) = parenthesized(definition, open)?;
-    if constraint != "foreign key" && !definition[close..].trim().is_empty() {
-        return Err(Error::new(format!(
-            "unsupported {constraint} constraint clause"
-        )));
+    let (columns, _close) = parenthesized(definition, open)?;
+    if constraint != "foreign key" {
+        parse_key_deferrability(definition, constraint)?;
     }
     let names = split_top_level(columns, b',')?
         .into_iter()
@@ -2922,6 +3050,34 @@ fn constraint_columns(definition: &str, constraint: &str) -> Result<Option<Vec<S
         )));
     }
     Ok(Some(names))
+}
+
+fn parse_key_deferrability(definition: &str, constraint: &str) -> Result<(bool, bool), Error> {
+    let Some(constraint_at) = find_keyword_outside(definition, 0, constraint) else {
+        return Ok((false, false));
+    };
+    let open = skip_space(definition, constraint_at + constraint.len());
+    let suffix_start = if definition.as_bytes().get(open) == Some(&b'(') {
+        parenthesized(definition, open)?.1
+    } else {
+        open
+    };
+    let mut suffix = &definition[suffix_start..];
+    if let Some(reference_at) = find_keyword_outside(suffix, 0, "references") {
+        suffix = &suffix[..reference_at];
+    }
+    let suffix = suffix.trim().to_ascii_lowercase();
+    if suffix.is_empty() {
+        return Ok((false, false));
+    }
+    match suffix.as_str() {
+        "deferrable" | "deferrable initially immediate" => Ok((true, false)),
+        "deferrable initially deferred" => Ok((true, true)),
+        "not deferrable" => Ok((false, false)),
+        _ => Err(Error::new(format!(
+            "unsupported {constraint} constraint clause"
+        ))),
+    }
 }
 
 fn strip_constraint_name(definition: &str) -> Result<(Option<String>, &str), Error> {
@@ -3307,7 +3463,67 @@ fn encode_schema_options(options: &SchemaOptions) -> String {
     let has_names = options.primary_key_name.is_some()
         || options.unique_name.is_some()
         || options.reference_name.is_some();
-    if options.reference_deferrable
+    let has_key_timing = options.primary_key_deferrable || options.unique_deferrable;
+    if has_key_timing {
+        let timing = |deferrable: bool, initially: bool, current: bool| {
+            if !deferrable {
+                ("", "", "")
+            } else {
+                (
+                    "DEFERRABLE",
+                    if initially { "DEFERRED" } else { "IMMEDIATE" },
+                    if current { "DEFERRED" } else { "IMMEDIATE" },
+                )
+            }
+        };
+        let (fk_deferrability, fk_initially, fk_current) = timing(
+            options.reference_deferrable,
+            options.reference_initially_deferred,
+            options.reference_deferred,
+        );
+        let (pk_deferrability, pk_initially, pk_current) = timing(
+            options.primary_key_deferrable,
+            options.primary_key_initially_deferred,
+            options.primary_key_deferred,
+        );
+        let (uq_deferrability, uq_initially, uq_current) = timing(
+            options.unique_deferrable,
+            options.unique_initially_deferred,
+            options.unique_deferred,
+        );
+        let fields = [
+            options.default_expr.as_deref().unwrap_or(""),
+            options.primary_key_name.as_deref().unwrap_or(""),
+            options.unique_name.as_deref().unwrap_or(""),
+            options.reference_name.as_deref().unwrap_or(""),
+            if options.on_delete_cascade {
+                "CASCADE"
+            } else {
+                ""
+            },
+            if options.on_update_cascade {
+                "CASCADE"
+            } else {
+                ""
+            },
+            fk_deferrability,
+            fk_initially,
+            fk_current,
+            pk_deferrability,
+            pk_initially,
+            pk_current,
+            uq_deferrability,
+            uq_initially,
+            uq_current,
+        ];
+        let mut encoded = String::from("@QDBMETA6|");
+        for field in fields {
+            encoded.push_str(&field.len().to_string());
+            encoded.push(':');
+            encoded.push_str(field);
+        }
+        encoded
+    } else if options.reference_deferrable
         && options.reference_deferred != options.reference_initially_deferred
     {
         let fields = [
@@ -3430,10 +3646,86 @@ type DecodedSchemaMetadata = (
     bool,
     bool,
     bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
 );
 type ForeignKeyMembers = (Vec<(usize, String)>, bool);
 
 fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Error> {
+    if let Some(mut tail) = expression.strip_prefix("@QDBMETA6|") {
+        let mut fields = Vec::with_capacity(15);
+        for _ in 0..15 {
+            let colon = tail
+                .find(':')
+                .ok_or_else(|| Error::new("native schema metadata is truncated"))?;
+            let length = tail[..colon]
+                .parse::<usize>()
+                .map_err(|_| Error::new("native schema metadata has an invalid length"))?;
+            tail = &tail[colon + 1..];
+            let value = tail
+                .get(..length)
+                .ok_or_else(|| Error::new("native schema metadata is truncated"))?;
+            fields.push(value.to_string());
+            tail = &tail[length..];
+        }
+        if !tail.is_empty() {
+            return Err(Error::new("native schema metadata has trailing bytes"));
+        }
+        let mut fields = fields.into_iter();
+        let default = fields.next().unwrap();
+        let primary_key = fields.next().unwrap();
+        let unique = fields.next().unwrap();
+        let reference = fields.next().unwrap();
+        let on_delete = fields.next().unwrap();
+        let on_update = fields.next().unwrap();
+        let fk_deferrability = fields.next().unwrap();
+        let fk_initially = fields.next().unwrap();
+        let fk_current = fields.next().unwrap();
+        let pk_deferrability = fields.next().unwrap();
+        let pk_initially = fields.next().unwrap();
+        let pk_current = fields.next().unwrap();
+        let uq_deferrability = fields.next().unwrap();
+        let uq_initially = fields.next().unwrap();
+        let uq_current = fields.next().unwrap();
+        let valid_timing = |kind: &str, initially: &str, current: &str| {
+            if kind.is_empty() {
+                initially.is_empty() && current.is_empty()
+            } else {
+                kind == "DEFERRABLE"
+                    && matches!(initially, "DEFERRED" | "IMMEDIATE")
+                    && matches!(current, "DEFERRED" | "IMMEDIATE")
+            }
+        };
+        if (!on_delete.is_empty() && on_delete != "CASCADE")
+            || (!on_update.is_empty() && on_update != "CASCADE")
+            || !valid_timing(&fk_deferrability, &fk_initially, &fk_current)
+            || !valid_timing(&pk_deferrability, &pk_initially, &pk_current)
+            || !valid_timing(&uq_deferrability, &uq_initially, &uq_current)
+        {
+            return Err(Error::new("native schema metadata has invalid options"));
+        }
+        return Ok((
+            (!default.is_empty()).then_some(default),
+            (!primary_key.is_empty()).then_some(primary_key),
+            (!unique.is_empty()).then_some(unique),
+            (!reference.is_empty()).then_some(reference),
+            on_delete == "CASCADE",
+            on_update == "CASCADE",
+            !fk_deferrability.is_empty(),
+            fk_initially == "DEFERRED",
+            fk_current == "DEFERRED",
+            !pk_deferrability.is_empty(),
+            pk_initially == "DEFERRED",
+            pk_current == "DEFERRED",
+            !uq_deferrability.is_empty(),
+            uq_initially == "DEFERRED",
+            uq_current == "DEFERRED",
+        ));
+    }
     if let Some(mut tail) = expression.strip_prefix("@QDBMETA5|") {
         let mut fields = Vec::with_capacity(9);
         for _ in 0..9 {
@@ -3481,6 +3773,12 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
             true,
             initially == "DEFERRED",
             current == "DEFERRED",
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
         ));
     }
     if let Some(mut tail) = expression.strip_prefix("@QDBMETA4|") {
@@ -3528,6 +3826,12 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
             true,
             initially == "DEFERRED",
             initially == "DEFERRED",
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
         ));
     }
     if let Some(mut tail) = expression
@@ -3577,6 +3881,12 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
             false,
             false,
             false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
         ));
     }
     if let Some(value) = expression.strip_prefix("@QDBMETA1|") {
@@ -3590,6 +3900,12 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
             false,
             false,
             false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
         ));
     }
     Ok((
@@ -3597,6 +3913,12 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
         None,
         None,
         None,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
         false,
         false,
         false,
@@ -3656,6 +3978,12 @@ fn load_schema_options(
             reference_deferrable,
             reference_initially_deferred,
             reference_deferred,
+            primary_key_deferrable,
+            primary_key_initially_deferred,
+            primary_key_deferred,
+            unique_deferrable,
+            unique_initially_deferred,
+            unique_deferred,
         ) = match &table.columns[expression_index][row_index] {
             Scalar::Text(expression) => decode_schema_options(expression)?,
             _ => {
@@ -3704,8 +4032,14 @@ fn load_schema_options(
             not_null,
             primary_key,
             primary_key_name,
+            primary_key_deferrable,
+            primary_key_initially_deferred,
+            primary_key_deferred,
             unique,
             unique_name,
+            unique_deferrable,
+            unique_initially_deferred,
+            unique_deferred,
             reference,
             reference_name,
             on_delete_cascade,
@@ -3813,10 +4147,16 @@ fn execute_alter_drop_constraint(
             "primary key" => {
                 options[column_index].primary_key = false;
                 options[column_index].primary_key_name = None;
+                options[column_index].primary_key_deferrable = false;
+                options[column_index].primary_key_initially_deferred = false;
+                options[column_index].primary_key_deferred = false;
                 options[column_index].unique = options[column_index].unique_name.is_some();
             }
             "unique" => {
                 options[column_index].unique_name = None;
+                options[column_index].unique_deferrable = false;
+                options[column_index].unique_initially_deferred = false;
+                options[column_index].unique_deferred = false;
                 options[column_index].unique = options[column_index].primary_key;
             }
             "foreign key" => {
@@ -3984,7 +4324,7 @@ fn validate_no_references_to_deleted_rows(
         let Scalar::Text(metadata) = &catalog.columns[expression_index][row_index] else {
             continue;
         };
-        let (_, _, _, _, _, _, deferrable, _, deferred) = decode_schema_options(metadata)?;
+        let (_, _, _, _, _, _, deferrable, _, deferred, ..) = decode_schema_options(metadata)?;
         if deferrable && deferred {
             continue;
         }
@@ -4530,7 +4870,7 @@ fn incoming_foreign_keys(
                 "native schema catalog has an invalid default_expr",
             ));
         };
-        let (_, _, _, name, on_delete_cascade, on_update_cascade, _, _, _) =
+        let (_, _, _, name, on_delete_cascade, on_update_cascade, ..) =
             decode_schema_options(metadata)?;
         let key = (
             child_table.clone(),
@@ -4928,7 +5268,7 @@ fn validate_schema_rows(
     options: &[SchemaOptions],
     rows: &[Vec<Scalar>],
 ) -> Result<(), Error> {
-    let mut key_groups: HashMap<String, (Vec<usize>, bool)> = HashMap::new();
+    let mut key_groups: HashMap<String, (Vec<usize>, bool, bool)> = HashMap::new();
     for (column_index, option) in options.iter().enumerate() {
         let column = &table.meta.columns[column_index];
         if (option.not_null || option.primary_key)
@@ -4947,7 +5287,13 @@ fn validate_schema_rows(
                         .clone()
                         .unwrap_or_else(|| format!("pk:{column_index}")),
                 )
-                .or_insert_with(|| (Vec::new(), true))
+                .or_insert_with(|| {
+                    (
+                        Vec::new(),
+                        true,
+                        option.primary_key_deferrable && option.primary_key_deferred,
+                    )
+                })
                 .0
                 .push(column_index);
         } else if option.unique {
@@ -4958,12 +5304,21 @@ fn validate_schema_rows(
                         .clone()
                         .unwrap_or_else(|| format!("uq:{column_index}")),
                 )
-                .or_insert_with(|| (Vec::new(), false))
+                .or_insert_with(|| {
+                    (
+                        Vec::new(),
+                        false,
+                        option.unique_deferrable && option.unique_deferred,
+                    )
+                })
                 .0
                 .push(column_index);
         }
     }
-    for (indexes, primary) in key_groups.into_values() {
+    for (indexes, primary, deferred) in key_groups.into_values() {
+        if deferred {
+            continue;
+        }
         for row_index in 0..rows.len() {
             let values = indexes
                 .iter()
@@ -5063,6 +5418,8 @@ fn validate_schema_rows_immediate(
     let mut immediate = options.to_vec();
     for option in &mut immediate {
         option.reference_deferred = false;
+        option.primary_key_deferred = false;
+        option.unique_deferred = false;
     }
     validate_schema_rows(data_dir, table_name, table, &immediate, rows)
 }
@@ -5090,13 +5447,30 @@ fn validate_database_constraints(
         let table = open_table(data_dir, table_name)?;
         let mut options = load_schema_options(data_dir, table_name, &table)?;
         for option in &mut options {
-            let name = option
+            let targets = constraints_to_check;
+            let reference_name = option
                 .reference_name
                 .as_deref()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if constraints_to_check.is_none_or(|constraints| constraints.contains(&name)) {
+            if targets.is_none_or(|constraints| constraints.contains(&reference_name)) {
                 option.reference_deferred = false;
+            }
+            let primary_key_name = option
+                .primary_key_name
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if targets.is_none_or(|constraints| constraints.contains(&primary_key_name)) {
+                option.primary_key_deferred = false;
+            }
+            let unique_name = option
+                .unique_name
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if targets.is_none_or(|constraints| constraints.contains(&unique_name)) {
+                option.unique_deferred = false;
             }
         }
         let rows = (0..table.row_count())
@@ -5151,24 +5525,41 @@ fn set_constraint_timing(
         let mut options = load_schema_options(data_dir, &table_name, &table)?;
         let mut changed = false;
         for (index, option) in options.iter_mut().enumerate() {
-            if !option.reference_deferrable || option.reference.is_none() {
-                continue;
-            }
-            let name = option
-                .reference_name
-                .clone()
-                .unwrap_or_else(|| format!("{table_name}:{index}"));
-            let folded = name.to_ascii_lowercase();
-            if target_names
-                .as_ref()
-                .is_some_and(|targets| !targets.contains(&folded))
-            {
-                continue;
-            }
-            matched.insert(folded);
-            if option.reference_deferred != defer {
-                option.reference_deferred = defer;
-                changed = true;
+            let entries = [
+                (
+                    option.reference_name.as_deref(),
+                    option.reference_deferrable && option.reference.is_some(),
+                    &mut option.reference_deferred,
+                ),
+                (
+                    option.primary_key_name.as_deref(),
+                    option.primary_key_deferrable && option.primary_key,
+                    &mut option.primary_key_deferred,
+                ),
+                (
+                    option.unique_name.as_deref(),
+                    option.unique_deferrable && option.unique && !option.primary_key,
+                    &mut option.unique_deferred,
+                ),
+            ];
+            for (name, deferrable, current) in entries {
+                if !deferrable {
+                    continue;
+                }
+                let folded = name
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| format!("{table_name}:{index}"));
+                if target_names
+                    .as_ref()
+                    .is_some_and(|targets| !targets.contains(&folded))
+                {
+                    continue;
+                }
+                matched.insert(folded);
+                if *current != defer {
+                    *current = defer;
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -5204,6 +5595,14 @@ fn reset_constraint_modes(data_dir: &Path) -> Result<(), Error> {
         for option in &mut options {
             if option.reference_deferred != option.reference_initially_deferred {
                 option.reference_deferred = option.reference_initially_deferred;
+                changed = true;
+            }
+            if option.primary_key_deferred != option.primary_key_initially_deferred {
+                option.primary_key_deferred = option.primary_key_initially_deferred;
+                changed = true;
+            }
+            if option.unique_deferred != option.unique_initially_deferred {
+                option.unique_deferred = option.unique_initially_deferred;
                 changed = true;
             }
         }
@@ -7124,11 +7523,6 @@ mod tests {
     #[test]
     fn native_unique_constraint_validates_inserts_and_updates_but_allows_nulls() {
         let root = data_dir();
-        assert!(execute(
-            &root,
-            "CREATE TABLE unsupported_deferred_unique (id bigint, CONSTRAINT deferred_key UNIQUE (id) DEFERRABLE INITIALLY DEFERRED)"
-        )
-        .is_err());
         execute(
             &root,
             "CREATE TABLE accounts (id bigint PRIMARY KEY, email text UNIQUE)",
@@ -7372,6 +7766,187 @@ mod tests {
             .is_err());
         assert_eq!(transaction.status(), b'E');
         transaction.execute(&root, "ROLLBACK").unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn initially_deferred_unique_constraint_allows_temporary_duplicates_until_commit() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE deferred_unique_rows (id bigint, marker bigint, CONSTRAINT deferred_unique_rows_id_key UNIQUE (id) DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "INSERT INTO deferred_unique_rows VALUES (1, 10)")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO deferred_unique_rows VALUES (1, 20)")
+            .unwrap();
+        transaction
+            .execute(&root, "DELETE FROM deferred_unique_rows WHERE marker = 20")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "deferred_unique_rows")
+                .unwrap()
+                .row_count(),
+            1
+        );
+
+        execute(
+            &root,
+            "CREATE TABLE deferred_pk_rows (a bigint, b bigint, marker bigint, CONSTRAINT deferred_pk_rows_pkey PRIMARY KEY (a, b) DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .unwrap();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "INSERT INTO deferred_pk_rows VALUES (1, 2, 10)")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO deferred_pk_rows VALUES (1, 2, 20)")
+            .unwrap();
+        transaction
+            .execute(&root, "DELETE FROM deferred_pk_rows WHERE marker = 20")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "deferred_pk_rows").unwrap().row_count(),
+            1
+        );
+
+        execute(
+            &root,
+            "CREATE TABLE switched_unique_rows (id bigint, marker bigint, CONSTRAINT switched_unique_rows_id_key UNIQUE (id) DEFERRABLE INITIALLY IMMEDIATE)",
+        )
+        .unwrap();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "SET CONSTRAINTS public.switched_unique_rows_id_key DEFERRED",
+            )
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO switched_unique_rows VALUES (1, 10)")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO switched_unique_rows VALUES (1, 20)")
+            .unwrap();
+        transaction
+            .execute(&root, "DELETE FROM switched_unique_rows WHERE marker = 20")
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "SET CONSTRAINTS switched_unique_rows_id_key IMMEDIATE",
+            )
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "switched_unique_rows")
+                .unwrap()
+                .row_count(),
+            1
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "SET CONSTRAINTS ALL DEFERRED")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO switched_unique_rows VALUES (3, 30)")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO switched_unique_rows VALUES (3, 40)")
+            .unwrap();
+        assert!(transaction
+            .execute(
+                &root,
+                "SET CONSTRAINTS switched_unique_rows_id_key IMMEDIATE",
+            )
+            .is_err());
+        assert_eq!(transaction.status(), b'E');
+        transaction.execute(&root, "ROLLBACK").unwrap();
+
+        execute(
+            &root,
+            "CREATE TABLE altered_unique_rows (id bigint, marker bigint)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "ALTER TABLE altered_unique_rows ADD CONSTRAINT altered_unique_rows_id_key UNIQUE (id) DEFERRABLE INITIALLY DEFERRED",
+        )
+        .unwrap();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "INSERT INTO altered_unique_rows VALUES (1, 10)")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO altered_unique_rows VALUES (1, 20)")
+            .unwrap();
+        transaction
+            .execute(&root, "DELETE FROM altered_unique_rows WHERE marker = 20")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "altered_unique_rows")
+                .unwrap()
+                .row_count(),
+            1
+        );
+
+        execute(
+            &root,
+            "CREATE TABLE inline_deferred_unique_rows (id bigint CONSTRAINT inline_deferred_unique_key UNIQUE DEFERRABLE INITIALLY DEFERRED, marker bigint)",
+        )
+        .unwrap();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "INSERT INTO inline_deferred_unique_rows VALUES (1, 10)",
+            )
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "INSERT INTO inline_deferred_unique_rows VALUES (1, 20)",
+            )
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "DELETE FROM inline_deferred_unique_rows WHERE marker = 20",
+            )
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "inline_deferred_unique_rows")
+                .unwrap()
+                .row_count(),
+            1
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "INSERT INTO deferred_unique_rows VALUES (2, 30)")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO deferred_unique_rows VALUES (2, 40)")
+            .unwrap();
+        assert!(transaction.execute(&root, "COMMIT").is_err());
+        assert_eq!(transaction.status(), b'I');
+        assert_eq!(
+            open_table(&root, "deferred_unique_rows")
+                .unwrap()
+                .row_count(),
+            1
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

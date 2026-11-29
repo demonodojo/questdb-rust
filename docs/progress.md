@@ -2393,3 +2393,12 @@ Verificación: `tools/check.sh`, `cargo fmt --all -- --check` y `git diff --chec
 `SET CONSTRAINTS` acepta también `public.nombre_constraint`, equivalente al nombre sin cualificar en el único esquema emulado. Rechaza explícitamente otros esquemas en vez de resolverlos como si fueran `public`. La regresión `set_constraints_changes_fk_timing_and_checks_deferred_rows_retroactively` ahora cubre el nombre cualificado y el rechazo de un esquema inexistente.
 
 Verificación: `tools/check.sh` (65 tests del servidor, 422 SQL y el resto de crates), `cargo fmt --all -- --check` y `git diff --check`. Siguen pendientes las claves PRIMARY KEY/UNIQUE diferibles y SSI.
+
+
+## 2026-11-29 — PRIMARY KEY y UNIQUE diferibles
+
+Se implementa `DEFERRABLE INITIALLY IMMEDIATE/DEFERRED` para PRIMARY KEY y UNIQUE, simples o compuestas, en restricciones inline, `CREATE TABLE` y `ALTER TABLE ... ADD CONSTRAINT`. INSERT/UPDATE pueden dejar temporalmente duplicados cuando el modo es diferido; `SET CONSTRAINTS ALL/nombre IMMEDIATE` valida retroactivamente y COMMIT valida todas las claves antes de publicar. Los estados inicial, actual y diferible se almacenan en `@QDBMETA6` dentro de `_qdb_rust_defaults`; las versiones anteriores del catálogo se siguen leyendo como no diferibles. La regresión `initially_deferred_unique_constraint_allows_temporary_duplicates_until_commit` cubre los tres formatos DDL, corrección previa al commit, rechazo en COMMIT e IMMEDIATE, PK compuesta y el modo ALL.
+
+La espera `SERIALIZABLE READ ONLY DEFERRABLE` ahora se coordina por directorio de datos. La reserva del snapshot suelta el mutex de seguimiento durante el I/O y bloquea BEGIN del mismo directorio hasta copiar la base, evitando un ciclo con el lock de publicación. `serializable_read_only_deferrable_waits_for_active_transactions` pasa dentro de la suite paralela.
+
+Verificación: `tools/check.sh` (66 tests del servidor, 422 SQL, 19 storage y crates restantes), `cargo fmt --all -- --check` y `git diff --check`. Siguen pendientes SSI de PostgreSQL para SERIALIZABLE y la paridad completa de errores/SQLSTATE.
