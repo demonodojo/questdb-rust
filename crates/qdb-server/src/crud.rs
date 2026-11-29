@@ -54,11 +54,12 @@ fn row_lock_wait_reaches(
     })
 }
 
-fn acquire_row_write_locks(owner: &Path, keys: &HashSet<RowWriteLockKey>) -> Result<(), Error> {
+fn acquire_row_write_locks(owner: &Path, keys: &HashSet<RowWriteLockKey>) -> Result<bool, Error> {
     if keys.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let owner = owner.to_path_buf();
+    let mut waited = false;
     let mut locks = ROW_WRITE_LOCKS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -70,6 +71,7 @@ fn acquire_row_write_locks(owner: &Path, keys: &HashSet<RowWriteLockKey>) -> Res
             .cloned()
             .collect::<HashSet<_>>();
         if !blockers.is_empty() {
+            waited = true;
             locks.waits_for.insert(owner.clone(), blockers.clone());
             if blockers.iter().any(|blocker| {
                 row_lock_wait_reaches(blocker, &owner, &locks.waits_for, &mut HashSet::new())
@@ -90,7 +92,7 @@ fn acquire_row_write_locks(owner: &Path, keys: &HashSet<RowWriteLockKey>) -> Res
         for key in keys {
             locks.owners.insert(key.clone(), owner.clone());
         }
-        return Ok(());
+        return Ok(waited);
     }
 }
 
@@ -1392,16 +1394,67 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
     targets
 }
 
-fn row_write_lock_targets(
-    snapshot_dir: &Path,
-    database_dir: &Path,
-    sql: &str,
-) -> HashSet<RowWriteLockKey> {
+#[derive(Default)]
+struct RowWriteTableTargets {
+    primary_key_columns: Vec<String>,
+    rows: HashMap<SerializableRowKey, Vec<Scalar>>,
+}
+
+#[derive(Default)]
+struct RowWriteTargets {
+    locks: HashSet<RowWriteLockKey>,
+    tables: HashMap<String, RowWriteTableTargets>,
+}
+
+fn sql_literal_for_row_lock(value: &Scalar) -> Option<String> {
+    match value {
+        Scalar::Boolean(value) => Some(value.to_string()),
+        Scalar::Byte(value) => Some(value.to_string()),
+        Scalar::Short(value) => Some(value.to_string()),
+        Scalar::Int(value) => Some(value.to_string()),
+        Scalar::Long(value) => Some(value.to_string()),
+        Scalar::Float(value) if value.is_finite() => Some(value.to_string()),
+        Scalar::Double(value) if value.is_finite() => Some(value.to_string()),
+        Scalar::Text(value) => Some(format!("'{}'", value.replace('\'', "''"))),
+        Scalar::Null
+        | Scalar::Char(_)
+        | Scalar::Float(_)
+        | Scalar::Double(_)
+        | Scalar::Date(_)
+        | Scalar::Timestamp(_) => None,
+    }
+}
+
+fn row_write_target_predicate(targets: &RowWriteTableTargets) -> Option<String> {
+    if targets.rows.is_empty() {
+        return Some("false".to_string());
+    }
+    let mut alternatives = Vec::with_capacity(targets.rows.len());
+    for values in targets.rows.values() {
+        if values.len() != targets.primary_key_columns.len() {
+            return None;
+        }
+        let mut components = Vec::with_capacity(values.len());
+        for (column, value) in targets.primary_key_columns.iter().zip(values) {
+            let literal = sql_literal_for_row_lock(value)?;
+            let column = format!("\"{}\"", column.replace('"', "\"\""));
+            components.push(format!("{column} = {literal}"));
+        }
+        alternatives.push(format!("({})", components.join(" AND ")));
+    }
+    alternatives.sort();
+    Some(format!("({})", alternatives.join(" OR ")))
+}
+
+fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -> RowWriteTargets {
     let Ok(statements) = split_statements(sql) else {
-        return HashSet::new();
+        return RowWriteTargets::default();
     };
+    if statements.len() != 1 {
+        return RowWriteTargets::default();
+    }
     let database = transaction_database_key(database_dir);
-    let mut targets = HashSet::new();
+    let mut targets = RowWriteTargets::default();
     for statement in statements {
         let Ok(mutation) = parse_mutation(statement) else {
             continue;
@@ -1436,23 +1489,99 @@ fn row_write_lock_targets(
             "SELECT * FROM {} WHERE {}",
             mutation.table_name, mutation.predicate
         );
-        let Ok(query) = parse_query(&query) else {
+        let Ok(parsed_query) = parse_query(&query) else {
             continue;
         };
-        let Some(points) = query
-            .filter
-            .as_ref()
-            .and_then(|filter| serializable_filter_point_keys(filter, &primary_keys))
-        else {
+        let Some(filter) = parsed_query.filter.as_ref() else {
             continue;
         };
-        targets.extend(
-            points
-                .into_iter()
+        let point_filter = serializable_filter_point_keys(filter, &primary_keys);
+        let range_filter = (primary_keys.len() == 1).then(|| {
+            serializable_filter_integer_ranges(filter, &primary_keys[0].0, primary_keys[0].1)
+        });
+        if point_filter.is_none() && range_filter.flatten().is_none() {
+            continue;
+        }
+        let Ok(selected) = execute_sql(snapshot_dir, &query) else {
+            continue;
+        };
+        if selected.rows.len() > 4096 {
+            continue;
+        }
+        let primary_key_indexes = options
+            .iter()
+            .enumerate()
+            .filter_map(|(index, option)| option.primary_key.then_some(index))
+            .collect::<Vec<_>>();
+        let mut table_targets = RowWriteTableTargets {
+            primary_key_columns: primary_key_indexes
+                .iter()
+                .map(|index| table.meta.columns[*index].name.clone())
+                .collect(),
+            rows: HashMap::new(),
+        };
+        for row in selected.rows {
+            let values = primary_key_indexes
+                .iter()
+                .map(|index| row[*index].clone())
+                .collect::<Vec<_>>();
+            if values
+                .iter()
+                .any(|value| sql_literal_for_row_lock(value).is_none())
+            {
+                table_targets.rows.clear();
+                break;
+            }
+            let key = values.iter().map(CascadeValueKey::from).collect::<Vec<_>>();
+            table_targets.rows.insert(key, values);
+        }
+        if row_write_target_predicate(&table_targets).is_none() {
+            continue;
+        }
+        targets.locks.extend(
+            table_targets
+                .rows
+                .keys()
+                .cloned()
                 .map(|key| (database.clone(), mutation.table_name.clone(), key)),
         );
+        targets
+            .tables
+            .insert(mutation.table_name.clone(), table_targets);
     }
     targets
+}
+
+fn restrict_mutation_to_row_targets(sql: &str, targets: &RowWriteTargets) -> Option<String> {
+    let statements = split_statements(sql).ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    let statement = statements[0];
+    let mutation = parse_mutation(statement).ok()?;
+    let table_targets = targets.tables.get(&mutation.table_name)?;
+    let target_predicate = row_write_target_predicate(table_targets)?;
+    let returning_at = find_keyword_outside(statement, 0, "returning");
+    let statement_end = returning_at.unwrap_or(statement.len());
+    let where_at = find_keyword_outside(statement, 0, "where");
+    let prefix_end = where_at.unwrap_or(statement_end);
+    let mut restricted = statement[..prefix_end].trim_end().to_string();
+    if let Some(where_at) = where_at {
+        let predicate_start = skip_space(statement, where_at + "where".len());
+        let predicate = statement[predicate_start..statement_end].trim();
+        restricted.push_str(" WHERE (");
+        restricted.push_str(predicate);
+        restricted.push_str(") AND ");
+        restricted.push_str(&target_predicate);
+    } else {
+        restricted.push_str(" WHERE ");
+        restricted.push_str(&target_predicate);
+    }
+    if let Some(returning_at) = returning_at {
+        restricted.push(' ');
+        restricted.push_str(statement[returning_at..].trim());
+    }
+    Some(restricted)
 }
 
 fn serializable_row_state(data_dir: &Path, table_name: &str) -> Option<SerializableRowState> {
@@ -3351,9 +3480,10 @@ impl Session {
                 "cannot execute write in a read-only transaction",
             ));
         }
+        let mut execution_sql = None;
         if self.isolation == TransactionIsolation::ReadCommitted && is_transactional_write(sql) {
             let targets = row_write_lock_targets(&root, data_dir, sql);
-            if let Err(error) = acquire_row_write_locks(&root, &targets) {
+            if let Err(error) = acquire_row_write_locks(&root, &targets.locks) {
                 self.failed = true;
                 if error.sqlstate.as_deref() == Some("40P01") {
                     release_row_write_locks(&root);
@@ -3361,8 +3491,8 @@ impl Session {
                 }
                 return Err(error);
             }
-            self.row_write_locks.extend(targets);
-            if !self.row_write_locks.is_empty() {
+            self.row_write_locks.extend(targets.locks.iter().cloned());
+            if !targets.locks.is_empty() {
                 let _guard = TABLE_LOCK
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3382,6 +3512,14 @@ impl Session {
                     self.failed = true;
                     return Err(error);
                 }
+                let restricted = restrict_mutation_to_row_targets(sql, &targets);
+                let Some(restricted) = restricted else {
+                    self.failed = true;
+                    return Err(Error::new(
+                        "could not preserve READ COMMITTED row targets after waiting for a lock",
+                    ));
+                };
+                execution_sql = Some(restricted);
             }
         }
         let serializable_before_rows = if is_transactional_write(sql) {
@@ -3405,7 +3543,7 @@ impl Session {
                 }
             }
         }
-        match execute_unlocked(&root, sql) {
+        match execute_unlocked(&root, execution_sql.as_deref().unwrap_or(sql)) {
             Ok(result) => {
                 self.transaction_started = true;
                 self.dirty |= is_transactional_write(sql);
@@ -10570,22 +10708,15 @@ mod tests {
                 "UPDATE concurrent_update_rows SET value = 10 WHERE id = 1 AND value = 0 RETURNING id",
             )
             .unwrap();
-        assert_eq!(
-            row_write_lock_targets(
-                first.transaction_root.as_deref().unwrap(),
-                &root,
-                "UPDATE concurrent_update_rows SET value = 20 WHERE id = 1 AND value = 0 RETURNING id",
-            )
-            .len(),
-            1
-        );
         assert_eq!(first.row_write_locks.len(), 1);
         assert!(
             row_write_lock_targets(
                 second.transaction_root.as_deref().unwrap(),
                 &root,
                 "UPDATE concurrent_update_rows SET value = 20 WHERE id = 1 AND value = 0 RETURNING id",
-            ) == first.row_write_locks
+            )
+            .locks
+                == first.row_write_locks
         );
 
         let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -10633,6 +10764,126 @@ mod tests {
             open_table(&root, "concurrent_update_rows").unwrap().columns[1],
             vec![Scalar::Long(10)]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_range_update_waits_and_limits_reevaluation_to_original_rows() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE concurrent_range_rows (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO concurrent_range_rows VALUES (1, 0), (2, 0)",
+        )
+        .unwrap();
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE concurrent_range_rows SET value = 10 WHERE id = 2",
+            )
+            .unwrap();
+
+        let targets = row_write_lock_targets(
+            second.transaction_root.as_deref().unwrap(),
+            &root,
+            "UPDATE concurrent_range_rows SET value = 20 WHERE id BETWEEN 1 AND 2 AND value = 0 RETURNING id",
+        );
+        assert_eq!(targets.locks.len(), 2);
+        assert_eq!(targets.tables["concurrent_range_rows"].rows.len(), 2);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let second_owner = second.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = second
+                .execute(
+                    &root_for_thread,
+                    "UPDATE concurrent_range_rows SET value = 20 WHERE id BETWEEN 1 AND 2 AND value = 0 RETURNING id",
+                )
+                .and_then(|result| {
+                    second.execute(&root_for_thread, "COMMIT")?;
+                    Ok(result)
+                });
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&second_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "range writer did not wait for row lock"
+            );
+            std::thread::yield_now();
+        }
+
+        first.execute(&root, "COMMIT").unwrap();
+        let updated = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.rows, vec![vec![Scalar::Long(1)]]);
+        let rows = open_table(&root, "concurrent_range_rows").unwrap();
+        assert_eq!(rows.columns[0], vec![Scalar::Long(1), Scalar::Long(2)]);
+        assert_eq!(rows.columns[1], vec![Scalar::Long(20), Scalar::Long(10)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_range_reevaluation_excludes_later_phantoms() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE range_phantom_rows (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO range_phantom_rows VALUES (1, 0), (2, 0)",
+        )
+        .unwrap();
+        let statement =
+            "UPDATE range_phantom_rows SET value = 20 WHERE id BETWEEN 1 AND 2 RETURNING id";
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        let staging_root = transaction.transaction_root.as_ref().unwrap().clone();
+        let targets = row_write_lock_targets(&staging_root, &root, statement);
+        assert_eq!(targets.tables["range_phantom_rows"].rows.len(), 2);
+
+        execute(&root, "INSERT INTO range_phantom_rows VALUES (3, 0)").unwrap();
+        merge_read_committed_snapshot(
+            &staging_root,
+            &root,
+            transaction.base_entries.as_mut().unwrap(),
+            &mut transaction.transaction_base_row_states,
+        )
+        .unwrap();
+        let restricted = restrict_mutation_to_row_targets(statement, &targets).unwrap();
+        execute_unlocked(&staging_root, &restricted).unwrap();
+        let staged = open_table(&staging_root, "range_phantom_rows").unwrap();
+        assert_eq!(
+            staged.columns[1],
+            vec![Scalar::Long(20), Scalar::Long(20), Scalar::Long(0)]
+        );
+        transaction.execute(&root, "ROLLBACK").unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
