@@ -2402,3 +2402,12 @@ Se implementa `DEFERRABLE INITIALLY IMMEDIATE/DEFERRED` para PRIMARY KEY y UNIQU
 La espera `SERIALIZABLE READ ONLY DEFERRABLE` ahora se coordina por directorio de datos. La reserva del snapshot suelta el mutex de seguimiento durante el I/O y bloquea BEGIN del mismo directorio hasta copiar la base, evitando un ciclo con el lock de publicación. `serializable_read_only_deferrable_waits_for_active_transactions` pasa dentro de la suite paralela.
 
 Verificación: `tools/check.sh` (66 tests del servidor, 422 SQL, 19 storage y crates restantes), `cargo fmt --all -- --check` y `git diff --check`. Siguen pendientes SSI de PostgreSQL para SERIALIZABLE y la paridad completa de errores/SQLSTATE.
+
+
+## 2026-11-29 — dependencias lectura/escritura para SERIALIZABLE
+
+Se sustituye el rechazo de cualquier cambio concurrente de la base por seguimiento de lecturas y escrituras a nivel de tabla para transacciones SERIALIZABLE. El grafo conserva transacciones ya confirmadas mientras haya otra transacción solapada y detecta ciclos de dependencias lectura/escritura; la regresión `serializable_transactions_allow_disjoint_writes_and_abort_read_write_cycles` demuestra tanto commits simultáneos sobre tablas disjuntas como el aborto de un write skew entre tablas distintas. Los cambios nativos no tocados se incorporan al publicar, mientras los conflictos de escritura sobre la misma entrada siguen abortando. El parser SQL determina las tablas leídas; si no reconoce una consulta, se marca lectura global para mantener la detección conservadora. Los abortos de serialización usan SQLSTATE `40001`; `serializable_cycle_reports_sqlstate_40001_over_postgres_wire` verifica el ciclo con dos conexiones reales y `explicit_sqlstate_is_sent_in_error_response` cubre la codificación del campo.
+
+Este mecanismo es SSI aproximado con conflictos por relación, no paridad completa de PostgreSQL: no rastrea rangos/filtros por predicado ni todos los accesos internos del motor (por ejemplo, DML complejos/FK). Las escrituras simultáneas en una misma tabla siguen usando conflicto optimista de entrada y pueden abortar aunque las filas sean disjuntas.
+
+Verificación: `tools/check.sh` (69 tests del servidor, 422 SQL, 19 storage y crates restantes), `cargo fmt --all -- --check` y `git diff --check`. Próxima brecha: llevar las dependencias a nivel de predicado/fila y completar la semántica de SQLSTATE/error de las transacciones.

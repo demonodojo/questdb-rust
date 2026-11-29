@@ -306,6 +306,7 @@ pub fn unix_days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
 pub struct Error {
     pub message: String,
     pub position: Option<usize>,
+    pub sqlstate: Option<String>,
 }
 
 impl Error {
@@ -313,6 +314,7 @@ impl Error {
         Self {
             message: message.into(),
             position: None,
+            sqlstate: None,
         }
     }
 
@@ -320,6 +322,15 @@ impl Error {
         Self {
             message: message.into(),
             position: Some(position),
+            sqlstate: None,
+        }
+    }
+
+    pub fn with_sqlstate(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            position: None,
+            sqlstate: Some(code.into()),
         }
     }
 }

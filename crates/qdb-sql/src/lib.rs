@@ -137,4 +137,4 @@ mod exec;
 mod parse;
 
 pub use exec::{execute, render_tsv, QueryResult};
-pub use parse::Query;
+pub use parse::{parse_query, Query};

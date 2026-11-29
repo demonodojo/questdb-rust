@@ -1042,9 +1042,9 @@ fn send_error(stream: &mut TcpStream, error: &Error) -> std::io::Result<()> {
     body.push(b'V');
     put_cstr(&mut body, "ERROR");
     body.push(b'C');
-    // QuestDB 10.1.0 emits successful_completion (00000) for SQL errors
-    // unless the error is a stale-plan revalidation.
-    put_cstr(&mut body, "00000");
+    // Preserve QuestDB's generic SQLSTATE unless a PostgreSQL transaction
+    // semantic has an explicit SQLSTATE (for example serialization_failure).
+    put_cstr(&mut body, error.sqlstate.as_deref().unwrap_or("00000"));
     body.push(b'M');
     put_cstr(&mut body, &error.message);
     if let Some(position) = error.position {
@@ -1108,6 +1108,31 @@ mod tests {
                 return messages;
             }
         }
+    }
+
+    #[test]
+    fn explicit_sqlstate_is_sent_in_error_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let sender = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            send_error(
+                &mut stream,
+                &Error::with_sqlstate("40001", "serialization failure"),
+            )
+            .unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut kind = [0];
+        client.read_exact(&mut kind).unwrap();
+        assert_eq!(kind[0], b'E');
+        let length = read_i32(&mut client).unwrap() as usize;
+        let mut body = vec![0; length - 4];
+        client.read_exact(&mut body).unwrap();
+        assert!(body
+            .windows(b"C40001\0".len())
+            .any(|field| field == b"C40001\0"));
+        sender.join().unwrap();
     }
 
     #[test]
@@ -2195,6 +2220,101 @@ mod tests {
                 .unwrap()
                 .row_count(),
             3
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_cycle_reports_sqlstate_40001_over_postgres_wire() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-ssi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_ssi_left (id bigint, active boolean)",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_ssi_right (id bigint, active boolean)",
+        )
+        .unwrap();
+        crate::crud::execute(&root, "INSERT INTO wire_ssi_left VALUES (1, true)").unwrap();
+        crate::crud::execute(&root, "INSERT INTO wire_ssi_right VALUES (1, true)").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let (mut second, _) = listener.accept().unwrap();
+            let first_root = server_root.clone();
+            let first_server = thread::spawn(move || connection_loop(&mut first, &first_root));
+            let second_server = thread::spawn(move || connection_loop(&mut second, &server_root));
+            first_server.join().unwrap().unwrap();
+            second_server.join().unwrap().unwrap();
+        });
+
+        let mut first = TcpStream::connect(address).unwrap();
+        let mut second = TcpStream::connect(address).unwrap();
+        for client in [&mut first, &mut second] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        for client in [&mut first, &mut second] {
+            query(client, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        }
+        query(&mut first, "SELECT count(*) FROM wire_ssi_left");
+        query(&mut first, "SELECT count(*) FROM wire_ssi_right");
+        query(&mut second, "SELECT count(*) FROM wire_ssi_left");
+        query(&mut second, "SELECT count(*) FROM wire_ssi_right");
+        query(
+            &mut first,
+            "UPDATE wire_ssi_left SET active = false WHERE id = 1",
+        );
+        query(
+            &mut second,
+            "UPDATE wire_ssi_right SET active = false WHERE id = 1",
+        );
+        query(&mut first, "COMMIT");
+        let failed_commit = query(&mut second, "COMMIT");
+        let error = failed_commit
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .expect("serializable cycle must return ErrorResponse");
+        assert!(error
+            .windows(b"C40001\0".len())
+            .any(|field| field == b"C40001\0"));
+        assert_eq!(failed_commit.last().unwrap().0, b'Z');
+
+        drop(first);
+        drop(second);
+        server.join().unwrap();
+        assert_eq!(
+            crate::crud::execute(&root, "SELECT active FROM wire_ssi_left")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Boolean(false)]]
+        );
+        assert_eq!(
+            crate::crud::execute(&root, "SELECT active FROM wire_ssi_right")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Boolean(true)]]
         );
         std::fs::remove_dir_all(root).unwrap();
     }
