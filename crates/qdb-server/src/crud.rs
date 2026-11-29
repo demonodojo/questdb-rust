@@ -12,7 +12,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, RwLock};
+use std::sync::{Condvar, LazyLock, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static TABLE_LOCK: RwLock<()> = RwLock::new(());
@@ -21,7 +21,93 @@ static ACTIVE_TRANSACTIONS: Mutex<ActiveTransactionState> = Mutex::new(ActiveTra
     safe_snapshots: Vec::new(),
 });
 static ACTIVE_TRANSACTIONS_CHANGED: Condvar = Condvar::new();
+type RowWriteLockKey = (PathBuf, String, SerializableRowKey);
+struct RowWriteLockState {
+    owners: HashMap<RowWriteLockKey, PathBuf>,
+    waits_for: HashMap<PathBuf, HashSet<PathBuf>>,
+}
+static ROW_WRITE_LOCKS: LazyLock<Mutex<RowWriteLockState>> = LazyLock::new(|| {
+    Mutex::new(RowWriteLockState {
+        owners: HashMap::new(),
+        waits_for: HashMap::new(),
+    })
+});
+static ROW_WRITE_LOCKS_CHANGED: Condvar = Condvar::new();
 const SCHEMA_DEFAULTS_TABLE: &str = "_qdb_rust_defaults";
+
+fn row_lock_wait_reaches(
+    current: &Path,
+    target: &Path,
+    waits_for: &HashMap<PathBuf, HashSet<PathBuf>>,
+    visited: &mut HashSet<PathBuf>,
+) -> bool {
+    if current == target {
+        return true;
+    }
+    if !visited.insert(current.to_path_buf()) {
+        return false;
+    }
+    waits_for.get(current).is_some_and(|blockers| {
+        blockers
+            .iter()
+            .any(|blocker| row_lock_wait_reaches(blocker, target, waits_for, visited))
+    })
+}
+
+fn acquire_row_write_locks(owner: &Path, keys: &HashSet<RowWriteLockKey>) -> Result<(), Error> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let owner = owner.to_path_buf();
+    let mut locks = ROW_WRITE_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        let blockers = keys
+            .iter()
+            .filter_map(|key| locks.owners.get(key))
+            .filter(|current| *current != &owner)
+            .cloned()
+            .collect::<HashSet<_>>();
+        if !blockers.is_empty() {
+            locks.waits_for.insert(owner.clone(), blockers.clone());
+            if blockers.iter().any(|blocker| {
+                row_lock_wait_reaches(blocker, &owner, &locks.waits_for, &mut HashSet::new())
+            }) {
+                locks.waits_for.remove(&owner);
+                return Err(Error::with_sqlstate(
+                    "40P01",
+                    "deadlock detected while waiting for a row update",
+                ));
+            }
+            locks = ROW_WRITE_LOCKS_CHANGED
+                .wait(locks)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            locks.waits_for.remove(&owner);
+            continue;
+        }
+        locks.waits_for.remove(&owner);
+        for key in keys {
+            locks.owners.insert(key.clone(), owner.clone());
+        }
+        return Ok(());
+    }
+}
+
+fn restore_row_write_locks(owner: &Path, keep: &HashSet<RowWriteLockKey>) {
+    let mut locks = ROW_WRITE_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks
+        .owners
+        .retain(|key, current| current != owner || keep.contains(key));
+    locks.waits_for.remove(owner);
+    ROW_WRITE_LOCKS_CHANGED.notify_all();
+}
+
+fn release_row_write_locks(owner: &Path) {
+    restore_row_write_locks(owner, &HashSet::new());
+}
 
 struct ActiveTransactionState {
     counts: Vec<(PathBuf, usize)>,
@@ -1306,6 +1392,69 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
     targets
 }
 
+fn row_write_lock_targets(
+    snapshot_dir: &Path,
+    database_dir: &Path,
+    sql: &str,
+) -> HashSet<RowWriteLockKey> {
+    let Ok(statements) = split_statements(sql) else {
+        return HashSet::new();
+    };
+    let database = transaction_database_key(database_dir);
+    let mut targets = HashSet::new();
+    for statement in statements {
+        let Ok(mutation) = parse_mutation(statement) else {
+            continue;
+        };
+        let Ok(table) = open_table(snapshot_dir, &mutation.table_name) else {
+            continue;
+        };
+        if table.meta.partition_by != qdb_types::PARTITION_BY_NONE
+            || table.meta.wal_enabled
+            || table.meta.timestamp_index != -1
+        {
+            continue;
+        }
+        let Ok(options) = load_schema_options(snapshot_dir, &mutation.table_name, &table) else {
+            continue;
+        };
+        let primary_keys = options
+            .iter()
+            .enumerate()
+            .filter(|(_, option)| option.primary_key)
+            .map(|(index, _)| {
+                (
+                    table.meta.columns[index].name.clone(),
+                    table.meta.columns[index].tag,
+                )
+            })
+            .collect::<Vec<_>>();
+        if primary_keys.is_empty() || mutation.predicate.is_empty() {
+            continue;
+        }
+        let query = format!(
+            "SELECT * FROM {} WHERE {}",
+            mutation.table_name, mutation.predicate
+        );
+        let Ok(query) = parse_query(&query) else {
+            continue;
+        };
+        let Some(points) = query
+            .filter
+            .as_ref()
+            .and_then(|filter| serializable_filter_point_keys(filter, &primary_keys))
+        else {
+            continue;
+        };
+        targets.extend(
+            points
+                .into_iter()
+                .map(|key| (database.clone(), mutation.table_name.clone(), key)),
+        );
+    }
+    targets
+}
+
 fn serializable_row_state(data_dir: &Path, table_name: &str) -> Option<SerializableRowState> {
     let table = open_table(data_dir, table_name).ok()?;
     let options = load_schema_options(data_dir, table_name, &table).ok()?;
@@ -2124,6 +2273,7 @@ pub struct Session {
     serializable_write_tables: HashSet<OsString>,
     serializable_write_rows: SerializableRowSets,
     transaction_base_row_states: HashMap<OsString, TransactionRowSnapshot>,
+    row_write_locks: HashSet<RowWriteLockKey>,
     default_transaction: TransactionDefaults,
     pending_default_transaction: Option<TransactionDefaults>,
     transaction_started: bool,
@@ -2143,6 +2293,7 @@ struct Savepoint {
     serializable_write_tables: HashSet<OsString>,
     serializable_write_rows: SerializableRowSets,
     transaction_base_row_states: HashMap<OsString, TransactionRowSnapshot>,
+    row_write_locks: HashSet<RowWriteLockKey>,
 }
 
 impl Session {
@@ -2165,6 +2316,7 @@ impl Session {
             serializable_write_tables: HashSet::new(),
             serializable_write_rows: HashMap::new(),
             transaction_base_row_states: HashMap::new(),
+            row_write_locks: HashSet::new(),
             default_transaction: TransactionDefaults {
                 isolation: TransactionIsolation::ReadCommitted,
                 read_only: false,
@@ -2525,6 +2677,7 @@ impl Session {
             self.serializable_write_tables.clear();
             self.serializable_write_rows.clear();
             self.transaction_base_row_states.clear();
+            self.row_write_locks.clear();
             self.pending_default_transaction = None;
             self.transaction_started = false;
             self.dirty = false;
@@ -2843,6 +2996,8 @@ impl Session {
             self.release_active_transaction();
             self.stage_lock.take();
             let result = publish_staged_database(data_dir, &root);
+            release_row_write_locks(&root);
+            self.row_write_locks.clear();
             if let Some(id) = self.serializable_transaction_id.take() {
                 if result.is_ok() {
                     serializable_finish_commit(
@@ -3011,6 +3166,7 @@ impl Session {
                     let saved_write_rows = self.savepoints[index].serializable_write_rows.clone();
                     let saved_base_row_states =
                         self.savepoints[index].transaction_base_row_states.clone();
+                    let saved_row_write_locks = self.savepoints[index].row_write_locks.clone();
                     if let Err(error) =
                         restore_savepoint_snapshot(&root, &self.savepoints[index].snapshot)
                     {
@@ -3024,6 +3180,8 @@ impl Session {
                     self.serializable_write_tables = saved_write_tables;
                     self.serializable_write_rows = saved_write_rows;
                     self.transaction_base_row_states = saved_base_row_states;
+                    restore_row_write_locks(&root, &saved_row_write_locks);
+                    self.row_write_locks = saved_row_write_locks;
                     if let Some(id) = self.serializable_transaction_id {
                         serializable_set_reads(
                             id,
@@ -3099,6 +3257,7 @@ impl Session {
                         serializable_write_tables: self.serializable_write_tables.clone(),
                         serializable_write_rows: self.serializable_write_rows.clone(),
                         transaction_base_row_states: self.transaction_base_row_states.clone(),
+                        row_write_locks: self.row_write_locks.clone(),
                     });
                     return Ok(empty_result());
                 }
@@ -3191,6 +3350,39 @@ impl Session {
                 "25006",
                 "cannot execute write in a read-only transaction",
             ));
+        }
+        if self.isolation == TransactionIsolation::ReadCommitted && is_transactional_write(sql) {
+            let targets = row_write_lock_targets(&root, data_dir, sql);
+            if let Err(error) = acquire_row_write_locks(&root, &targets) {
+                self.failed = true;
+                if error.sqlstate.as_deref() == Some("40P01") {
+                    release_row_write_locks(&root);
+                    self.row_write_locks.clear();
+                }
+                return Err(error);
+            }
+            self.row_write_locks.extend(targets);
+            if !self.row_write_locks.is_empty() {
+                let _guard = TABLE_LOCK
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _database_guard = match qdb_storage::DatabaseLock::shared(data_dir) {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        self.failed = true;
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = merge_read_committed_snapshot(
+                    &root,
+                    data_dir,
+                    self.base_entries.as_mut().unwrap(),
+                    &mut self.transaction_base_row_states,
+                ) {
+                    self.failed = true;
+                    return Err(error);
+                }
+            }
         }
         let serializable_before_rows = if is_transactional_write(sql) {
             serializable_write_candidates(sql)
@@ -3399,6 +3591,10 @@ impl Session {
     }
 
     fn discard_transaction(&mut self) -> Result<(), Error> {
+        if let Some(root) = self.transaction_root.as_deref() {
+            release_row_write_locks(root);
+        }
+        self.row_write_locks.clear();
         let cleanup = self
             .transaction_root
             .take()
@@ -3439,8 +3635,10 @@ impl Default for Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(root) = self.transaction_root.take() {
+            release_row_write_locks(&root);
             let _ = fs::remove_dir_all(root);
         }
+        self.row_write_locks.clear();
         self.release_active_transaction();
         if let Some(id) = self.serializable_transaction_id.take() {
             serializable_abort(id);
@@ -10349,6 +10547,159 @@ mod tests {
                 .row_count(),
             1
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_update_waits_and_reevaluates_primary_key_predicate() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE concurrent_update_rows (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO concurrent_update_rows VALUES (1, 0)").unwrap();
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE concurrent_update_rows SET value = 10 WHERE id = 1 AND value = 0 RETURNING id",
+            )
+            .unwrap();
+        assert_eq!(
+            row_write_lock_targets(
+                first.transaction_root.as_deref().unwrap(),
+                &root,
+                "UPDATE concurrent_update_rows SET value = 20 WHERE id = 1 AND value = 0 RETURNING id",
+            )
+            .len(),
+            1
+        );
+        assert_eq!(first.row_write_locks.len(), 1);
+        assert!(
+            row_write_lock_targets(
+                second.transaction_root.as_deref().unwrap(),
+                &root,
+                "UPDATE concurrent_update_rows SET value = 20 WHERE id = 1 AND value = 0 RETURNING id",
+            ) == first.row_write_locks
+        );
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let second_owner = second.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = second
+                .execute(
+                    &root_for_thread,
+                    "UPDATE concurrent_update_rows SET value = 20 WHERE id = 1 AND value = 0 RETURNING id",
+                )
+                .and_then(|result| {
+                    second.execute(&root_for_thread, "COMMIT")?;
+                    Ok(result)
+                });
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&second_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writer did not wait for row lock"
+            );
+            std::thread::yield_now();
+        }
+
+        first.execute(&root, "COMMIT").unwrap();
+        let reevaluated = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert!(reevaluated.rows.is_empty());
+        assert_eq!(
+            open_table(&root, "concurrent_update_rows").unwrap().columns[1],
+            vec![Scalar::Long(10)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_row_lock_cycle_aborts_with_deadlock_sqlstate() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE deadlock_rows (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO deadlock_rows VALUES (1, 0), (2, 0)").unwrap();
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(&root, "UPDATE deadlock_rows SET value = 10 WHERE id = 1")
+            .unwrap();
+        second
+            .execute(&root, "UPDATE deadlock_rows SET value = 20 WHERE id = 2")
+            .unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let first_owner = first.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = first
+                .execute(
+                    &root_for_thread,
+                    "UPDATE deadlock_rows SET value = 21 WHERE id = 2",
+                )
+                .and_then(|_| first.execute(&root_for_thread, "COMMIT"));
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&first_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writer did not wait for row lock"
+            );
+            std::thread::yield_now();
+        }
+
+        let deadlock = second
+            .execute(&root, "UPDATE deadlock_rows SET value = 11 WHERE id = 1")
+            .unwrap_err();
+        assert_eq!(deadlock.sqlstate.as_deref(), Some("40P01"));
+        second.execute(&root, "ROLLBACK").unwrap();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let rows = open_table(&root, "deadlock_rows").unwrap();
+        assert_eq!(rows.columns[1], vec![Scalar::Long(10), Scalar::Long(21)]);
         fs::remove_dir_all(root).unwrap();
     }
 
