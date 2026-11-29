@@ -2474,3 +2474,10 @@ Verificación focalizada: las cuatro regresiones anteriores. Sigue pendiente la 
 Cuando dos bloques READ COMMITTED insertan la misma PK antes de que ninguno publique, el segundo commit ahora devuelve `23505` con el constraint de PK en el mensaje, en vez de clasificar la colisión como conflicto de serialización `40001`. `concurrent_primary_key_insert_reports_unique_violation` comprueba el SQLSTATE, el rollback del segundo bloque y que solo permanece una fila.
 
 Verificación focalizada: `cargo test -p qdb-server concurrent_primary_key_insert_reports_unique_violation`. La notificación ocurre al confirmar porque el port no bloquea ni espera al primer escritor durante el INSERT; la sincronización y el momento exacto del error siguen siendo distintos de PostgreSQL.
+
+
+## 2026-11-29 — regresión de UNIQUE diferible pendiente al COMMIT
+
+Se añade `initially_deferred_unique_constraint_is_checked_at_commit`: mantiene el duplicado al final de la transacción y confirma que COMMIT devuelve `23505`, cierra el bloque y no publica filas. Esto completa el caso negativo que no quedaba demostrado por la regresión previa, donde el duplicado se corregía antes de confirmar.
+
+Verificación focalizada: `cargo test -p qdb-server initially_deferred_unique_constraint_is_checked_at_commit`.

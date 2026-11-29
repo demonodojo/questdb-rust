@@ -9349,6 +9349,34 @@ mod tests {
     }
 
     #[test]
+    fn initially_deferred_unique_constraint_is_checked_at_commit() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE deferred_commit_unique (id bigint, CONSTRAINT deferred_commit_unique_key UNIQUE (id) DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .unwrap();
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "INSERT INTO deferred_commit_unique VALUES (1)")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO deferred_commit_unique VALUES (1)")
+            .unwrap();
+        let error = transaction.execute(&root, "COMMIT").unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("23505"));
+        assert_eq!(transaction.status(), b'I');
+        assert_eq!(
+            open_table(&root, "deferred_commit_unique")
+                .unwrap()
+                .row_count(),
+            0
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn foreign_key_cascade_actions_apply_recursively_and_rollback_atomically() {
         let root = data_dir();
         execute(
