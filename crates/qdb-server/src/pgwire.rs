@@ -574,8 +574,18 @@ fn execute_portal(
             .map(|parameter| parameter.as_deref())
             .collect::<Vec<_>>();
         let sql = substitute_parameters(&portal.query, &prepared)?;
+        let aborted_commit = session.status() == b'E'
+            && ["commit", "end"].iter().any(|keyword| {
+                sql.trim_start()
+                    .get(..keyword.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(keyword))
+            });
         portal.result = Some(session.execute(data_dir, &sql)?);
-        portal.executed_query = Some(sql);
+        portal.executed_query = Some(if aborted_commit {
+            "ROLLBACK".to_owned()
+        } else {
+            sql
+        });
     }
     let result = portal.result.as_ref().unwrap();
     if result.columns.is_empty() {
@@ -2054,10 +2064,31 @@ mod tests {
             .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
         assert_eq!(committed.last().unwrap().1, [b'I']);
 
+        for (query, expected_tag, expected_status) in [
+            (
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+                "BEGIN",
+                b'T',
+            ),
+            ("COMMIT AND CHAIN", "COMMIT", b'T'),
+            ("ROLLBACK WORK AND CHAIN", "ROLLBACK", b'T'),
+            ("ROLLBACK", "ROLLBACK", b'I'),
+        ] {
+            let mut body = Vec::new();
+            put_cstr(&mut body, query);
+            send_message(&mut client, b'Q', &body).unwrap();
+            let messages = read_until_ready(&mut client);
+            assert!(messages
+                .iter()
+                .any(|(kind, body)| *kind == b'C' && cstr(body) == Some(expected_tag)));
+            assert_eq!(messages.last().unwrap().1, [expected_status], "{query}");
+        }
+
         for (query, expected_status, expect_error) in [
             ("BEGIN", b'T', false),
             ("SELECT count() FROM tx_posts", b'T', false),
             ("SET TRANSACTION READ ONLY", b'E', true),
+            ("COMMIT AND CHAIN", b'T', false),
             ("ROLLBACK", b'I', false),
         ] {
             let mut body = Vec::new();
@@ -2070,6 +2101,11 @@ mod tests {
                 expect_error,
                 "{query}"
             );
+            if query == "COMMIT AND CHAIN" {
+                assert!(messages
+                    .iter()
+                    .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+            }
         }
 
         for (query, expected_status) in [

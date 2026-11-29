@@ -462,6 +462,39 @@ fn is_transaction_begin(sql: &str) -> bool {
     parse_transaction_begin(sql).is_some()
 }
 
+/// Returns `(rollback, chain)` for PostgreSQL's transaction-boundary chaining
+/// syntax. `AND NO CHAIN` is a valid boundary but does not start a new block.
+fn parse_transaction_chain(sql: &str) -> Option<(bool, bool)> {
+    let normalized = sql.trim().trim_end_matches(';').trim().to_ascii_lowercase();
+    let words = normalized.split_whitespace().collect::<Vec<_>>();
+    let rollback = match *words.first()? {
+        "commit" | "end" => false,
+        "rollback" => true,
+        _ => return None,
+    };
+    let mut index = 1;
+    if words
+        .get(index)
+        .is_some_and(|word| matches!(*word, "work" | "transaction"))
+    {
+        index += 1;
+    }
+    if words.get(index) != Some(&"and") {
+        return None;
+    }
+    index += 1;
+    let chain = if words.get(index) == Some(&"no") {
+        index += 1;
+        false
+    } else {
+        true
+    };
+    if words.get(index) != Some(&"chain") || index + 1 != words.len() {
+        return None;
+    }
+    Some((rollback, chain))
+}
+
 fn is_set_transaction(sql: &str) -> bool {
     sql.trim_start()
         .to_ascii_lowercase()
@@ -575,7 +608,7 @@ fn is_transaction_commit(sql: &str) -> bool {
             .to_ascii_lowercase()
             .as_str(),
         "commit" | "commit work" | "commit transaction" | "end" | "end work" | "end transaction"
-    )
+    ) || parse_transaction_chain(sql).is_some_and(|(rollback, _)| !rollback)
 }
 
 fn is_transaction_rollback(sql: &str) -> bool {
@@ -591,7 +624,7 @@ fn is_transaction_rollback(sql: &str) -> bool {
             | "abort"
             | "abort work"
             | "abort transaction"
-    )
+    ) || parse_transaction_chain(sql).is_some_and(|(rollback, _)| rollback)
 }
 
 fn is_outer_transaction_boundary(sql: &str) -> bool {
@@ -1426,9 +1459,17 @@ impl Session {
             });
         }
         if statements.len() == 1 {
+            let aborted_commit = is_transaction_commit(statements[0]) && self.failed;
             return match self.execute(data_dir, sql) {
                 Ok(result) => Ok(SimpleQueryMessageResult {
-                    completed: vec![(statements[0].to_owned(), result)],
+                    completed: vec![(
+                        if aborted_commit {
+                            "ROLLBACK".to_owned()
+                        } else {
+                            statements[0].to_owned()
+                        },
+                        result,
+                    )],
                     error: None,
                 }),
                 Err(error) => Ok(SimpleQueryMessageResult {
@@ -1481,6 +1522,7 @@ impl Session {
             }
 
             if is_transaction_commit(statement) || is_transaction_rollback(statement) {
+                let aborted_commit = is_transaction_commit(statement) && self.failed;
                 let result = match self.execute(data_dir, statement) {
                     Ok(result) => result,
                     Err(error) => {
@@ -1496,7 +1538,14 @@ impl Session {
                 if implicit_block {
                     implicit_block = false;
                 }
-                completed.push((statement.to_owned(), result));
+                completed.push((
+                    if aborted_commit {
+                        "ROLLBACK".to_owned()
+                    } else {
+                        statement.to_owned()
+                    },
+                    result,
+                ));
                 continue;
             }
 
@@ -1551,7 +1600,43 @@ impl Session {
         if statements.is_empty() {
             return Ok(empty_result());
         }
-        if self.transaction_root.is_none() && is_transaction_batch(&statements) {
+        if statements.len() == 1
+            && parse_transaction_chain(statements[0]).is_some_and(|(_, chain)| chain)
+        {
+            if self.transaction_root.is_none() {
+                return Err(Error::with_sqlstate(
+                    "25P01",
+                    "and-chain transaction boundary requires an active transaction",
+                ));
+            }
+            let (rollback, _) = parse_transaction_chain(statements[0]).unwrap();
+            let isolation = match self.isolation {
+                TransactionIsolation::ReadCommitted => "READ COMMITTED",
+                TransactionIsolation::RepeatableRead => "REPEATABLE READ",
+                TransactionIsolation::Serializable => "SERIALIZABLE",
+            };
+            let access = if self.read_only {
+                "READ ONLY"
+            } else {
+                "READ WRITE"
+            };
+            let deferrable = if self.deferrable {
+                "DEFERRABLE"
+            } else {
+                "NOT DEFERRABLE"
+            };
+            self.execute(data_dir, if rollback { "ROLLBACK" } else { "COMMIT" })?;
+            self.execute(
+                data_dir,
+                &format!("BEGIN ISOLATION LEVEL {isolation} {access} {deferrable}"),
+            )?;
+            return Ok(empty_result());
+        }
+        if self.transaction_root.is_none()
+            && is_transaction_batch(&statements)
+            && !parse_transaction_chain(statements[statements.len() - 1])
+                .is_some_and(|(_, chain)| chain)
+        {
             return execute_transaction_batch(data_dir, &statements);
         }
         if self.transaction_root.is_none()
@@ -1804,9 +1889,7 @@ impl Session {
         if statements.len() == 1 && is_transaction_commit(statements[0]) {
             if self.failed {
                 self.discard_transaction()?;
-                return Err(Error::new(
-                    "current transaction is aborted and was rolled back",
-                ));
+                return Ok(empty_result());
             }
             if !self.dirty {
                 if let Some(id) = self.serializable_transaction_id {
@@ -6871,28 +6954,18 @@ fn is_insert(sql: &str) -> bool {
 }
 
 fn is_transaction_control(sql: &str) -> bool {
-    matches!(
-        sql.trim()
-            .trim_end_matches(';')
-            .to_ascii_lowercase()
-            .as_str(),
-        "begin"
-            | "begin work"
-            | "begin transaction"
-            | "start transaction"
-            | "commit"
-            | "commit work"
-            | "commit transaction"
-            | "end"
-            | "end work"
-            | "end transaction"
-            | "rollback"
-            | "rollback work"
-            | "rollback transaction"
-            | "abort"
-            | "abort work"
-            | "abort transaction"
-    ) || parse_savepoint_command(sql).ok().flatten().is_some()
+    is_transaction_begin(sql)
+        || is_transaction_commit(sql)
+        || is_transaction_rollback(sql)
+        || matches!(
+            sql.trim()
+                .trim_end_matches(';')
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "abort" | "abort work" | "abort transaction"
+        )
+        || parse_savepoint_command(sql).ok().flatten().is_some()
         || is_set_transaction(sql)
         || is_set_session_characteristics(sql)
         || is_set_constraints(sql)
@@ -8007,7 +8080,7 @@ mod tests {
             )
             .is_err());
         assert_eq!(transaction.status(), b'E');
-        assert!(transaction.execute(&root, "COMMIT").is_err());
+        transaction.execute(&root, "COMMIT").unwrap();
         assert_eq!(transaction.status(), b'I');
         assert_eq!(open_table(&root, "children").unwrap().row_count(), 2);
 
@@ -9084,7 +9157,7 @@ mod tests {
             .is_err());
         assert_eq!(session.status(), b'E');
         assert!(session.execute(&root, "SELECT * FROM posts").is_err());
-        assert!(session.execute(&root, "COMMIT").is_err());
+        session.execute(&root, "COMMIT").unwrap();
         assert_eq!(session.status(), b'I');
         assert_eq!(open_table(&root, "posts").unwrap().row_count(), 1);
 
@@ -9357,6 +9430,46 @@ mod tests {
         execute(&root, "INSERT INTO snapshot_switch_rows VALUES (4)").unwrap();
         assert_eq!(count(&mut reader), vec![vec![Scalar::Long(3)]]);
         reader.execute(&root, "COMMIT").unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn commit_and_rollback_chain_reopen_with_current_transaction_modes() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE chained_rows (id bigint)").unwrap();
+        let mut session = Session::new();
+        session
+            .execute(
+                &root,
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE NOT DEFERRABLE",
+            )
+            .unwrap();
+        session
+            .execute(&root, "INSERT INTO chained_rows VALUES (1)")
+            .unwrap();
+        session.execute(&root, "COMMIT AND CHAIN").unwrap();
+        assert_eq!(session.status(), b'T');
+        assert!(matches!(
+            session.isolation,
+            TransactionIsolation::RepeatableRead
+        ));
+        assert!(!session.read_only);
+        assert!(!session.deferrable);
+        session
+            .execute(&root, "INSERT INTO chained_rows VALUES (2)")
+            .unwrap();
+        session.execute(&root, "ROLLBACK WORK AND CHAIN").unwrap();
+        assert_eq!(session.status(), b'T');
+        assert!(matches!(
+            session.isolation,
+            TransactionIsolation::RepeatableRead
+        ));
+        assert_eq!(open_table(&root, "chained_rows").unwrap().row_count(), 1);
+        session.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(session.status(), b'I');
+        session.execute(&root, "BEGIN").unwrap();
+        session.execute(&root, "COMMIT WORK AND NO CHAIN").unwrap();
+        assert_eq!(session.status(), b'I');
         fs::remove_dir_all(root).unwrap();
     }
 
