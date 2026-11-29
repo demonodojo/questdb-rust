@@ -882,8 +882,7 @@ fn execute_select(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
 
 fn serializable_filter_point_keys(
     filter: &Filter,
-    primary_key: &str,
-    primary_key_tag: i32,
+    primary_keys: &[(String, i32)],
 ) -> Option<HashSet<SerializableRowKey>> {
     fn key(value: &Scalar, tag: i32) -> CascadeValueKey {
         match (tag, value) {
@@ -896,65 +895,103 @@ fn serializable_filter_point_keys(
         }
     }
 
-    fn collect(
-        filter: &Filter,
-        primary_key: &str,
-        primary_key_tag: i32,
-    ) -> Option<HashSet<CascadeValueKey>> {
+    type Constraints = HashMap<usize, HashSet<CascadeValueKey>>;
+
+    fn full_points(constraints: Constraints, width: usize) -> Option<HashSet<SerializableRowKey>> {
+        if (0..width).any(|index| !constraints.contains_key(&index)) {
+            return None;
+        }
+        let mut points = HashSet::from([Vec::new()]);
+        for index in 0..width {
+            let values = constraints.get(&index)?;
+            if values.is_empty() {
+                return Some(HashSet::new());
+            }
+            let capacity = points.len().checked_mul(values.len())?;
+            if capacity > 4096 {
+                return None;
+            }
+            let mut expanded = HashSet::with_capacity(capacity);
+            for point in &points {
+                for value in values {
+                    let mut point = point.clone();
+                    point.push(value.clone());
+                    expanded.insert(point);
+                }
+            }
+            points = expanded;
+        }
+        Some(points)
+    }
+
+    fn merge_and(mut left: Constraints, right: Constraints) -> Constraints {
+        for (index, right_values) in right {
+            left.entry(index)
+                .and_modify(|left_values| {
+                    *left_values = left_values.intersection(&right_values).cloned().collect();
+                })
+                .or_insert(right_values);
+        }
+        left
+    }
+
+    fn collect(filter: &Filter, primary_keys: &[(String, i32)]) -> Option<Constraints> {
+        let column_index = |column: &str| {
+            let name = column.rsplit('.').next().unwrap_or(column);
+            primary_keys
+                .iter()
+                .position(|(primary_key, _)| name.eq_ignore_ascii_case(primary_key))
+        };
         match filter {
             Filter::Compare {
                 column,
                 op: CmpOp::Eq,
                 literal,
-            } if column
-                .rsplit('.')
-                .next()
-                .is_some_and(|name| name.eq_ignore_ascii_case(primary_key)) =>
-            {
-                Some(HashSet::from([key(literal, primary_key_tag)]))
+            } if column_index(column).is_some() => {
+                let index = column_index(column)?;
+                Some(HashMap::from([(
+                    index,
+                    HashSet::from([key(literal, primary_keys[index].1)]),
+                )]))
             }
             Filter::InList {
                 column,
                 items,
                 negated: false,
                 ..
-            } if column
-                .rsplit('.')
-                .next()
-                .is_some_and(|name| name.eq_ignore_ascii_case(primary_key)) =>
-            {
-                Some(
+            } if column_index(column).is_some() => {
+                let index = column_index(column)?;
+                Some(HashMap::from([(
+                    index,
                     items
                         .iter()
-                        .map(|item| key(item, primary_key_tag))
+                        .map(|item| key(item, primary_keys[index].1))
                         .collect(),
-                )
+                )]))
             }
             Filter::And(left, right) => {
-                match (
-                    collect(left, primary_key, primary_key_tag),
-                    collect(right, primary_key, primary_key_tag),
-                ) {
-                    (Some(left), Some(right)) => Some(left.intersection(&right).cloned().collect()),
+                match (collect(left, primary_keys), collect(right, primary_keys)) {
+                    (Some(left), Some(right)) => Some(merge_and(left, right)),
                     (Some(points), None) | (None, Some(points)) => Some(points),
                     (None, None) => None,
                 }
             }
             Filter::Or(left, right) => {
-                let mut left = collect(left, primary_key, primary_key_tag)?;
-                left.extend(collect(right, primary_key, primary_key_tag)?);
-                Some(left)
+                let left = full_points(collect(left, primary_keys)?, primary_keys.len())?;
+                let right = full_points(collect(right, primary_keys)?, primary_keys.len())?;
+                let mut points = HashMap::<usize, HashSet<CascadeValueKey>>::new();
+                for point in left.union(&right) {
+                    for (index, value) in point.iter().enumerate() {
+                        points.entry(index).or_default().insert(value.clone());
+                    }
+                }
+                Some(points)
             }
             _ => None,
         }
     }
 
-    Some(
-        collect(filter, primary_key, primary_key_tag)?
-            .into_iter()
-            .map(|key| vec![key])
-            .collect(),
-    )
+    full_points(collect(filter, primary_keys)?, primary_keys.len())
 }
 
 fn serializable_read_targets(
@@ -1007,15 +1044,20 @@ fn serializable_read_targets(
                     .enumerate()
                     .filter_map(|(index, option)| option.primary_key.then_some(index))
                     .collect::<Vec<_>>();
-                if primary_keys.len() != 1 {
+                if primary_keys.is_empty() {
                     return None;
                 }
+                let primary_keys = primary_keys
+                    .iter()
+                    .map(|index| {
+                        (
+                            table.meta.columns[*index].name.clone(),
+                            table.meta.columns[*index].tag,
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 let filter = query.filter.as_ref()?;
-                serializable_filter_point_keys(
-                    filter,
-                    &table.meta.columns[primary_keys[0]].name,
-                    table.meta.columns[primary_keys[0]].tag,
-                )
+                serializable_filter_point_keys(filter, &primary_keys)
             })
         } else {
             None
@@ -1053,9 +1095,9 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
             .enumerate()
             .filter_map(|(index, option)| option.primary_key.then_some(index))
             .collect::<Vec<_>>();
-        if primary_keys.len() != 1
+        if primary_keys.is_empty()
             || options.iter().enumerate().any(|(index, option)| {
-                option.unique && !option.primary_key && index != primary_keys[0]
+                option.unique && !option.primary_key && !primary_keys.contains(&index)
             })
             || mutation.predicate.trim().is_empty()
         {
@@ -1086,18 +1128,24 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
         if has_foreign_key {
             continue;
         }
-        let primary_key = &table.meta.columns[primary_keys[0]].name;
+        let primary_keys = primary_keys
+            .iter()
+            .map(|index| {
+                (
+                    table.meta.columns[*index].name.clone(),
+                    table.meta.columns[*index].tag,
+                )
+            })
+            .collect::<Vec<_>>();
         let query_sql = format!("SELECT * FROM {table_name} WHERE {}", mutation.predicate);
         let Ok(query) = parse_query(&query_sql) else {
             continue;
         };
-        if let Some(points) = query.filter.as_ref().and_then(|filter| {
-            serializable_filter_point_keys(
-                filter,
-                primary_key,
-                table.meta.columns[primary_keys[0]].tag,
-            )
-        }) {
+        if let Some(points) = query
+            .filter
+            .as_ref()
+            .and_then(|filter| serializable_filter_point_keys(filter, &primary_keys))
+        {
             targets
                 .entry(OsString::from(table_name))
                 .or_default()
@@ -1115,10 +1163,9 @@ fn serializable_row_state(data_dir: &Path, table_name: &str) -> Option<Serializa
         .enumerate()
         .filter_map(|(index, option)| option.primary_key.then_some(index))
         .collect::<Vec<_>>();
-    if primary_keys.len() != 1 {
+    if primary_keys.is_empty() {
         return None;
     }
-    let primary_key = primary_keys[0];
     let mut rows = HashMap::new();
     for row_index in 0..table.row_count() {
         let row = table
@@ -1126,7 +1173,10 @@ fn serializable_row_state(data_dir: &Path, table_name: &str) -> Option<Serializa
             .iter()
             .map(|column| column[row_index].clone())
             .collect::<Vec<_>>();
-        let key = vec![CascadeValueKey::from(&row[primary_key])];
+        let key = primary_keys
+            .iter()
+            .map(|index| CascadeValueKey::from(&row[*index]))
+            .collect();
         rows.insert(key, row);
     }
     Some(rows)
@@ -10041,6 +10091,64 @@ mod tests {
         assert_eq!(
             open_table(&root, "ssi_point_guard").unwrap().columns[1],
             vec![Scalar::Boolean(false)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_composite_primary_key_points_track_full_tuples() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_composite_rows (a bigint, b bigint, active boolean, CONSTRAINT ssi_composite_rows_pk PRIMARY KEY (a, b))",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_composite_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_composite_rows VALUES (1, 1, true), (1, 2, true)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO ssi_composite_guard VALUES (1, true)").unwrap();
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        second
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        first
+            .execute(
+                &root,
+                "SELECT a FROM ssi_composite_rows WHERE a = 1 AND b = 1",
+            )
+            .unwrap();
+        second
+            .execute(&root, "SELECT id FROM ssi_composite_guard WHERE id = 1")
+            .unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE ssi_composite_guard SET active = false WHERE id = 1",
+            )
+            .unwrap();
+        second
+            .execute(
+                &root,
+                "UPDATE ssi_composite_rows SET active = false WHERE a = 1 AND b = 2",
+            )
+            .unwrap();
+        first.execute(&root, "COMMIT").unwrap();
+        second.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "ssi_composite_rows").unwrap().columns[2],
+            vec![Scalar::Boolean(true), Scalar::Boolean(false)]
         );
         fs::remove_dir_all(root).unwrap();
     }

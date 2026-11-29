@@ -2439,3 +2439,10 @@ Verificación: `cargo test -p qdb-server commit_and_rollback_chain_reopen_with_c
 Las lecturas con igualdad o `IN` sobre una clave primaria de una sola columna registran las claves consultadas, incluidas las claves ausentes. UPDATE/DELETE con esos predicados hacen lo mismo; INSERT/UPDATE/DELETE comparan las filas nativas antes y después para registrar las claves escritas. Las tablas con claves compuestas, rangos, restricciones únicas adicionales o relaciones FK conservan dependencias más amplias. `serializable_primary_key_points_avoid_false_table_level_cycles` confirma que transacciones que leen/escriben claves distintas pueden confirmar pese a compartir tablas; las pruebas previas siguen comprobando write skew y validación FK.
 
 Verificación: `cargo test -p qdb-server serializable_` (5 pruebas), `tools/check.sh` (73 tests de servidor, 422 SQL, 19 storage y crates restantes; Clippy incluido), formato y diff-check. Esto reduce falsos conflictos, pero aún no implementa SSI completo: faltan rangos/predicados, claves compuestas, efectos de índices/constraints más amplios y paridad de SQLSTATE.
+
+
+## 2026-11-29 — puntos para claves primarias compuestas en SERIALIZABLE
+
+El seguimiento de puntos ahora también forma la tupla completa de claves primarias compuestas. Las conjunciones con igualdad/`IN` en cada componente se identifican para SELECT y UPDATE/DELETE; cambios de fila usan las mismas tuplas al confirmar. Si falta un componente, una expansión supera 4096 combinaciones o el acceso toca FK/restricciones únicas adicionales, la dependencia sigue siendo amplia. `serializable_composite_primary_key_points_track_full_tuples` demuestra que claves compuestas distintas evitan el falso ciclo sin perder la detección de dependencias entre tablas.
+
+Verificación focalizada: `cargo test -p qdb-server serializable_` (6 pruebas). Siguiente: predicados de rango sobre PK, incluyendo límites abiertos/cerrados y filas insertadas en el rango.
