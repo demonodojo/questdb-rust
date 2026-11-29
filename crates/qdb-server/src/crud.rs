@@ -828,6 +828,64 @@ fn serializable_read_targets(sql: &str) -> (HashSet<OsString>, bool) {
     (reads, reads_all)
 }
 
+fn serializable_constraint_read_targets(
+    data_dir: &Path,
+    sql: &str,
+) -> Result<(HashSet<OsString>, bool), Error> {
+    let mut touched = HashSet::new();
+    for statement in split_statements(sql)? {
+        let statement = statement.trim();
+        if statement
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("insert"))
+        {
+            touched.insert(parse_insert(statement)?.table_name.to_ascii_lowercase());
+        } else if statement
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("update"))
+            || statement
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("delete"))
+        {
+            touched.insert(parse_mutation(statement)?.table_name);
+        } else if is_transactional_write(statement) {
+            // Unknown writes may consult arbitrary catalog or constraint state.
+            return Ok((HashSet::new(), true));
+        }
+    }
+    if touched.is_empty() {
+        return Ok((HashSet::new(), false));
+    }
+
+    // DML evaluates its target rows and immediate PK/UNIQUE constraints. FK
+    // validation also reads the referenced table, while parent mutations read
+    // dependent child tables to prevent orphaning. Track both endpoints of
+    // every FK incident to a table this statement changes.
+    let mut reads = touched
+        .iter()
+        .cloned()
+        .map(OsString::from)
+        .collect::<HashSet<_>>();
+    for table_name in native_constraint_table_names(data_dir)? {
+        let table = open_table(data_dir, &table_name)?;
+        for option in load_schema_options(data_dir, &table_name, &table)? {
+            let Some(reference) = option.reference else {
+                continue;
+            };
+            let Some((parent, _)) = reference.split_once('.') else {
+                continue;
+            };
+            let parent = parent.to_ascii_lowercase();
+            let child = table_name.to_ascii_lowercase();
+            if touched.contains(&child) || touched.contains(&parent) {
+                reads.insert(OsString::from(child));
+                reads.insert(OsString::from(parent));
+            }
+        }
+    }
+    Ok((reads, false))
+}
+
 fn select_one_from_position(sql: &str) -> Option<usize> {
     sql.get(..6)
         .filter(|prefix| prefix.eq_ignore_ascii_case("select"))?;
@@ -1790,17 +1848,19 @@ impl Session {
                 self.failed = true;
                 return Err(error);
             }
-            if let Err(error) =
-                validate_database_constraints(self.transaction_root.as_ref().unwrap(), None)
-            {
-                self.discard_transaction()?;
-                drop(database_guard);
-                drop(guard);
-                return Err(error);
-            }
             if let Err(error) = reset_constraint_modes(self.transaction_root.as_ref().unwrap()) {
                 self.failed = true;
                 return Err(error);
+            }
+            if self.serializable_transaction_id.is_none() {
+                if let Err(error) =
+                    validate_database_constraints(self.transaction_root.as_ref().unwrap(), None)
+                {
+                    self.discard_transaction()?;
+                    drop(database_guard);
+                    drop(guard);
+                    return Err(error);
+                }
             }
             let current_entries = match native_database_fingerprints(data_dir) {
                 Ok(entries) => entries,
@@ -1842,6 +1902,14 @@ impl Session {
                             "could not serialize access due to read/write dependencies among transactions",
                         ));
                     }
+                    if let Err(error) =
+                        validate_database_constraints(self.transaction_root.as_ref().unwrap(), None)
+                    {
+                        self.discard_transaction()?;
+                        drop(database_guard);
+                        drop(guard);
+                        return Err(error);
+                    }
                     serializable_finish_commit(id, local_changes.clone());
                     self.serializable_transaction_id = None;
                 }
@@ -1859,6 +1927,16 @@ impl Session {
                         "40001",
                         "could not serialize access due to read/write dependencies among transactions",
                     ));
+                }
+            }
+            if self.serializable_transaction_id.is_some() {
+                if let Err(error) =
+                    validate_database_constraints(self.transaction_root.as_ref().unwrap(), None)
+                {
+                    self.discard_transaction()?;
+                    drop(database_guard);
+                    drop(guard);
+                    return Err(error);
                 }
             }
             let root = self.transaction_root.take().unwrap();
@@ -2172,6 +2250,15 @@ impl Session {
                     let (reads, reads_all) = serializable_read_targets(sql);
                     self.serializable_reads.extend(reads);
                     self.serializable_reads_all |= reads_all;
+                    if is_transactional_write(sql) {
+                        match serializable_constraint_read_targets(&root, sql) {
+                            Ok((reads, reads_all)) => {
+                                self.serializable_reads.extend(reads);
+                                self.serializable_reads_all |= reads_all;
+                            }
+                            Err(_) => self.serializable_reads_all = true,
+                        }
+                    }
                     serializable_set_reads(
                         id,
                         &self.serializable_reads,
@@ -9319,6 +9406,39 @@ mod tests {
             open_table(&root, "ssi_right").unwrap().columns[1],
             vec![Scalar::Boolean(true)]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_foreign_key_checks_track_implicit_reads() {
+        let root = data_dir();
+        execute(
+            &root,
+            "BEGIN; CREATE TABLE ssi_fk_parent (id bigint PRIMARY KEY); CREATE TABLE ssi_fk_child (id bigint PRIMARY KEY, parent_id bigint, CONSTRAINT ssi_fk_child_parent_fk FOREIGN KEY (parent_id) REFERENCES ssi_fk_parent(id)); INSERT INTO ssi_fk_parent VALUES (1); COMMIT",
+        )
+        .unwrap();
+
+        let mut insert_child = Session::new();
+        let mut delete_parent = Session::new();
+        insert_child
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        delete_parent
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        insert_child
+            .execute(&root, "INSERT INTO ssi_fk_child VALUES (1, 1)")
+            .unwrap();
+        delete_parent
+            .execute(&root, "DELETE FROM ssi_fk_parent WHERE id = 1")
+            .unwrap();
+
+        insert_child.execute(&root, "COMMIT").unwrap();
+        let error = delete_parent.execute(&root, "COMMIT").unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("40001"));
+        assert_eq!(delete_parent.status(), b'I');
+        assert_eq!(open_table(&root, "ssi_fk_parent").unwrap().row_count(), 1);
+        assert_eq!(open_table(&root, "ssi_fk_child").unwrap().row_count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

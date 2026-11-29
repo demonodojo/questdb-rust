@@ -2411,3 +2411,10 @@ Se sustituye el rechazo de cualquier cambio concurrente de la base por seguimien
 Este mecanismo es SSI aproximado con conflictos por relación, no paridad completa de PostgreSQL: no rastrea rangos/filtros por predicado ni todos los accesos internos del motor (por ejemplo, DML complejos/FK). Las escrituras simultáneas en una misma tabla siguen usando conflicto optimista de entrada y pueden abortar aunque las filas sean disjuntas.
 
 Verificación: `tools/check.sh` (69 tests del servidor, 422 SQL, 19 storage y crates restantes), `cargo fmt --all -- --check` y `git diff --check`. Próxima brecha: llevar las dependencias a nivel de predicado/fila y completar la semántica de SQLSTATE/error de las transacciones.
+
+
+## 2026-11-29 — lecturas implícitas de claves foráneas en SERIALIZABLE
+
+Las operaciones CRUD bajo SERIALIZABLE registran también el acceso a su tabla objetivo y a ambos extremos de las relaciones FK incidentes. Esto captura las lecturas usadas al validar PK/UNIQUE/FK y al comprobar filas dependientes antes de borrar o cambiar una clave padre. Si una escritura no se puede clasificar, se conserva la lectura global conservadora. `serializable_foreign_key_checks_track_implicit_reads` ejecuta en dos sesiones concurrentes una inserción de hijo y un borrado del padre; el commit que formaría el ciclo falla con SQLSTATE `40001`, y ambas tablas conservan un estado íntegro.
+
+Verificación: `cargo test -p qdb-server serializable_foreign_key_checks_track_implicit_reads`; `tools/check.sh` (70 tests de servidor, 422 SQL, 19 storage y crates restantes; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Pendiente: SSI de PostgreSQL por fila/rango/predicado, incluidos conflictos que no involucren FK, y paridad de errores/SQLSTATE. La granularidad actual por relación puede abortar transacciones serializables que PostgreSQL permitiría confirmar.
