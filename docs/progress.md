@@ -2488,3 +2488,5 @@ Verificación focalizada: `cargo test -p qdb-server initially_deferred_unique_co
 Los controles inválidos ahora identifican la clase PostgreSQL: SAVEPOINT/SET TRANSACTION fuera de bloque `25P01`, SET TRANSACTION después de empezar a ejecutar `25001` y escritura dentro de READ ONLY `25006`. `transaction_control_errors_use_postgresql_sqlstates` comprueba cada caso y que los bloques fallidos se recuperen con ROLLBACK.
 
 Verificación focalizada: `cargo test -p qdb-server transaction_control_errors_use_postgresql_sqlstates`. Falta aún paridad en el resto de códigos/mensajes y en la semántica concurrente completa de PostgreSQL.
+
+La misma regresión se amplió para cubrir `SET CONSTRAINTS ... IMMEDIATE`: una FK diferida inválida devuelve `23503`, deja la sesión abortada y el siguiente SELECT devuelve `25P02` hasta ROLLBACK. `tools/check.sh` vuelve a pasar (80 tests de servidor, 422 SQL, 19 storage y crates restantes); formato y diff-check también.

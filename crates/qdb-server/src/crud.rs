@@ -9163,8 +9163,13 @@ mod tests {
         assert!(timing_options[1].reference_deferred);
         let immediate =
             transaction.execute(&root, "SET CONSTRAINTS timing_children_parent_fk IMMEDIATE");
-        assert!(immediate.is_err(), "{immediate:?}");
+        let immediate_error = immediate.unwrap_err();
+        assert_eq!(immediate_error.sqlstate.as_deref(), Some("23503"));
         assert_eq!(transaction.status(), b'E');
+        let aborted = transaction
+            .execute(&root, "SELECT id FROM timing_children")
+            .unwrap_err();
+        assert_eq!(aborted.sqlstate.as_deref(), Some("25P02"));
         transaction.execute(&root, "ROLLBACK").unwrap();
         assert_eq!(open_table(&root, "timing_children").unwrap().row_count(), 1);
         transaction.execute(&root, "BEGIN").unwrap();
