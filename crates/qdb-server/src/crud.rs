@@ -373,7 +373,7 @@ fn serializable_abort(id: u64) {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Eq, PartialEq)]
 struct SchemaOptions {
     default_expr: Option<String>,
     not_null: bool,
@@ -1333,6 +1333,100 @@ fn serializable_row_state(data_dir: &Path, table_name: &str) -> Option<Serializa
     Some(rows)
 }
 
+fn table_rows(table: &Table) -> Vec<Vec<Scalar>> {
+    (0..table.row_count())
+        .map(|row_index| {
+            table
+                .columns
+                .iter()
+                .map(|column| column[row_index].clone())
+                .collect()
+        })
+        .collect()
+}
+
+fn merge_concurrent_primary_key_rows(
+    transaction_root: &Path,
+    data_dir: &Path,
+    table_name: &str,
+    base_rows: &SerializableRowState,
+) -> Result<bool, Error> {
+    let staged = match open_table(transaction_root, table_name) {
+        Ok(table) => table,
+        Err(_) => return Ok(false),
+    };
+    let committed = match open_table(data_dir, table_name) {
+        Ok(table) => table,
+        Err(_) => return Ok(false),
+    };
+    if staged.meta != committed.meta
+        || staged.meta.partition_by != qdb_types::PARTITION_BY_NONE
+        || staged.meta.wal_enabled
+        || staged.meta.timestamp_index != -1
+    {
+        return Ok(false);
+    }
+    let staged_options = load_schema_options(transaction_root, table_name, &staged)?;
+    let committed_options = load_schema_options(data_dir, table_name, &committed)?;
+    if staged_options != committed_options {
+        return Ok(false);
+    }
+    let Some(staged_rows) = serializable_row_state(transaction_root, table_name) else {
+        return Ok(false);
+    };
+    let Some(committed_rows) = serializable_row_state(data_dir, table_name) else {
+        return Ok(false);
+    };
+    let changed_keys = base_rows
+        .keys()
+        .chain(staged_rows.keys())
+        .filter(|key| base_rows.get(*key) != staged_rows.get(*key))
+        .cloned()
+        .collect::<HashSet<_>>();
+    if changed_keys
+        .iter()
+        .any(|key| base_rows.get(key) != committed_rows.get(key))
+    {
+        return Ok(false);
+    }
+
+    let staged_order = table_rows(&staged);
+    let committed_order = table_rows(&committed);
+    let primary_keys = staged_options
+        .iter()
+        .enumerate()
+        .filter_map(|(index, option)| option.primary_key.then_some(index))
+        .collect::<Vec<_>>();
+    let row_key = |row: &[Scalar]| {
+        primary_keys
+            .iter()
+            .map(|index| CascadeValueKey::from(&row[*index]))
+            .collect::<SerializableRowKey>()
+    };
+    let staged_order = staged_order
+        .into_iter()
+        .map(|row| (row_key(&row), row))
+        .collect::<Vec<_>>();
+    let mut merged = Vec::with_capacity(committed.row_count() + staged.row_count());
+    for row in committed_order {
+        let key = row_key(&row);
+        if changed_keys.contains(&key) {
+            if let Some(updated) = staged_rows.get(&key) {
+                merged.push(updated.clone());
+            }
+        } else {
+            merged.push(row);
+        }
+    }
+    for (key, row) in staged_order {
+        if changed_keys.contains(&key) && !base_rows.contains_key(&key) {
+            merged.push(row);
+        }
+    }
+    replace_table_rows(transaction_root, table_name, &merged)?;
+    Ok(true)
+}
+
 fn serializable_write_candidates(sql: &str) -> HashSet<OsString> {
     let mut candidates = HashSet::new();
     let Ok(statements) = split_statements(sql) else {
@@ -1725,6 +1819,7 @@ fn merge_read_committed_snapshot(
     transaction_root: &Path,
     data_dir: &Path,
     base_entries: &mut HashMap<OsString, u64>,
+    base_row_states: &mut HashMap<OsString, SerializableRowState>,
 ) -> Result<(), Error> {
     let committed_entries = native_database_fingerprints(data_dir)?;
     let staged_db = transaction_root.join("db");
@@ -1752,7 +1847,47 @@ fn merge_read_committed_snapshot(
         )));
     }
 
+    let mut merged_concurrent_tables = HashSet::new();
     for name in &local_changes {
+        if committed_entries.get(name) != base_entries.get(name) {
+            let Some(base_rows) = base_row_states.get(name) else {
+                let _ = fs::remove_dir_all(&refresh);
+                return Err(Error::with_sqlstate(
+                    "40001",
+                    "could not serialize transaction because the database changed concurrently",
+                ));
+            };
+            let table_name = name.to_string_lossy();
+            match merge_concurrent_primary_key_rows(
+                transaction_root,
+                data_dir,
+                &table_name,
+                base_rows,
+            ) {
+                Ok(true) => {
+                    let Some(current_rows) = serializable_row_state(data_dir, &table_name) else {
+                        let _ = fs::remove_dir_all(&refresh);
+                        return Err(Error::with_sqlstate(
+                            "40001",
+                            "could not serialize transaction because the table schema changed concurrently",
+                        ));
+                    };
+                    base_row_states.insert(name.clone(), current_rows);
+                    merged_concurrent_tables.insert(name.clone());
+                }
+                Ok(false) => {
+                    let _ = fs::remove_dir_all(&refresh);
+                    return Err(Error::with_sqlstate(
+                        "40001",
+                        "could not serialize transaction because the database changed concurrently",
+                    ));
+                }
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&refresh);
+                    return Err(error);
+                }
+            }
+        }
         let source = staged_db.join(name);
         let destination = next_db.join(name);
         if destination.exists() {
@@ -1795,7 +1930,7 @@ fn merge_read_committed_snapshot(
         })?;
 
     for name in committed_entries.keys() {
-        if !local_changes.contains(name) {
+        if !local_changes.contains(name) || merged_concurrent_tables.contains(name) {
             base_entries.insert(name.clone(), committed_entries[name]);
         }
     }
@@ -1930,6 +2065,7 @@ pub struct Session {
     serializable_reads_all: bool,
     serializable_write_tables: HashSet<OsString>,
     serializable_write_rows: SerializableRowSets,
+    transaction_base_row_states: HashMap<OsString, SerializableRowState>,
     default_transaction: TransactionDefaults,
     pending_default_transaction: Option<TransactionDefaults>,
     transaction_started: bool,
@@ -1948,6 +2084,7 @@ struct Savepoint {
     serializable_reads_all: bool,
     serializable_write_tables: HashSet<OsString>,
     serializable_write_rows: SerializableRowSets,
+    transaction_base_row_states: HashMap<OsString, SerializableRowState>,
 }
 
 impl Session {
@@ -1969,6 +2106,7 @@ impl Session {
             serializable_reads_all: false,
             serializable_write_tables: HashSet::new(),
             serializable_write_rows: HashMap::new(),
+            transaction_base_row_states: HashMap::new(),
             default_transaction: TransactionDefaults {
                 isolation: TransactionIsolation::ReadCommitted,
                 read_only: false,
@@ -2328,6 +2466,7 @@ impl Session {
             self.serializable_reads_all = false;
             self.serializable_write_tables.clear();
             self.serializable_write_rows.clear();
+            self.transaction_base_row_states.clear();
             self.pending_default_transaction = None;
             self.transaction_started = false;
             self.dirty = false;
@@ -2483,9 +2622,12 @@ impl Session {
                 return Err(error);
             }
             let root = self.transaction_root.as_ref().unwrap();
-            if let Err(error) =
-                merge_read_committed_snapshot(root, data_dir, self.base_entries.as_mut().unwrap())
-            {
+            if let Err(error) = merge_read_committed_snapshot(
+                root,
+                data_dir,
+                self.base_entries.as_mut().unwrap(),
+                &mut self.transaction_base_row_states,
+            ) {
                 self.failed = true;
                 return Err(error);
             }
@@ -2520,10 +2662,36 @@ impl Session {
                 };
             let base_entries = self.base_entries.as_ref().unwrap();
             let local_changes = changed_database_entries(&staged_entries, base_entries);
-            if local_changes
+            let concurrent_local_changes = local_changes
                 .iter()
-                .any(|name| current_entries.get(name) != base_entries.get(name))
-            {
+                .filter(|name| current_entries.get(*name) != base_entries.get(*name))
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut merge_conflict = false;
+            for name in &concurrent_local_changes {
+                let Some(base_rows) = self.transaction_base_row_states.get(name) else {
+                    merge_conflict = true;
+                    break;
+                };
+                let table_name = name.to_string_lossy();
+                match merge_concurrent_primary_key_rows(
+                    self.transaction_root.as_ref().unwrap(),
+                    data_dir,
+                    &table_name,
+                    base_rows,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        merge_conflict = true;
+                        break;
+                    }
+                    Err(error) => {
+                        self.failed = true;
+                        return Err(error);
+                    }
+                }
+            }
+            if merge_conflict {
                 self.discard_transaction()?;
                 drop(database_guard);
                 drop(guard);
@@ -2531,6 +2699,16 @@ impl Session {
                     "40001",
                     "could not serialize transaction because the database changed concurrently",
                 ));
+            }
+            if !concurrent_local_changes.is_empty() {
+                if let Err(error) =
+                    validate_database_constraints(self.transaction_root.as_ref().unwrap(), None)
+                {
+                    self.discard_transaction()?;
+                    drop(database_guard);
+                    drop(guard);
+                    return Err(error);
+                }
             }
             let serializable_writes = serializable_broad_writes(
                 &local_changes,
@@ -2615,6 +2793,7 @@ impl Session {
             drop(database_guard);
             drop(guard);
             self.base_entries = None;
+            self.transaction_base_row_states.clear();
             self.failed = false;
             self.savepoints.clear();
             if result.is_ok() {
@@ -2754,6 +2933,8 @@ impl Session {
                     let saved_write_tables =
                         self.savepoints[index].serializable_write_tables.clone();
                     let saved_write_rows = self.savepoints[index].serializable_write_rows.clone();
+                    let saved_base_row_states =
+                        self.savepoints[index].transaction_base_row_states.clone();
                     if let Err(error) =
                         restore_savepoint_snapshot(&root, &self.savepoints[index].snapshot)
                     {
@@ -2766,6 +2947,7 @@ impl Session {
                     self.serializable_reads_all = saved_reads_all;
                     self.serializable_write_tables = saved_write_tables;
                     self.serializable_write_rows = saved_write_rows;
+                    self.transaction_base_row_states = saved_base_row_states;
                     if let Some(id) = self.serializable_transaction_id {
                         serializable_set_reads(
                             id,
@@ -2793,6 +2975,7 @@ impl Session {
                             &root,
                             data_dir,
                             self.base_entries.as_mut().unwrap(),
+                            &mut self.transaction_base_row_states,
                         )
                     } else {
                         Ok(())
@@ -2836,6 +3019,7 @@ impl Session {
                         serializable_reads_all: self.serializable_reads_all,
                         serializable_write_tables: self.serializable_write_tables.clone(),
                         serializable_write_rows: self.serializable_write_rows.clone(),
+                        transaction_base_row_states: self.transaction_base_row_states.clone(),
                     });
                     return Ok(empty_result());
                 }
@@ -2905,8 +3089,12 @@ impl Session {
                     return Err(error);
                 }
             };
-            let refresh =
-                merge_read_committed_snapshot(&root, data_dir, self.base_entries.as_mut().unwrap());
+            let refresh = merge_read_committed_snapshot(
+                &root,
+                data_dir,
+                self.base_entries.as_mut().unwrap(),
+                &mut self.transaction_base_row_states,
+            );
             if let Err(error) = refresh {
                 self.failed = true;
                 return Err(error);
@@ -2918,18 +3106,22 @@ impl Session {
                 "cannot execute write in a read-only transaction",
             ));
         }
-        let serializable_before_rows =
-            if self.serializable_transaction_id.is_some() && is_transactional_write(sql) {
-                serializable_write_candidates(sql)
-                    .into_iter()
-                    .filter_map(|table| {
-                        let name = table.to_string_lossy().into_owned();
-                        serializable_row_state(&root, &name).map(|rows| (table, rows))
-                    })
-                    .collect::<HashMap<OsString, SerializableRowState>>()
-            } else {
-                HashMap::new()
-            };
+        let serializable_before_rows = if is_transactional_write(sql) {
+            serializable_write_candidates(sql)
+                .into_iter()
+                .filter_map(|table| {
+                    let name = table.to_string_lossy().into_owned();
+                    serializable_row_state(&root, &name).map(|rows| (table, rows))
+                })
+                .collect::<HashMap<OsString, SerializableRowState>>()
+        } else {
+            HashMap::new()
+        };
+        for (table, rows) in &serializable_before_rows {
+            self.transaction_base_row_states
+                .entry(table.clone())
+                .or_insert_with(|| rows.clone());
+        }
         match execute_unlocked(&root, sql) {
             Ok(result) => {
                 self.transaction_started = true;
@@ -3006,6 +3198,7 @@ impl Session {
                     &root,
                     data_dir,
                     self.base_entries.as_mut().unwrap(),
+                    &mut self.transaction_base_row_states,
                 ) {
                     self.failed = true;
                     return Err(error);
@@ -3127,6 +3320,7 @@ impl Session {
         self.serializable_reads_all = false;
         self.serializable_write_tables.clear();
         self.serializable_write_rows.clear();
+        self.transaction_base_row_states.clear();
         self.stage_lock.take();
         self.base_entries = None;
         self.dirty = false;
@@ -9865,7 +10059,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_transaction_commit_detects_snapshot_conflict_without_lost_updates() {
+    fn read_committed_merges_concurrent_disjoint_inserts_without_lost_updates() {
         let root = data_dir();
         execute(
             &root,
@@ -9888,11 +10082,10 @@ mod tests {
             .execute(&root, "INSERT INTO concurrent_rows VALUES (2)")
             .unwrap();
         first.execute(&root, "COMMIT").unwrap();
-        assert!(second.execute(&root, "COMMIT").is_err());
-        assert_eq!(second.status(), b'I');
+        second.execute(&root, "COMMIT").unwrap();
         assert_eq!(
             open_table(&root, "concurrent_rows").unwrap().columns[0],
-            vec![Scalar::Long(1)]
+            vec![Scalar::Long(1), Scalar::Long(2)]
         );
 
         let mut read_committed = Session::new();
@@ -9902,30 +10095,30 @@ mod tests {
                 .execute(&root, "SELECT count(*) FROM concurrent_rows")
                 .unwrap()
                 .rows,
-            vec![vec![Scalar::Long(1)]]
+            vec![vec![Scalar::Long(2)]]
         );
-        execute(&root, "INSERT INTO concurrent_rows VALUES (2)").unwrap();
+        execute(&root, "INSERT INTO concurrent_rows VALUES (3)").unwrap();
         assert_eq!(
             read_committed
                 .execute(&root, "SELECT count(*) FROM concurrent_rows")
                 .unwrap()
                 .rows,
-            vec![vec![Scalar::Long(2)]]
+            vec![vec![Scalar::Long(3)]]
         );
         read_committed.execute(&root, "COMMIT").unwrap();
 
         let mut writer_after_begin = Session::new();
         writer_after_begin.execute(&root, "BEGIN").unwrap();
-        execute(&root, "INSERT INTO concurrent_rows VALUES (3)").unwrap();
+        execute(&root, "INSERT INTO concurrent_rows VALUES (4)").unwrap();
         writer_after_begin
-            .execute(&root, "INSERT INTO concurrent_rows VALUES (4)")
+            .execute(&root, "INSERT INTO concurrent_rows VALUES (5)")
             .unwrap();
         writer_after_begin.execute(&root, "COMMIT").unwrap();
 
         let mut writes_first_table = Session::new();
         writes_first_table.execute(&root, "BEGIN").unwrap();
         writes_first_table
-            .execute(&root, "INSERT INTO concurrent_rows VALUES (5)")
+            .execute(&root, "INSERT INTO concurrent_rows VALUES (6)")
             .unwrap();
         execute(&root, "INSERT INTO independent_rows VALUES (10)").unwrap();
         assert_eq!(
@@ -9944,7 +10137,8 @@ mod tests {
                 Scalar::Long(2),
                 Scalar::Long(3),
                 Scalar::Long(4),
-                Scalar::Long(5)
+                Scalar::Long(5),
+                Scalar::Long(6)
             ]
         );
         assert_eq!(
@@ -10070,6 +10264,77 @@ mod tests {
         execute(&root, "INSERT INTO snapshot_switch_rows VALUES (4)").unwrap();
         assert_eq!(count(&mut reader), vec![vec![Scalar::Long(3)]]);
         reader.execute(&root, "COMMIT").unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeatable_read_merges_disjoint_row_updates_and_rejects_same_row_updates() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE repeatable_write_rows (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO repeatable_write_rows VALUES (1, 10), (2, 20)",
+        )
+        .unwrap();
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first
+            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        second
+            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE repeatable_write_rows SET value = 11 WHERE id = 1",
+            )
+            .unwrap();
+        second
+            .execute(
+                &root,
+                "UPDATE repeatable_write_rows SET value = 22 WHERE id = 2",
+            )
+            .unwrap();
+        first.execute(&root, "COMMIT").unwrap();
+        second.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "repeatable_write_rows").unwrap().columns[1],
+            vec![Scalar::Long(11), Scalar::Long(22)]
+        );
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first
+            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        second
+            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE repeatable_write_rows SET value = 12 WHERE id = 1",
+            )
+            .unwrap();
+        second
+            .execute(
+                &root,
+                "UPDATE repeatable_write_rows SET value = 13 WHERE id = 1",
+            )
+            .unwrap();
+        first.execute(&root, "COMMIT").unwrap();
+        let conflict = second.execute(&root, "COMMIT");
+        assert!(conflict.is_err(), "{conflict:?}");
+        assert_eq!(
+            open_table(&root, "repeatable_write_rows").unwrap().columns[1],
+            vec![Scalar::Long(12), Scalar::Long(22)]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
