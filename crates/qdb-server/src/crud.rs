@@ -1513,6 +1513,32 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
             .enumerate()
             .filter_map(|(index, option)| option.primary_key.then_some(index))
             .collect::<Vec<_>>();
+        let mut unique_constraints = HashMap::<String, Vec<usize>>::new();
+        for (index, option) in options.iter().enumerate() {
+            if option.unique
+                && ((option.primary_key && !option.primary_key_deferred)
+                    || (!option.primary_key && !option.unique_deferred))
+            {
+                let name = option
+                    .unique_name
+                    .clone()
+                    .or_else(|| option.primary_key_name.clone())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{}_{}_key",
+                            mutation.table_name, table.meta.columns[index].name
+                        )
+                    });
+                unique_constraints.entry(name).or_default().push(index);
+            }
+        }
+        let assignment_values = mutation
+            .assignments
+            .iter()
+            .filter_map(|(name, value)| {
+                table.column_index(name).map(|index| (index, value.clone()))
+            })
+            .collect::<HashMap<_, _>>();
         let mut table_targets = RowWriteTableTargets {
             primary_key_columns: primary_key_indexes
                 .iter()
@@ -1521,6 +1547,45 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
             rows: HashMap::new(),
         };
         for row in selected.rows {
+            for indexes in unique_constraints.values() {
+                let old_key = indexes
+                    .iter()
+                    .map(|index| {
+                        let value = &row[*index];
+                        (!value.is_null()).then(|| CascadeValueKey::from(value))
+                    })
+                    .collect::<Option<Vec<_>>>();
+                let new_key = (!mutation.delete)
+                    .then(|| {
+                        indexes
+                            .iter()
+                            .map(|index| {
+                                let value = if let Some(value) = assignment_values.get(index) {
+                                    coerce_value(
+                                        value.clone(),
+                                        table.meta.columns[*index].tag,
+                                        &table.meta.columns[*index].name,
+                                    )
+                                    .ok()?
+                                } else {
+                                    row[*index].clone()
+                                };
+                                (!value.is_null()).then(|| CascadeValueKey::from(&value))
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .flatten();
+                if let Some(old_key) = old_key {
+                    targets
+                        .locks
+                        .insert((database.clone(), mutation.table_name.clone(), old_key));
+                }
+                if let Some(new_key) = new_key {
+                    targets
+                        .locks
+                        .insert((database.clone(), mutation.table_name.clone(), new_key));
+                }
+            }
             let values = primary_key_indexes
                 .iter()
                 .map(|index| row[*index].clone())
@@ -1533,6 +1598,33 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
                 break;
             }
             let key = values.iter().map(CascadeValueKey::from).collect::<Vec<_>>();
+            let new_primary_key = if mutation.delete {
+                None
+            } else {
+                primary_key_indexes
+                    .iter()
+                    .map(|index| {
+                        let value = if let Some(value) = assignment_values.get(index) {
+                            coerce_value(
+                                value.clone(),
+                                table.meta.columns[*index].tag,
+                                &table.meta.columns[*index].name,
+                            )
+                            .ok()?
+                        } else {
+                            row[*index].clone()
+                        };
+                        (!value.is_null()).then(|| CascadeValueKey::from(&value))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            };
+            if let Some(new_key) = new_primary_key {
+                if new_key != key {
+                    targets
+                        .locks
+                        .insert((database.clone(), mutation.table_name.clone(), new_key));
+                }
+            }
             table_targets.rows.insert(key, values);
         }
         if row_write_target_predicate(&table_targets).is_none() {
@@ -11004,6 +11096,151 @@ mod tests {
                 .row_count(),
             1
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn update_unique_key_locks_old_and_new_values_for_concurrent_insert() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE concurrent_unique_update (id bigint PRIMARY KEY, email text UNIQUE)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO concurrent_unique_update VALUES (1, 'old@example.test')",
+        )
+        .unwrap();
+        let mut updater = Session::new();
+        let mut inserter = Session::new();
+        updater.execute(&root, "BEGIN").unwrap();
+        inserter.execute(&root, "BEGIN").unwrap();
+        updater
+            .execute(
+                &root,
+                "UPDATE concurrent_unique_update SET email = 'new@example.test' WHERE id = 1",
+            )
+            .unwrap();
+        assert_eq!(updater.row_write_locks.len(), 3);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let inserter_owner = inserter.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = inserter.execute(
+                &root_for_thread,
+                "INSERT INTO concurrent_unique_update VALUES (2, 'new@example.test')",
+            );
+            let outcome = match result {
+                Ok(_) => {
+                    inserter.execute(&root_for_thread, "COMMIT").unwrap();
+                    (None, inserter.status())
+                }
+                Err(error) => {
+                    let sqlstate = error.sqlstate;
+                    let status = inserter.status();
+                    inserter.execute(&root_for_thread, "ROLLBACK").unwrap();
+                    (sqlstate, status)
+                }
+            };
+            done_tx.send(outcome).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&inserter_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "INSERT did not wait for the unique value reserved by UPDATE"
+            );
+            std::thread::yield_now();
+        }
+        updater.execute(&root, "COMMIT").unwrap();
+        let (sqlstate, status) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(sqlstate.as_deref(), Some("23505"));
+        assert_eq!(status, b'E');
+        assert_eq!(
+            open_table(&root, "concurrent_unique_update")
+                .unwrap()
+                .row_count(),
+            1
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn delete_unique_key_blocks_concurrent_reuse_until_commit() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE concurrent_unique_delete (id bigint PRIMARY KEY, email text UNIQUE)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO concurrent_unique_delete VALUES (1, 'reusable@example.test')",
+        )
+        .unwrap();
+        let mut deleter = Session::new();
+        let mut inserter = Session::new();
+        deleter.execute(&root, "BEGIN").unwrap();
+        inserter.execute(&root, "BEGIN").unwrap();
+        deleter
+            .execute(&root, "DELETE FROM concurrent_unique_delete WHERE id = 1")
+            .unwrap();
+        assert_eq!(deleter.row_write_locks.len(), 2);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let inserter_owner = inserter.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = inserter
+                .execute(
+                    &root_for_thread,
+                    "INSERT INTO concurrent_unique_delete VALUES (2, 'reusable@example.test')",
+                )
+                .and_then(|_| inserter.execute(&root_for_thread, "COMMIT"));
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&inserter_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "INSERT did not wait for the unique value being deleted"
+            );
+            std::thread::yield_now();
+        }
+        deleter.execute(&root, "COMMIT").unwrap();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let table = open_table(&root, "concurrent_unique_delete").unwrap();
+        assert_eq!(table.row_count(), 1);
+        assert_eq!(table.columns[0], vec![Scalar::Long(2)]);
         fs::remove_dir_all(root).unwrap();
     }
 
