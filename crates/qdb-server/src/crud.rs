@@ -1345,37 +1345,43 @@ fn table_rows(table: &Table) -> Vec<Vec<Scalar>> {
         .collect()
 }
 
+enum ConcurrentRowMerge {
+    Merged,
+    Conflict,
+    UniqueConflict(String),
+}
+
 fn merge_concurrent_primary_key_rows(
     transaction_root: &Path,
     data_dir: &Path,
     table_name: &str,
     base_rows: &SerializableRowState,
-) -> Result<bool, Error> {
+) -> Result<ConcurrentRowMerge, Error> {
     let staged = match open_table(transaction_root, table_name) {
         Ok(table) => table,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(ConcurrentRowMerge::Conflict),
     };
     let committed = match open_table(data_dir, table_name) {
         Ok(table) => table,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(ConcurrentRowMerge::Conflict),
     };
     if staged.meta != committed.meta
         || staged.meta.partition_by != qdb_types::PARTITION_BY_NONE
         || staged.meta.wal_enabled
         || staged.meta.timestamp_index != -1
     {
-        return Ok(false);
+        return Ok(ConcurrentRowMerge::Conflict);
     }
     let staged_options = load_schema_options(transaction_root, table_name, &staged)?;
     let committed_options = load_schema_options(data_dir, table_name, &committed)?;
     if staged_options != committed_options {
-        return Ok(false);
+        return Ok(ConcurrentRowMerge::Conflict);
     }
     let Some(staged_rows) = serializable_row_state(transaction_root, table_name) else {
-        return Ok(false);
+        return Ok(ConcurrentRowMerge::Conflict);
     };
     let Some(committed_rows) = serializable_row_state(data_dir, table_name) else {
-        return Ok(false);
+        return Ok(ConcurrentRowMerge::Conflict);
     };
     let changed_keys = base_rows
         .keys()
@@ -1387,7 +1393,20 @@ fn merge_concurrent_primary_key_rows(
         .iter()
         .any(|key| base_rows.get(key) != committed_rows.get(key))
     {
-        return Ok(false);
+        for key in &changed_keys {
+            if base_rows.get(key).is_none()
+                && staged_rows.contains_key(key)
+                && committed_rows.contains_key(key)
+            {
+                let constraint = committed_options
+                    .iter()
+                    .find(|option| option.primary_key)
+                    .and_then(|option| option.primary_key_name.clone())
+                    .unwrap_or_else(|| format!("{table_name}_pkey"));
+                return Ok(ConcurrentRowMerge::UniqueConflict(constraint));
+            }
+        }
+        return Ok(ConcurrentRowMerge::Conflict);
     }
 
     let staged_order = table_rows(&staged);
@@ -1424,7 +1443,7 @@ fn merge_concurrent_primary_key_rows(
         }
     }
     replace_table_rows(transaction_root, table_name, &merged)?;
-    Ok(true)
+    Ok(ConcurrentRowMerge::Merged)
 }
 
 fn serializable_write_candidates(sql: &str) -> HashSet<OsString> {
@@ -1864,7 +1883,7 @@ fn merge_read_committed_snapshot(
                 &table_name,
                 base_rows,
             ) {
-                Ok(true) => {
+                Ok(ConcurrentRowMerge::Merged) => {
                     let Some(current_rows) = serializable_row_state(data_dir, &table_name) else {
                         let _ = fs::remove_dir_all(&refresh);
                         return Err(Error::with_sqlstate(
@@ -1875,7 +1894,14 @@ fn merge_read_committed_snapshot(
                     base_row_states.insert(name.clone(), current_rows);
                     merged_concurrent_tables.insert(name.clone());
                 }
-                Ok(false) => {
+                Ok(ConcurrentRowMerge::UniqueConflict(constraint)) => {
+                    let _ = fs::remove_dir_all(&refresh);
+                    return Err(Error::with_sqlstate(
+                        "23505",
+                        format!("duplicate key value violates unique constraint \"{constraint}\""),
+                    ));
+                }
+                Ok(ConcurrentRowMerge::Conflict) => {
                     let _ = fs::remove_dir_all(&refresh);
                     return Err(Error::with_sqlstate(
                         "40001",
@@ -2680,8 +2706,9 @@ impl Session {
                     &table_name,
                     base_rows,
                 ) {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(ConcurrentRowMerge::Merged) => {}
+                    Ok(ConcurrentRowMerge::UniqueConflict(_))
+                    | Ok(ConcurrentRowMerge::Conflict) => {
                         merge_conflict = true;
                         break;
                     }
@@ -10208,6 +10235,37 @@ mod tests {
         assert_eq!(
             open_table(&root, "independent_rows").unwrap().columns[0],
             vec![Scalar::Long(10), Scalar::Long(11)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_primary_key_insert_reports_unique_violation() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE concurrent_unique_rows (id bigint PRIMARY KEY)",
+        )
+        .unwrap();
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(&root, "INSERT INTO concurrent_unique_rows VALUES (1)")
+            .unwrap();
+        second
+            .execute(&root, "INSERT INTO concurrent_unique_rows VALUES (1)")
+            .unwrap();
+        first.execute(&root, "COMMIT").unwrap();
+        let conflict = second.execute(&root, "COMMIT").unwrap_err();
+        assert_eq!(conflict.sqlstate.as_deref(), Some("23505"));
+        second.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "concurrent_unique_rows")
+                .unwrap()
+                .row_count(),
+            1
         );
         fs::remove_dir_all(root).unwrap();
     }

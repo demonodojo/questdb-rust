@@ -2467,3 +2467,10 @@ Verificación focalizada: `cargo test -p qdb-server read_committed_merges_concur
 Las violaciones de NOT NULL, PK/UNIQUE y FK emiten ahora SQLSTATE `23502`, `23505` y `23503`; comandos posteriores a un error dentro de una transacción abortada emiten `25P02`. Las pruebas `native_constraint_violations_use_postgresql_sqlstates` y `failed_transaction_requires_rollback_and_releases_session_state` verifican los estados en Session; `extended_query_foreign_key_failure_aborts_and_valid_insert_commits` y `invalid_bind_aborts_open_transaction_until_rollback` comprueban los campos de error en PostgreSQL Wire.
 
 Verificación focalizada: las cuatro regresiones anteriores. Sigue pendiente la paridad de mensajes/detalles/posiciones y los SQLSTATE de las demás clases de error.
+
+
+## 2026-11-29 — SQLSTATE de PK duplicada concurrente
+
+Cuando dos bloques READ COMMITTED insertan la misma PK antes de que ninguno publique, el segundo commit ahora devuelve `23505` con el constraint de PK en el mensaje, en vez de clasificar la colisión como conflicto de serialización `40001`. `concurrent_primary_key_insert_reports_unique_violation` comprueba el SQLSTATE, el rollback del segundo bloque y que solo permanece una fila.
+
+Verificación focalizada: `cargo test -p qdb-server concurrent_primary_key_insert_reports_unique_violation`. La notificación ocurre al confirmar porque el port no bloquea ni espera al primer escritor durante el INSERT; la sincronización y el momento exacto del error siguen siendo distintos de PostgreSQL.
