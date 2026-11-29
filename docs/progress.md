@@ -2481,3 +2481,10 @@ Verificación focalizada: `cargo test -p qdb-server concurrent_primary_key_inser
 Se añade `initially_deferred_unique_constraint_is_checked_at_commit`: mantiene el duplicado al final de la transacción y confirma que COMMIT devuelve `23505`, cierra el bloque y no publica filas. Esto completa el caso negativo que no quedaba demostrado por la regresión previa, donde el duplicado se corregía antes de confirmar.
 
 Verificación focalizada: `cargo test -p qdb-server initially_deferred_unique_constraint_is_checked_at_commit`.
+
+
+## 2026-11-29 — SQLSTATE de controles transaccionales
+
+Los controles inválidos ahora identifican la clase PostgreSQL: SAVEPOINT/SET TRANSACTION fuera de bloque `25P01`, SET TRANSACTION después de empezar a ejecutar `25001` y escritura dentro de READ ONLY `25006`. `transaction_control_errors_use_postgresql_sqlstates` comprueba cada caso y que los bloques fallidos se recuperen con ROLLBACK.
+
+Verificación focalizada: `cargo test -p qdb-server transaction_control_errors_use_postgresql_sqlstates`. Falta aún paridad en el resto de códigos/mensajes y en la semántica concurrente completa de PostgreSQL.

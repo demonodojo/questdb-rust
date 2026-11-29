@@ -2520,10 +2520,16 @@ impl Session {
         }
         if self.transaction_root.is_none() {
             if parse_savepoint_command(statements[0])?.is_some() {
-                return Err(Error::new("SAVEPOINT requires an active transaction"));
+                return Err(Error::with_sqlstate(
+                    "25P01",
+                    "SAVEPOINT requires an active transaction",
+                ));
             }
             if is_set_transaction(statements[0]) {
-                return Err(Error::new("SET TRANSACTION requires an active transaction"));
+                return Err(Error::with_sqlstate(
+                    "25P01",
+                    "SET TRANSACTION requires an active transaction",
+                ));
             }
             if is_set_constraints(statements[0]) {
                 parse_set_constraints(statements[0])?;
@@ -2584,7 +2590,8 @@ impl Session {
                 return execute(data_dir, sql);
             }
             if self.default_transaction.read_only {
-                return Err(Error::new(
+                return Err(Error::with_sqlstate(
+                    "25006",
                     "cannot execute write in a read-only transaction",
                 ));
             }
@@ -2898,7 +2905,8 @@ impl Session {
             }
             if self.transaction_started {
                 self.failed = true;
-                return Err(Error::new(
+                return Err(Error::with_sqlstate(
+                    "25001",
                     "SET TRANSACTION must be called before the first query or data modification",
                 ));
             }
@@ -3147,7 +3155,8 @@ impl Session {
         }
         if self.read_only && is_transactional_write(sql) {
             self.failed = true;
-            return Err(Error::new(
+            return Err(Error::with_sqlstate(
+                "25006",
                 "cannot execute write in a read-only transaction",
             ));
         }
@@ -3417,7 +3426,10 @@ pub fn execute(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         .iter()
         .any(|statement| parse_savepoint_command(statement).ok().flatten().is_some())
     {
-        return Err(Error::new("SAVEPOINT requires an active transaction"));
+        return Err(Error::with_sqlstate(
+            "25P01",
+            "SAVEPOINT requires an active transaction",
+        ));
     }
     {
         let _guard = TABLE_LOCK
@@ -10387,6 +10399,38 @@ mod tests {
             .unwrap();
         serializable.execute(&root, "COMMIT").unwrap();
         assert_eq!(open_table(&root, "mode_rows").unwrap().row_count(), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transaction_control_errors_use_postgresql_sqlstates() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE transaction_error_rows (id bigint)").unwrap();
+        let no_savepoint = execute(&root, "SAVEPOINT outside_block").unwrap_err();
+        assert_eq!(no_savepoint.sqlstate.as_deref(), Some("25P01"));
+
+        let mut session = Session::new();
+        let no_transaction = session
+            .execute(&root, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            .unwrap_err();
+        assert_eq!(no_transaction.sqlstate.as_deref(), Some("25P01"));
+
+        session.execute(&root, "BEGIN").unwrap();
+        session
+            .execute(&root, "SELECT id FROM transaction_error_rows")
+            .unwrap();
+        let late_mode = session
+            .execute(&root, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            .unwrap_err();
+        assert_eq!(late_mode.sqlstate.as_deref(), Some("25001"));
+        session.execute(&root, "ROLLBACK").unwrap();
+
+        session.execute(&root, "BEGIN READ ONLY").unwrap();
+        let read_only_write = session
+            .execute(&root, "INSERT INTO transaction_error_rows VALUES (1)")
+            .unwrap_err();
+        assert_eq!(read_only_write.sqlstate.as_deref(), Some("25006"));
+        session.execute(&root, "ROLLBACK").unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
