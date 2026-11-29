@@ -2490,3 +2490,10 @@ Los controles inválidos ahora identifican la clase PostgreSQL: SAVEPOINT/SET TR
 Verificación focalizada: `cargo test -p qdb-server transaction_control_errors_use_postgresql_sqlstates`. Falta aún paridad en el resto de códigos/mensajes y en la semántica concurrente completa de PostgreSQL.
 
 La misma regresión se amplió para cubrir `SET CONSTRAINTS ... IMMEDIATE`: una FK diferida inválida devuelve `23503`, deja la sesión abortada y el siguiente SELECT devuelve `25P02` hasta ROLLBACK. `tools/check.sh` vuelve a pasar (80 tests de servidor, 422 SQL, 19 storage y crates restantes); formato y diff-check también.
+
+
+## 2026-11-29 — merge de INSERT append-only en tablas sin PK
+
+El snapshot transaccional conserva ahora también las filas ordenadas para tablas sin clave primaria. Si dos transacciones cambiaron la misma tabla, el merge acepta únicamente que ambas mantengan intacto el prefijo base y añadan filas al final; concatena la cola confirmada y la local. Se rechazan UPDATE/DELETE concurrentes (o prefijos modificados) con `40001`; cualquier cambio de esquema sigue el rechazo conservador. `read_committed_merges_append_only_writes_without_primary_key` verifica commits disjuntos en READ COMMITTED y REPEATABLE READ, y conflicto de dos UPDATE a la fila base.
+
+Verificación: `cargo test -p qdb-server read_committed_merges_append_only_writes_without_primary_key`, `tools/check.sh` (81 tests de servidor, 422 SQL, 19 storage y crates restantes; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Siguiente brecha: comportamiento READ COMMITTED de UPDATE concurrente sobre la misma fila (esperar y reevaluar el predicado), seguido de validación diferencial de constraints durante merges concurrentes.

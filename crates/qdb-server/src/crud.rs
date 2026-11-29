@@ -1351,11 +1351,27 @@ enum ConcurrentRowMerge {
     UniqueConflict(String),
 }
 
-fn merge_concurrent_primary_key_rows(
+#[derive(Clone)]
+enum TransactionRowSnapshot {
+    PrimaryKey(SerializableRowState),
+    Ordered(Vec<Vec<Scalar>>),
+}
+
+fn transaction_row_snapshot(data_dir: &Path, table_name: &str) -> Option<TransactionRowSnapshot> {
+    let table = open_table(data_dir, table_name).ok()?;
+    let options = load_schema_options(data_dir, table_name, &table).ok()?;
+    if options.iter().any(|option| option.primary_key) {
+        serializable_row_state(data_dir, table_name).map(TransactionRowSnapshot::PrimaryKey)
+    } else {
+        Some(TransactionRowSnapshot::Ordered(table_rows(&table)))
+    }
+}
+
+fn merge_concurrent_rows(
     transaction_root: &Path,
     data_dir: &Path,
     table_name: &str,
-    base_rows: &SerializableRowState,
+    base_snapshot: &TransactionRowSnapshot,
 ) -> Result<ConcurrentRowMerge, Error> {
     let staged = match open_table(transaction_root, table_name) {
         Ok(table) => table,
@@ -1377,6 +1393,27 @@ fn merge_concurrent_primary_key_rows(
     if staged_options != committed_options {
         return Ok(ConcurrentRowMerge::Conflict);
     }
+    if let TransactionRowSnapshot::Ordered(base_rows) = base_snapshot {
+        let staged_rows = table_rows(&staged);
+        let committed_rows = table_rows(&committed);
+        let starts_with = |rows: &[Vec<Scalar>], prefix: &[Vec<Scalar>]| {
+            rows.len() >= prefix.len()
+                && rows
+                    .iter()
+                    .zip(prefix)
+                    .all(|(row, expected)| rows_equal(row, expected))
+        };
+        if !starts_with(&staged_rows, base_rows) || !starts_with(&committed_rows, base_rows) {
+            return Ok(ConcurrentRowMerge::Conflict);
+        }
+        let mut merged = committed_rows;
+        merged.extend(staged_rows.into_iter().skip(base_rows.len()));
+        replace_table_rows(transaction_root, table_name, &merged)?;
+        return Ok(ConcurrentRowMerge::Merged);
+    }
+    let TransactionRowSnapshot::PrimaryKey(base_rows) = base_snapshot else {
+        unreachable!("all transaction row snapshot variants are handled")
+    };
     let Some(staged_rows) = serializable_row_state(transaction_root, table_name) else {
         return Ok(ConcurrentRowMerge::Conflict);
     };
@@ -1838,7 +1875,7 @@ fn merge_read_committed_snapshot(
     transaction_root: &Path,
     data_dir: &Path,
     base_entries: &mut HashMap<OsString, u64>,
-    base_row_states: &mut HashMap<OsString, SerializableRowState>,
+    base_row_states: &mut HashMap<OsString, TransactionRowSnapshot>,
 ) -> Result<(), Error> {
     let committed_entries = native_database_fingerprints(data_dir)?;
     let staged_db = transaction_root.join("db");
@@ -1877,14 +1914,9 @@ fn merge_read_committed_snapshot(
                 ));
             };
             let table_name = name.to_string_lossy();
-            match merge_concurrent_primary_key_rows(
-                transaction_root,
-                data_dir,
-                &table_name,
-                base_rows,
-            ) {
+            match merge_concurrent_rows(transaction_root, data_dir, &table_name, base_rows) {
                 Ok(ConcurrentRowMerge::Merged) => {
-                    let Some(current_rows) = serializable_row_state(data_dir, &table_name) else {
+                    let Some(current_rows) = transaction_row_snapshot(data_dir, &table_name) else {
                         let _ = fs::remove_dir_all(&refresh);
                         return Err(Error::with_sqlstate(
                             "40001",
@@ -2091,7 +2123,7 @@ pub struct Session {
     serializable_reads_all: bool,
     serializable_write_tables: HashSet<OsString>,
     serializable_write_rows: SerializableRowSets,
-    transaction_base_row_states: HashMap<OsString, SerializableRowState>,
+    transaction_base_row_states: HashMap<OsString, TransactionRowSnapshot>,
     default_transaction: TransactionDefaults,
     pending_default_transaction: Option<TransactionDefaults>,
     transaction_started: bool,
@@ -2110,7 +2142,7 @@ struct Savepoint {
     serializable_reads_all: bool,
     serializable_write_tables: HashSet<OsString>,
     serializable_write_rows: SerializableRowSets,
-    transaction_base_row_states: HashMap<OsString, SerializableRowState>,
+    transaction_base_row_states: HashMap<OsString, TransactionRowSnapshot>,
 }
 
 impl Session {
@@ -2707,7 +2739,7 @@ impl Session {
                     break;
                 };
                 let table_name = name.to_string_lossy();
-                match merge_concurrent_primary_key_rows(
+                match merge_concurrent_rows(
                     self.transaction_root.as_ref().unwrap(),
                     data_dir,
                     &table_name,
@@ -3171,10 +3203,15 @@ impl Session {
         } else {
             HashMap::new()
         };
-        for (table, rows) in &serializable_before_rows {
-            self.transaction_base_row_states
-                .entry(table.clone())
-                .or_insert_with(|| rows.clone());
+        if is_transactional_write(sql) {
+            for table in serializable_write_candidates(sql) {
+                let name = table.to_string_lossy();
+                if let Some(snapshot) = transaction_row_snapshot(&root, &name) {
+                    self.transaction_base_row_states
+                        .entry(table)
+                        .or_insert(snapshot);
+                }
+            }
         }
         match execute_unlocked(&root, sql) {
             Ok(result) => {
@@ -10311,6 +10348,89 @@ mod tests {
                 .unwrap()
                 .row_count(),
             1
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_merges_append_only_writes_without_primary_key() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE concurrent_heap_rows (value bigint)").unwrap();
+        execute(&root, "INSERT INTO concurrent_heap_rows VALUES (0)").unwrap();
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(&root, "INSERT INTO concurrent_heap_rows VALUES (1)")
+            .unwrap();
+        second
+            .execute(&root, "INSERT INTO concurrent_heap_rows VALUES (2)")
+            .unwrap();
+        first.execute(&root, "COMMIT").unwrap();
+        second.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "concurrent_heap_rows").unwrap().columns[0],
+            vec![Scalar::Long(0), Scalar::Long(1), Scalar::Long(2)]
+        );
+
+        let mut repeatable_first = Session::new();
+        let mut repeatable_second = Session::new();
+        repeatable_first.execute(&root, "BEGIN").unwrap();
+        repeatable_second.execute(&root, "BEGIN").unwrap();
+        repeatable_first
+            .execute(&root, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        repeatable_second
+            .execute(&root, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        repeatable_first
+            .execute(&root, "INSERT INTO concurrent_heap_rows VALUES (3)")
+            .unwrap();
+        repeatable_second
+            .execute(&root, "INSERT INTO concurrent_heap_rows VALUES (4)")
+            .unwrap();
+        repeatable_first.execute(&root, "COMMIT").unwrap();
+        repeatable_second.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "concurrent_heap_rows").unwrap().columns[0],
+            vec![
+                Scalar::Long(0),
+                Scalar::Long(1),
+                Scalar::Long(2),
+                Scalar::Long(3),
+                Scalar::Long(4)
+            ]
+        );
+
+        let mut update_first = Session::new();
+        let mut update_second = Session::new();
+        update_first.execute(&root, "BEGIN").unwrap();
+        update_second.execute(&root, "BEGIN").unwrap();
+        update_first
+            .execute(
+                &root,
+                "UPDATE concurrent_heap_rows SET value = 10 WHERE value = 0",
+            )
+            .unwrap();
+        update_second
+            .execute(
+                &root,
+                "UPDATE concurrent_heap_rows SET value = 20 WHERE value = 0",
+            )
+            .unwrap();
+        update_first.execute(&root, "COMMIT").unwrap();
+        let conflict = update_second.execute(&root, "COMMIT").unwrap_err();
+        assert_eq!(conflict.sqlstate.as_deref(), Some("40001"));
+        assert_eq!(
+            open_table(&root, "concurrent_heap_rows").unwrap().columns[0],
+            vec![
+                Scalar::Long(10),
+                Scalar::Long(1),
+                Scalar::Long(2),
+                Scalar::Long(3),
+                Scalar::Long(4)
+            ]
         );
         fs::remove_dir_all(root).unwrap();
     }
