@@ -2445,4 +2445,11 @@ Verificación: `cargo test -p qdb-server serializable_` (5 pruebas), `tools/chec
 
 El seguimiento de puntos ahora también forma la tupla completa de claves primarias compuestas. Las conjunciones con igualdad/`IN` en cada componente se identifican para SELECT y UPDATE/DELETE; cambios de fila usan las mismas tuplas al confirmar. Si falta un componente, una expansión supera 4096 combinaciones o el acceso toca FK/restricciones únicas adicionales, la dependencia sigue siendo amplia. `serializable_composite_primary_key_points_track_full_tuples` demuestra que claves compuestas distintas evitan el falso ciclo sin perder la detección de dependencias entre tablas.
 
-Verificación focalizada: `cargo test -p qdb-server serializable_` (6 pruebas). Siguiente: predicados de rango sobre PK, incluyendo límites abiertos/cerrados y filas insertadas en el rango.
+Verificación focalizada: `cargo test -p qdb-server serializable_` (6 pruebas). Siguiente: cerrar casos restantes de rangos en PK y después revisar aislamiento snapshot, caducidad del grafo SSI y paridad PostgreSQL Wire.
+
+
+## 2026-11-29 — rangos enteros de PK y phantoms en SERIALIZABLE
+
+SELECT y UPDATE/DELETE registran rangos sobre una PK numérica simple (`BYTE`, `SHORT`, `INT`, `LONG`), con límites abiertos/cerrados de `<`, `<=`, `>`, `>=` y `BETWEEN`; conjunciones intersectan intervalos y alternativas conservan todos los intervalos. La detección compara las claves escritas, aunque no existieran al tomar el snapshot, y limita el seguimiento exacto a predicados reconocidos. `serializable_primary_key_ranges_detect_phantom_inserts` verifica que una inserción dentro del rango provoca `40001` al cerrar un ciclo, mientras una inserción fuera del intervalo confirma.
+
+Verificación focalizada: `cargo test -p qdb-server serializable_primary_key_ranges_detect_phantom_inserts`. Pendiente: rangos temporales/textuales, rangos sobre claves compuestas, predicates no-PK y auditoría completa de accesos internos/vida del grafo SSI.

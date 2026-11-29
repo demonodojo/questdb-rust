@@ -167,10 +167,42 @@ fn serializable_access_conflict(
     }
     write_rows.iter().any(|(table, keys)| {
         reads.contains(table)
-            || read_rows
-                .get(table)
-                .is_some_and(|read_keys| read_keys.iter().any(|key| keys.contains(key)))
+            || read_rows.get(table).is_some_and(|read_keys| {
+                read_keys.iter().any(|read_key| {
+                    keys.iter()
+                        .any(|write_key| serializable_row_keys_conflict(read_key, write_key))
+                })
+            })
     })
+}
+
+fn serializable_row_keys_conflict(
+    read_key: &SerializableRowKey,
+    write_key: &SerializableRowKey,
+) -> bool {
+    if read_key == write_key {
+        return true;
+    }
+    if read_key.len() != 1 || write_key.len() != 1 {
+        return false;
+    }
+    let CascadeValueKey::IntegerRange { lower, upper } = &read_key[0] else {
+        return false;
+    };
+    let value = match write_key[0] {
+        CascadeValueKey::Byte(value) => i128::from(value),
+        CascadeValueKey::Short(value) => i128::from(value),
+        CascadeValueKey::Char(value) => i128::from(value),
+        CascadeValueKey::Int(value) => i128::from(value),
+        CascadeValueKey::Long(value) => i128::from(value),
+        CascadeValueKey::Date(value) | CascadeValueKey::Timestamp(value) => i128::from(value),
+        _ => return false,
+    };
+    let after_lower =
+        lower.is_none_or(|(bound, inclusive)| value > bound || (inclusive && value == bound));
+    let before_upper =
+        upper.is_none_or(|(bound, inclusive)| value < bound || (inclusive && value == bound));
+    after_lower && before_upper
 }
 
 fn serializable_path_exists(
@@ -994,6 +1026,111 @@ fn serializable_filter_point_keys(
     full_points(collect(filter, primary_keys)?, primary_keys.len())
 }
 
+fn serializable_filter_integer_ranges(
+    filter: &Filter,
+    primary_key: &str,
+    primary_key_tag: i32,
+) -> Option<HashSet<SerializableRowKey>> {
+    if !matches!(primary_key_tag, TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG) {
+        return None;
+    }
+    fn numeric(value: &Scalar) -> Option<i128> {
+        match value {
+            Scalar::Byte(value) => Some(i128::from(*value)),
+            Scalar::Short(value) => Some(i128::from(*value)),
+            Scalar::Int(value) => Some(i128::from(*value)),
+            Scalar::Long(value) => Some(i128::from(*value)),
+            _ => None,
+        }
+    }
+    type Range = (Option<(i128, bool)>, Option<(i128, bool)>);
+    fn intersect(left: Range, right: Range) -> Option<Range> {
+        let lower = match (left.0, right.0) {
+            (Some(a), Some(b)) if a.0 > b.0 => Some(a),
+            (Some(a), Some(b)) if b.0 > a.0 => Some(b),
+            (Some(a), Some(b)) => Some((a.0, a.1 && b.1)),
+            (Some(bound), None) | (None, Some(bound)) => Some(bound),
+            (None, None) => None,
+        };
+        let upper = match (left.1, right.1) {
+            (Some(a), Some(b)) if a.0 < b.0 => Some(a),
+            (Some(a), Some(b)) if b.0 < a.0 => Some(b),
+            (Some(a), Some(b)) => Some((a.0, a.1 && b.1)),
+            (Some(bound), None) | (None, Some(bound)) => Some(bound),
+            (None, None) => None,
+        };
+        let valid = match (lower, upper) {
+            (Some((low, low_inclusive)), Some((high, high_inclusive))) => {
+                low < high || (low == high && low_inclusive && high_inclusive)
+            }
+            _ => true,
+        };
+        valid.then_some((lower, upper))
+    }
+    fn collect(filter: &Filter, primary_key: &str) -> Option<Vec<Range>> {
+        let is_key = |column: &str| {
+            column
+                .rsplit('.')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(primary_key))
+        };
+        match filter {
+            Filter::Compare {
+                column,
+                op,
+                literal,
+            } if is_key(column) => {
+                let bound = numeric(literal)?;
+                let range = match op {
+                    CmpOp::Eq => (Some((bound, true)), Some((bound, true))),
+                    CmpOp::Gt => (Some((bound, false)), None),
+                    CmpOp::GtEq => (Some((bound, true)), None),
+                    CmpOp::Lt => (None, Some((bound, false))),
+                    CmpOp::LtEq => (None, Some((bound, true))),
+                    CmpOp::NotEq => return None,
+                };
+                Some(vec![range])
+            }
+            Filter::Between {
+                column,
+                low,
+                high,
+                negated: false,
+            } if is_key(column) => Some(vec![(
+                Some((numeric(low)?, true)),
+                Some((numeric(high)?, true)),
+            )]),
+            Filter::And(left, right) => {
+                match (collect(left, primary_key), collect(right, primary_key)) {
+                    (Some(left), Some(right)) => Some(
+                        left.iter()
+                            .flat_map(|left| {
+                                right.iter().filter_map(|right| intersect(*left, *right))
+                            })
+                            .collect(),
+                    ),
+                    (Some(ranges), None) | (None, Some(ranges)) => Some(ranges),
+                    (None, None) => None,
+                }
+            }
+            Filter::Or(left, right) => {
+                let mut ranges = collect(left, primary_key)?;
+                ranges.extend(collect(right, primary_key)?);
+                Some(ranges)
+            }
+            _ => None,
+        }
+    }
+
+    let ranges = collect(filter, primary_key)?;
+    Some(
+        ranges
+            .into_iter()
+            .map(|(lower, upper)| vec![CascadeValueKey::IntegerRange { lower, upper }])
+            .collect(),
+    )
+}
+
 fn serializable_read_targets(
     data_dir: &Path,
     sql: &str,
@@ -1057,7 +1194,15 @@ fn serializable_read_targets(
                     })
                     .collect::<Vec<_>>();
                 let filter = query.filter.as_ref()?;
-                serializable_filter_point_keys(filter, &primary_keys)
+                serializable_filter_point_keys(filter, &primary_keys).or_else(|| {
+                    (primary_keys.len() == 1).then(|| {
+                        serializable_filter_integer_ranges(
+                            filter,
+                            &primary_keys[0].0,
+                            primary_keys[0].1,
+                        )
+                    })?
+                })
             })
         } else {
             None
@@ -1141,11 +1286,17 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
         let Ok(query) = parse_query(&query_sql) else {
             continue;
         };
-        if let Some(points) = query
-            .filter
-            .as_ref()
-            .and_then(|filter| serializable_filter_point_keys(filter, &primary_keys))
-        {
+        if let Some(points) = query.filter.as_ref().and_then(|filter| {
+            serializable_filter_point_keys(filter, &primary_keys).or_else(|| {
+                (primary_keys.len() == 1).then(|| {
+                    serializable_filter_integer_ranges(
+                        filter,
+                        &primary_keys[0].0,
+                        primary_keys[0].1,
+                    )
+                })?
+            })
+        }) {
             targets
                 .entry(OsString::from(table_name))
                 .or_default()
@@ -5564,6 +5715,10 @@ struct CascadeChange {
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum CascadeValueKey {
+    IntegerRange {
+        lower: Option<(i128, bool)>,
+        upper: Option<(i128, bool)>,
+    },
     Null,
     Boolean(bool),
     Byte(i8),
@@ -10150,6 +10305,86 @@ mod tests {
             open_table(&root, "ssi_composite_rows").unwrap().columns[2],
             vec![Scalar::Boolean(true), Scalar::Boolean(false)]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_primary_key_ranges_detect_phantom_inserts() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_range_rows (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_range_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO ssi_range_rows VALUES (1, true)").unwrap();
+        execute(&root, "INSERT INTO ssi_range_guard VALUES (1, true)").unwrap();
+
+        let mut reader = Session::new();
+        let mut writer = Session::new();
+        reader
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        writer
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "SELECT id FROM ssi_range_rows WHERE id >= 10 AND id < 20",
+            )
+            .unwrap();
+        writer
+            .execute(&root, "SELECT id FROM ssi_range_guard WHERE id = 1")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "UPDATE ssi_range_guard SET active = false WHERE id = 1",
+            )
+            .unwrap();
+        writer
+            .execute(&root, "INSERT INTO ssi_range_rows VALUES (15, true)")
+            .unwrap();
+        reader.execute(&root, "COMMIT").unwrap();
+        let serialization_failure = writer.execute(&root, "COMMIT");
+        assert!(serialization_failure.is_err(), "{serialization_failure:?}");
+        assert_eq!(writer.status(), b'I');
+        assert_eq!(open_table(&root, "ssi_range_rows").unwrap().row_count(), 1);
+
+        let mut reader = Session::new();
+        let mut writer = Session::new();
+        reader
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        writer
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "SELECT id FROM ssi_range_rows WHERE id BETWEEN 10 AND 20",
+            )
+            .unwrap();
+        writer
+            .execute(&root, "SELECT id FROM ssi_range_guard WHERE id = 1")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "UPDATE ssi_range_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+        writer
+            .execute(&root, "INSERT INTO ssi_range_rows VALUES (25, true)")
+            .unwrap();
+        reader.execute(&root, "COMMIT").unwrap();
+        writer.execute(&root, "COMMIT").unwrap();
+        assert_eq!(open_table(&root, "ssi_range_rows").unwrap().row_count(), 2);
         fs::remove_dir_all(root).unwrap();
     }
 
