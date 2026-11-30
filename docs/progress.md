@@ -2640,3 +2640,9 @@ La cobertura verifica UPDATE, sin extenderse a todos los predicados ni a filas s
 `repeatable_read_composite_range_delete_aborts_when_a_target_disappears` prueba DELETE en tabla sin PK y con identidad UNIQUE compuesta. La transacción fija snapshot y el rango incluye dos filas; otra transacción elimina una y confirma. Cuando la primera reanuda, aborta con `40001`; el DELETE de la fila restante no se publica y se conserva la fila de otro prefijo.
 
 La cobertura de conflictos REPEATABLE READ abarca ahora UPDATE y DELETE por rango compuesto identificable; siguen pendientes predicados no materializables, filas sin PK/UNIQUE y otros huecos de concurrencia. Test focalizado; `tools/check.sh` pasó (106 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
+
+## 2026-12-01 — UNIQUE diferida concurrente se valida al COMMIT
+
+`concurrent_deferred_unique_inserts_are_checked_at_commit` abre dos transacciones READ COMMITTED, permite que ambas inserten la misma clave bajo `UNIQUE DEFERRABLE INITIALLY DEFERRED`, y verifica que la primera confirma y la segunda falla en COMMIT con `23505`, dejando intacta la fila ganadora y el estado de sesión idle. La prueba confirma la validación de la restricción tras combinar filas concurrentes en tablas `PARTITION BY NONE`.
+
+Es cobertura de UNIQUE diferible; no demuestra la resolución concurrente de todas las restricciones diferibles ni paridad transaccional PostgreSQL completa. Tras el cambio, `tools/check.sh` pasó (107 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.

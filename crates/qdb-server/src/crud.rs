@@ -11334,6 +11334,41 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_deferred_unique_inserts_are_checked_at_commit() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE concurrent_deferred_unique (id bigint, marker bigint, CONSTRAINT concurrent_deferred_unique_key UNIQUE (id) DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .unwrap();
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(
+                &root,
+                "INSERT INTO concurrent_deferred_unique VALUES (1, 10)",
+            )
+            .unwrap();
+        second
+            .execute(
+                &root,
+                "INSERT INTO concurrent_deferred_unique VALUES (1, 20)",
+            )
+            .unwrap();
+
+        first.execute(&root, "COMMIT").unwrap();
+        let error = second.execute(&root, "COMMIT").unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("23505"));
+        assert_eq!(second.status(), b'I');
+        let table = open_table(&root, "concurrent_deferred_unique").unwrap();
+        assert_eq!(table.row_count(), 1);
+        assert_eq!(table.columns[1], vec![Scalar::Long(10)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn foreign_key_cascade_actions_apply_recursively_and_rollback_atomically() {
         let root = data_dir();
         execute(
