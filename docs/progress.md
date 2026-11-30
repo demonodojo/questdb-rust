@@ -2610,3 +2610,9 @@ La cobertura sigue siendo de una columna UNIQUE numérica y de DML identificado 
 `serializable_unique_secondary_ranges_track_deletes_into_and_out_of_range` verifica que DELETE registre la firma UNIQUE secundaria anterior: borrar `score = 15` dentro del rango leído forma el ciclo y aborta con `40001`, mientras borrar `score = 25` fuera del rango permite COMMIT. Junto al test de UPDATE, confirma entradas y salidas por mutación además de INSERT phantom.
 
 El alcance sigue limitado a UNIQUE numérica simple y filas identificadas por PK para la escritura; DELETE de filas sin clave, joins y predicates no reconocidos siguen pendientes. Verificación focalizada; `tools/check.sh` pasó (101 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
+
+## 2026-12-01 — DELETE de UNIQUE compuesta dentro de rangos SSI
+
+`serializable_composite_unique_ranges_track_deletes_into_and_out_of_range` verifica DELETE contra el tracking de una UNIQUE compuesta `(tenant, bucket, ordinal)`: liberar una tupla `('west', 15, 15)` dentro del rango de prefijo/rango leído forma el ciclo y aborta con `40001`; borrar `('west', 25, 25)` fuera del intervalo permite COMMIT. Esto amplía la cobertura previa de DELETE en UNIQUE simple.
+
+Sigue pendiente DELETE en índices compuestos con columnas compartidas por varias restricciones, filas sin PK, predicados no reconocidos y otros huecos de SSI/RR. Test focalizado; `tools/check.sh` pasó (102 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
