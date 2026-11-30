@@ -1330,6 +1330,25 @@ mod tests {
         }
         assert!(saw_description);
         assert!(saw_row);
+
+        let mut set_timeout = Vec::new();
+        put_cstr(&mut set_timeout, "SET lock_timeout = '20ms'");
+        send_message(&mut client, b'Q', &set_timeout).unwrap();
+        let messages = read_until_ready(&mut client);
+        assert!(messages.iter().all(|(kind, _)| *kind != b'E'));
+
+        let mut show_timeout = Vec::new();
+        put_cstr(&mut show_timeout, "SHOW lock_timeout");
+        send_message(&mut client, b'Q', &show_timeout).unwrap();
+        let messages = read_until_ready(&mut client);
+        assert!(messages.iter().any(|(kind, _)| *kind == b'T'));
+        let row = messages
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("SHOW lock_timeout should return one DataRow");
+        assert_eq!(i16::from_be_bytes(row[0..2].try_into().unwrap()), 1);
+        assert_eq!(i32::from_be_bytes(row[2..6].try_into().unwrap()), 4);
+        assert_eq!(&row[6..], b"20ms");
         client.shutdown(std::net::Shutdown::Both).unwrap();
         server.join().unwrap();
     }

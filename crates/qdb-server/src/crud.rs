@@ -1205,6 +1205,21 @@ fn parse_lock_timeout_setting(sql: &str) -> Option<Result<(Duration, bool), Erro
     )
 }
 
+fn is_show_lock_timeout(sql: &str) -> bool {
+    sql.trim()
+        .trim_end_matches(';')
+        .trim()
+        .eq_ignore_ascii_case("show lock_timeout")
+}
+
+fn format_lock_timeout(timeout: Duration) -> String {
+    if timeout.is_zero() {
+        "0".to_owned()
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
 fn parse_set_constraints(sql: &str) -> Result<Option<ParsedSetConstraints>, Error> {
     const PREFIX: &str = "set constraints";
     let normalized = sql.trim().trim_end_matches(';').trim();
@@ -3747,6 +3762,24 @@ impl Session {
                         return Err(error);
                     }
                 }
+            }
+            if is_show_lock_timeout(statements[0]) {
+                if self.failed {
+                    return Err(Error::with_sqlstate(
+                        "25P02",
+                        "current transaction is aborted; issue ROLLBACK",
+                    ));
+                }
+                let value = format_lock_timeout(self.effective_lock_timeout());
+                if self.transaction_root.is_some() {
+                    self.transaction_started = true;
+                }
+                return Ok(QueryResult {
+                    columns: vec!["lock_timeout".to_owned()],
+                    column_types: vec![qdb_types::TAG_STRING],
+                    timestamp_index: -1,
+                    rows: vec![vec![Scalar::Text(value)]],
+                });
             }
         }
         if self.transaction_root.is_none() {
@@ -12786,11 +12819,19 @@ mod tests {
             .execute(&root, "INSERT INTO lock_timeout_rows VALUES (1)")
             .unwrap();
         second.execute(&root, "SET lock_timeout = '20ms'").unwrap();
+        assert_eq!(
+            second.execute(&root, "SHOW lock_timeout").unwrap().rows,
+            vec![vec![Scalar::Text("20ms".to_owned())]]
+        );
         second.execute(&root, "BEGIN").unwrap();
         second
             .execute(&root, "SET LOCAL lock_timeout = '1s'")
             .unwrap();
         assert_eq!(second.effective_lock_timeout(), Duration::from_secs(1));
+        assert_eq!(
+            second.execute(&root, "SHOW lock_timeout").unwrap().rows,
+            vec![vec![Scalar::Text("1000ms".to_owned())]]
+        );
         second.execute(&root, "COMMIT").unwrap();
         assert_eq!(second.effective_lock_timeout(), Duration::from_millis(20));
 
