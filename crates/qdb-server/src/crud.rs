@@ -11396,7 +11396,7 @@ mod tests {
             started_tx.send(()).unwrap();
             let result = second.execute(
                 &root_for_thread,
-                "INSERT INTO concurrent_generated_rows DEFAULT VALUES RETURNING id",
+                "INSERT INTO concurrent_generated_rows VALUES (DEFAULT, DEFAULT) RETURNING id",
             );
             let _ = second.execute(&root_for_thread, "ROLLBACK");
             done_tx.send(result).unwrap();
