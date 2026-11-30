@@ -491,6 +491,64 @@ fn serializable_filter_composite_prefix_integer_ranges(
         }
     }
 
+    fn collect_ranges(filter: &Filter, column: &str) -> Option<Vec<Range>> {
+        match filter {
+            Filter::Compare {
+                column: filter_column,
+                op,
+                literal,
+            } if filter_column
+                .rsplit('.')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(column)) =>
+            {
+                let value = number(literal)?;
+                Some(vec![match op {
+                    CmpOp::Eq => (Some((value, true)), Some((value, true))),
+                    CmpOp::Gt => (Some((value, false)), None),
+                    CmpOp::GtEq => (Some((value, true)), None),
+                    CmpOp::Lt => (None, Some((value, false))),
+                    CmpOp::LtEq => (None, Some((value, true))),
+                    CmpOp::NotEq => return None,
+                }])
+            }
+            Filter::Between {
+                column: filter_column,
+                low,
+                high,
+                negated: false,
+            } if filter_column
+                .rsplit('.')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(column)) =>
+            {
+                Some(vec![(
+                    Some((number(low)?, true)),
+                    Some((number(high)?, true)),
+                )])
+            }
+            Filter::And(left, right) => {
+                match (collect_ranges(left, column), collect_ranges(right, column)) {
+                    (Some(left), Some(right)) => Some(
+                        left.iter()
+                            .flat_map(|left| {
+                                right.iter().filter_map(|right| intersect(*left, *right))
+                            })
+                            .collect(),
+                    ),
+                    (Some(ranges), None) | (None, Some(ranges)) => Some(ranges),
+                    (None, None) => None,
+                }
+            }
+            Filter::Or(left, right) => {
+                let mut ranges = collect_ranges(left, column)?;
+                ranges.extend(collect_ranges(right, column)?);
+                Some(ranges)
+            }
+            _ => None,
+        }
+    }
+
     let columns = primary_keys
         .iter()
         .map(|(name, _)| name.to_ascii_lowercase())
@@ -552,40 +610,19 @@ fn serializable_filter_composite_prefix_integer_ranges(
     let mut ranges = Vec::new();
     let mut has_range = false;
     for term in &terms {
-        let range = match term {
-            Filter::Compare {
-                column,
-                op,
-                literal,
-            } if column_index(column) == Some(last_index) => {
-                let value = number(literal)?;
-                Some(match op {
-                    CmpOp::Eq => (Some((value, true)), Some((value, true))),
-                    CmpOp::Gt => (Some((value, false)), None),
-                    CmpOp::GtEq => (Some((value, true)), None),
-                    CmpOp::Lt => (None, Some((value, false))),
-                    CmpOp::LtEq => (None, Some((value, true))),
-                    CmpOp::NotEq => continue,
-                })
-            }
-            Filter::Between {
-                column,
-                low,
-                high,
-                negated: false,
-            } if column_index(column) == Some(last_index) => {
-                Some((Some((number(low)?, true)), Some((number(high)?, true))))
-            }
-            _ => None,
-        };
-        if let Some(range) = range {
+        let column = primary_keys.get(last_index).map(|key| key.0.as_str())?;
+        if let Some(term_ranges) = collect_ranges(term, column) {
             ranges = if !has_range {
                 has_range = true;
-                vec![range]
+                term_ranges
             } else {
                 ranges
                     .iter()
-                    .filter_map(|current| intersect(*current, range))
+                    .flat_map(|current| {
+                        term_ranges
+                            .iter()
+                            .filter_map(|range| intersect(*current, *range))
+                    })
                     .collect()
             };
         }
@@ -14210,7 +14247,7 @@ mod tests {
         let root = data_dir();
         execute(
             &root,
-            "CREATE TABLE ssi_composite_range_rows (tenant_id bigint, sequence_id bigint, active boolean, PRIMARY KEY (tenant_id, sequence_id))",
+            "CREATE TABLE ssi_composite_range_rows (tenant_id bigint, bucket_id bigint, sequence_id bigint, active boolean, PRIMARY KEY (tenant_id, bucket_id, sequence_id))",
         )
         .unwrap();
         execute(
@@ -14221,6 +14258,11 @@ mod tests {
         execute(
             &root,
             "INSERT INTO ssi_composite_range_guard VALUES (1, true)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_composite_range_rows VALUES (7, 15, 1, true)",
         )
         .unwrap();
 
@@ -14235,7 +14277,7 @@ mod tests {
         reader
             .execute(
                 &root,
-                "UPDATE ssi_composite_range_rows SET active = false WHERE tenant_id IN (7, 8) AND sequence_id >= 10 AND sequence_id < 20",
+                "UPDATE ssi_composite_range_rows SET active = false WHERE tenant_id IN (7, 8) AND (bucket_id >= 10 AND bucket_id < 20 OR bucket_id >= 30 AND bucket_id < 40)",
             )
             .unwrap();
         writer
@@ -14253,7 +14295,7 @@ mod tests {
         writer
             .execute(
                 &root,
-                "INSERT INTO ssi_composite_range_rows VALUES (8, 15, true)",
+                "INSERT INTO ssi_composite_range_rows VALUES (8, 35, 25, true)",
             )
             .unwrap();
         reader.execute(&root, "COMMIT").unwrap();
@@ -14267,7 +14309,7 @@ mod tests {
             open_table(&root, "ssi_composite_range_rows")
                 .unwrap()
                 .row_count(),
-            0
+            1
         );
 
         execute(
@@ -14286,7 +14328,7 @@ mod tests {
         reader
             .execute(
                 &root,
-                "SELECT sequence_id FROM ssi_composite_range_rows WHERE tenant_id IN (7, 8) AND sequence_id >= 10 AND sequence_id < 20",
+                "SELECT sequence_id FROM ssi_composite_range_rows WHERE tenant_id IN (7, 8) AND (bucket_id >= 10 AND bucket_id < 20 OR bucket_id >= 30 AND bucket_id < 40)",
             )
             .unwrap();
         writer
@@ -14304,7 +14346,7 @@ mod tests {
         writer
             .execute(
                 &root,
-                "INSERT INTO ssi_composite_range_rows VALUES (8, 25, true)",
+                "INSERT INTO ssi_composite_range_rows VALUES (8, 25, 15, true)",
             )
             .unwrap();
         reader.execute(&root, "COMMIT").unwrap();
@@ -14313,7 +14355,7 @@ mod tests {
             open_table(&root, "ssi_composite_range_rows")
                 .unwrap()
                 .row_count(),
-            1
+            2
         );
         fs::remove_dir_all(root).unwrap();
     }
