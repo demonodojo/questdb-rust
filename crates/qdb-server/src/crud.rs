@@ -2128,14 +2128,16 @@ fn row_write_lock_targets_at(
             continue;
         };
         let point_filter = serializable_filter_point_keys(filter, &identity_columns);
-        let range_filter = (identity_columns.len() == 1).then(|| {
+        let range_filter = if identity_columns.len() == 1 {
             serializable_filter_integer_ranges(
                 filter,
                 &identity_columns[0].0,
                 identity_columns[0].1,
             )
-        });
-        if point_filter.is_none() && range_filter.flatten().is_none() {
+        } else {
+            serializable_filter_composite_integer_ranges(filter, &identity_columns)
+        };
+        if point_filter.is_none() && range_filter.is_none() {
             continue;
         }
         let Ok(selected) = execute_sql(snapshot_dir, &query) else {
@@ -13253,6 +13255,89 @@ mod tests {
         let rows = open_table(&root, "concurrent_range_rows").unwrap();
         assert_eq!(rows.columns[0], vec![Scalar::Long(1), Scalar::Long(2)]);
         assert_eq!(rows.columns[1], vec![Scalar::Long(20), Scalar::Long(10)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_composite_range_update_waits_and_limits_original_rows() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE concurrent_composite_range_rows (tenant_id bigint, bucket_id bigint, sequence_id bigint, value bigint, PRIMARY KEY (tenant_id, bucket_id, sequence_id))",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO concurrent_composite_range_rows VALUES (1, 10, 1, 0), (1, 20, 2, 0), (2, 15, 3, 0)",
+        )
+        .unwrap();
+
+        let statement = "UPDATE concurrent_composite_range_rows SET value = 20 WHERE tenant_id = 1 AND bucket_id BETWEEN 10 AND 20 AND value = 0 RETURNING sequence_id";
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE concurrent_composite_range_rows SET value = 10 WHERE tenant_id = 1 AND bucket_id = 20 AND sequence_id = 2",
+            )
+            .unwrap();
+
+        let targets = row_write_lock_targets(
+            second.transaction_root.as_deref().unwrap(),
+            &root,
+            statement,
+        );
+        assert_eq!(targets.locks.len(), 2);
+        assert_eq!(
+            targets.tables["concurrent_composite_range_rows"].rows.len(),
+            2
+        );
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let second_owner = second.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = second
+                .execute(&root_for_thread, statement)
+                .and_then(|result| {
+                    second.execute(&root_for_thread, "COMMIT")?;
+                    Ok(result)
+                });
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&second_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "composite range writer did not wait for row lock"
+            );
+            std::thread::yield_now();
+        }
+
+        first.execute(&root, "COMMIT").unwrap();
+        let updated = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.rows, vec![vec![Scalar::Long(1)]]);
+        let rows = open_table(&root, "concurrent_composite_range_rows").unwrap();
+        assert_eq!(
+            rows.columns[3],
+            vec![Scalar::Long(20), Scalar::Long(10), Scalar::Long(0)]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

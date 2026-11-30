@@ -2616,3 +2616,9 @@ El alcance sigue limitado a UNIQUE numérica simple y filas identificadas por PK
 `serializable_composite_unique_ranges_track_deletes_into_and_out_of_range` verifica DELETE contra el tracking de una UNIQUE compuesta `(tenant, bucket, ordinal)`: liberar una tupla `('west', 15, 15)` dentro del rango de prefijo/rango leído forma el ciclo y aborta con `40001`; borrar `('west', 25, 25)` fuera del intervalo permite COMMIT. Esto amplía la cobertura previa de DELETE en UNIQUE simple.
 
 Sigue pendiente DELETE en índices compuestos con columnas compartidas por varias restricciones, filas sin PK, predicados no reconocidos y otros huecos de SSI/RR. Test focalizado; `tools/check.sh` pasó (102 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
+
+## 2026-12-01 — locks READ COMMITTED para rangos compuestos de identidad
+
+`row_write_lock_targets_at` acepta ahora rangos numéricos compuestos cuando el filtro fija con igualdad/`IN` los componentes anteriores. La selección de filas sigue materializándose desde el snapshot inicial; tras esperar, READ COMMITTED reevalúa solo esas identidades completas y excluye las filas que dejaron de cumplir el predicado. `read_committed_composite_range_update_waits_and_limits_original_rows` reproducía que antes no se adquirían locks (0 frente a 2 esperados); ahora verifica espera, reevalúa dos filas tras un cambio concurrente y solo actualiza la restante, sin tocar otra partición lógica del prefijo.
+
+La cobertura conserva el límite de 4096 filas y requiere clave PK/UNIQUE inmediata reconocible, prefijo igualdad/`IN` y un componente numérico de rango. Test focalizado; `tools/check.sh` pasó (103 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
