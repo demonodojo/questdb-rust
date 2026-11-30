@@ -2634,3 +2634,9 @@ El soporte sigue sujeto a una identidad PK/UNIQUE inmediata no nula y el límite
 `repeatable_read_composite_range_update_aborts_when_a_target_changes` verifica un UPDATE por rango intermedio identificado mediante una UNIQUE compuesta en una tabla sin PK. La transacción fija el snapshot, otra transacción cambia una de las dos filas objetivo y confirma; tras esperar, la primera aborta con `40001` y no publica la actualización de la fila restante. Esto demuestra el conflicto de fila en REPEATABLE READ para las identidades compuestas incorporadas al camino de locks.
 
 La cobertura verifica UPDATE, sin extenderse a todos los predicados ni a filas sin PK/UNIQUE identificable. Test focalizado; `tools/check.sh` pasó (105 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
+
+## 2026-12-01 — REPEATABLE READ aborta DELETE por rango compuesto
+
+`repeatable_read_composite_range_delete_aborts_when_a_target_disappears` prueba DELETE en tabla sin PK y con identidad UNIQUE compuesta. La transacción fija snapshot y el rango incluye dos filas; otra transacción elimina una y confirma. Cuando la primera reanuda, aborta con `40001`; el DELETE de la fila restante no se publica y se conserva la fila de otro prefijo.
+
+La cobertura de conflictos REPEATABLE READ abarca ahora UPDATE y DELETE por rango compuesto identificable; siguen pendientes predicados no materializables, filas sin PK/UNIQUE y otros huecos de concurrencia. Test focalizado; `tools/check.sh` pasó (106 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
