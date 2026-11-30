@@ -1408,6 +1408,7 @@ struct RowWriteTargets {
 
 fn sql_literal_for_row_lock(value: &Scalar) -> Option<String> {
     match value {
+        Scalar::Null => Some("NULL".into()),
         Scalar::Boolean(value) => Some(value.to_string()),
         Scalar::Byte(value) => Some(value.to_string()),
         Scalar::Short(value) => Some(value.to_string()),
@@ -1415,13 +1416,15 @@ fn sql_literal_for_row_lock(value: &Scalar) -> Option<String> {
         Scalar::Long(value) => Some(value.to_string()),
         Scalar::Float(value) if value.is_finite() => Some(value.to_string()),
         Scalar::Double(value) if value.is_finite() => Some(value.to_string()),
+        Scalar::Char(value) => {
+            let value = char::from_u32(u32::from(*value))?;
+            Some(format!("'{}'", value.to_string().replace('\'', "''")))
+        }
         Scalar::Text(value) => Some(format!("'{}'", value.replace('\'', "''"))),
-        Scalar::Null
-        | Scalar::Char(_)
-        | Scalar::Float(_)
-        | Scalar::Double(_)
-        | Scalar::Date(_)
-        | Scalar::Timestamp(_) => None,
+        Scalar::Date(_) | Scalar::Timestamp(_) => {
+            Some(format!("'{}'", value.to_string().replace('\'', "''")))
+        }
+        Scalar::Float(_) | Scalar::Double(_) => None,
     }
 }
 
@@ -1438,7 +1441,11 @@ fn row_write_target_predicate(targets: &RowWriteTableTargets) -> Option<String> 
         for (column, value) in targets.identity_columns.iter().zip(values) {
             let literal = sql_literal_for_row_lock(value)?;
             let column = format!("\"{}\"", column.replace('"', "\"\""));
-            components.push(format!("{column} = {literal}"));
+            components.push(if value.is_null() {
+                format!("{column} IS NULL")
+            } else {
+                format!("{column} = {literal}")
+            });
         }
         alternatives.push(format!("({})", components.join(" AND ")));
     }
@@ -1499,6 +1506,7 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
                 unique_constraints.entry(name).or_default().push(index);
             }
         }
+        let identity_is_primary = !primary_key_indexes.is_empty();
         if primary_key_indexes.is_empty() {
             let mut candidates = unique_constraints.iter().collect::<Vec<_>>();
             candidates.sort_by(|left, right| left.0.cmp(right.0));
@@ -1506,7 +1514,10 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
                 primary_key_indexes.clone_from(indexes);
             }
         }
-        if primary_key_indexes.is_empty() || mutation.predicate.is_empty() {
+        if primary_key_indexes.is_empty() {
+            continue;
+        }
+        if mutation.predicate.is_empty() {
             continue;
         }
         let identity_columns = primary_key_indexes
@@ -1543,6 +1554,15 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
             continue;
         };
         if selected.rows.len() > 4096 {
+            continue;
+        }
+        if !identity_is_primary
+            && selected.rows.iter().any(|row| {
+                primary_key_indexes
+                    .iter()
+                    .any(|index| row[*index].is_null())
+            })
+        {
             continue;
         }
         let assignment_values = mutation
@@ -1608,7 +1628,7 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
                 break;
             }
             let key = values.iter().map(CascadeValueKey::from).collect::<Vec<_>>();
-            let new_primary_key = if mutation.delete {
+            let new_identity = if mutation.delete {
                 None
             } else {
                 primary_key_indexes
@@ -1624,11 +1644,11 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
                         } else {
                             row[*index].clone()
                         };
-                        (!value.is_null()).then(|| CascadeValueKey::from(&value))
+                        Some(CascadeValueKey::from(&value))
                     })
                     .collect::<Option<Vec<_>>>()
             };
-            if let Some(new_key) = new_primary_key {
+            if let Some(new_key) = new_identity {
                 if new_key != key {
                     table_locks.insert((database.clone(), mutation.table_name.clone(), new_key));
                 }
