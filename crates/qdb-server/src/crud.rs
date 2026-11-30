@@ -4358,9 +4358,92 @@ fn execute_one_at(
     if is_update(sql) || is_delete(sql) {
         return execute_mutation_at(data_dir, sql, transaction_timestamp);
     }
+    if let Some((default_label, alias)) = parse_clock_select_without_from(sql) {
+        let timestamp = match transaction_timestamp {
+            Some(timestamp) => timestamp,
+            None => current_timestamp_micros()?,
+        };
+        return Ok(QueryResult {
+            columns: vec![alias.unwrap_or(default_label)],
+            column_types: vec![qdb_types::TAG_TIMESTAMP],
+            timestamp_index: -1,
+            rows: vec![vec![Scalar::Timestamp(timestamp)]],
+        });
+    }
     let timestamp_sql =
         transaction_timestamp.map(|timestamp| rewrite_transaction_timestamp(sql, timestamp));
     execute_select(data_dir, timestamp_sql.as_deref().unwrap_or(sql))
+}
+
+fn parse_clock_select_without_from(sql: &str) -> Option<(String, Option<String>)> {
+    let statement = sql.trim().trim_end_matches(';').trim();
+    let lower = statement.to_ascii_lowercase();
+    let select_end = skip_keyword(&lower, 0, "select").ok()?;
+    let projection = skip_space(statement, select_end);
+    let lower_projection = statement[projection..].to_ascii_lowercase();
+    let (default_label, expression_end) = if lower_projection.starts_with("current_timestamp")
+        && lower_projection
+            .as_bytes()
+            .get("current_timestamp".len())
+            .is_none_or(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')))
+    {
+        ("current_timestamp", projection + "current_timestamp".len())
+    } else if lower_projection.starts_with("now")
+        && lower_projection
+            .as_bytes()
+            .get(3)
+            .is_none_or(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')))
+    {
+        let mut open = projection + 3;
+        while statement
+            .as_bytes()
+            .get(open)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            open += 1;
+        }
+        if statement.as_bytes().get(open) != Some(&b'(') {
+            return None;
+        }
+        let mut close = open + 1;
+        while statement
+            .as_bytes()
+            .get(close)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            close += 1;
+        }
+        if statement.as_bytes().get(close) != Some(&b')') {
+            return None;
+        }
+        ("now", close + 1)
+    } else {
+        return None;
+    };
+    let alias_start = skip_space(statement, expression_end);
+    if alias_start == statement.len() {
+        return Some((default_label.to_string(), None));
+    }
+    let rest = &statement[alias_start..];
+    let rest_lower = rest.to_ascii_lowercase();
+    let alias_sql = if rest_lower.starts_with("as ")
+        || rest_lower.starts_with("as\t")
+        || rest_lower.starts_with("as\n")
+    {
+        &rest[2..]
+    } else {
+        rest
+    };
+    let (alias, end) = read_identifier(alias_sql, 0).ok()?;
+    if !alias_sql[end..].trim().is_empty()
+        || matches!(
+            alias.to_ascii_lowercase().as_str(),
+            "from" | "where" | "limit"
+        )
+    {
+        return None;
+    }
+    Some((default_label.to_string(), Some(alias)))
 }
 
 fn rewrite_transaction_timestamp(sql: &str, timestamp_micros: i64) -> String {
@@ -11814,6 +11897,24 @@ mod tests {
         execute(&root, "INSERT INTO transaction_clock_reads VALUES (1)").unwrap();
         let mut session = Session::new();
         session.execute(&root, "BEGIN").unwrap();
+        let constant_timestamp = session.execute(&root, "SELECT CURRENT_TIMESTAMP").unwrap();
+        assert_eq!(constant_timestamp.columns, vec!["current_timestamp"]);
+        assert_eq!(
+            constant_timestamp.column_types,
+            vec![qdb_types::TAG_TIMESTAMP]
+        );
+        assert_eq!(
+            constant_timestamp.rows,
+            vec![vec![Scalar::Timestamp(
+                session.transaction_timestamp_micros.unwrap()
+            )]]
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let aliased_now = session
+            .execute(&root, "SELECT now() AS transaction_clock")
+            .unwrap();
+        assert_eq!(aliased_now.columns, vec!["transaction_clock"]);
+        assert_eq!(aliased_now.rows, constant_timestamp.rows);
         let selected_timestamp = session
             .execute(
                 &root,
@@ -11880,6 +11981,19 @@ mod tests {
             .unwrap();
         assert_eq!(first.rows, second.rows);
         session.execute(&root, "COMMIT").unwrap();
+        let autocommit_timestamp = execute(&root, "SELECT CURRENT_TIMESTAMP").unwrap();
+        assert_eq!(autocommit_timestamp.columns, vec!["current_timestamp"]);
+        assert_eq!(
+            autocommit_timestamp.column_types,
+            vec![qdb_types::TAG_TIMESTAMP]
+        );
+        assert!(matches!(
+            autocommit_timestamp
+                .rows
+                .first()
+                .and_then(|row| row.first()),
+            Some(Scalar::Timestamp(_))
+        ));
         fs::remove_dir_all(root).unwrap();
     }
 
