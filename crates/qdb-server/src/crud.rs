@@ -1673,6 +1673,62 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
     targets
 }
 
+fn committed_row_target_changed(
+    snapshot_dir: &Path,
+    data_dir: &Path,
+    targets: &RowWriteTargets,
+) -> Result<bool, Error> {
+    for (table_name, table_targets) in &targets.tables {
+        let snapshot = open_table(snapshot_dir, table_name)?;
+        let committed = open_table(data_dir, table_name)?;
+        if snapshot.meta.columns.len() != committed.meta.columns.len()
+            || snapshot
+                .meta
+                .columns
+                .iter()
+                .zip(&committed.meta.columns)
+                .any(|(before, after)| before.name != after.name || before.tag != after.tag)
+        {
+            return Ok(true);
+        }
+        let identity_indexes = table_targets
+            .identity_columns
+            .iter()
+            .map(|column| {
+                snapshot
+                    .column_index(column)
+                    .ok_or_else(|| Error::new("row lock identity column disappeared"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for expected_identity in table_targets.rows.values() {
+            let locate = |table: &Table| {
+                (0..table.row_count()).find(|row_index| {
+                    identity_indexes.iter().zip(expected_identity).all(
+                        |(column_index, expected)| {
+                            table.columns[*column_index][*row_index] == *expected
+                        },
+                    )
+                })
+            };
+            let Some(snapshot_row) = locate(&snapshot) else {
+                return Ok(true);
+            };
+            let Some(committed_row) = locate(&committed) else {
+                return Ok(true);
+            };
+            let unchanged = snapshot
+                .columns
+                .iter()
+                .zip(&committed.columns)
+                .all(|(before, after)| before[snapshot_row] == after[committed_row]);
+            if !unchanged {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn restrict_mutation_to_row_targets(sql: &str, targets: &RowWriteTargets) -> Option<String> {
     let statements = split_statements(sql).ok()?;
     if statements.len() != 1 {
@@ -3668,6 +3724,98 @@ impl Session {
                         ));
                     };
                     execution_sql = Some(restricted);
+                }
+            }
+        } else if is_transactional_write(sql) && parse_mutation(sql).is_ok() {
+            let targets = row_write_lock_targets(&root, data_dir, sql);
+            if !targets.locks.is_empty() {
+                let waited = match acquire_row_write_locks(&root, &targets.locks) {
+                    Ok(waited) => waited,
+                    Err(error) => {
+                        self.failed = true;
+                        if error.sqlstate.as_deref() == Some("40P01") {
+                            release_row_write_locks(&root);
+                            self.row_write_locks.clear();
+                        }
+                        return Err(error);
+                    }
+                };
+                self.row_write_locks.extend(targets.locks.iter().cloned());
+                if waited {
+                    let _guard = TABLE_LOCK
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let _database_guard = match qdb_storage::DatabaseLock::shared(data_dir) {
+                        Ok(lock) => lock,
+                        Err(error) => {
+                            self.failed = true;
+                            return Err(error);
+                        }
+                    };
+                    match committed_row_target_changed(&root, data_dir, &targets) {
+                        Ok(true) => {
+                            self.failed = true;
+                            return Err(Error::with_sqlstate(
+                                "40001",
+                                "could not serialize access due to concurrent update",
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            self.failed = true;
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        } else if is_transactional_write(sql) {
+            let constraint_targets = insert_row_write_constraint_targets(&root, sql);
+            let database = transaction_database_key(data_dir);
+            let lock_keys = constraint_targets
+                .iter()
+                .map(|target| {
+                    (
+                        database.clone(),
+                        target.table_name.clone(),
+                        target.key.clone(),
+                    )
+                })
+                .collect::<HashSet<_>>();
+            if !lock_keys.is_empty() {
+                let waited = match acquire_row_write_locks(&root, &lock_keys) {
+                    Ok(waited) => waited,
+                    Err(error) => {
+                        self.failed = true;
+                        if error.sqlstate.as_deref() == Some("40P01") {
+                            release_row_write_locks(&root);
+                            self.row_write_locks.clear();
+                        }
+                        return Err(error);
+                    }
+                };
+                self.row_write_locks.extend(lock_keys);
+                if waited {
+                    let _guard = TABLE_LOCK
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let _database_guard = match qdb_storage::DatabaseLock::shared(data_dir) {
+                        Ok(lock) => lock,
+                        Err(error) => {
+                            self.failed = true;
+                            return Err(error);
+                        }
+                    };
+                    match committed_insert_constraint_conflict(data_dir, &constraint_targets) {
+                        Ok(Some(error)) => {
+                            self.failed = true;
+                            return Err(error);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.failed = true;
+                            return Err(error);
+                        }
+                    }
                 }
             }
         }
@@ -7802,16 +7950,22 @@ fn parse_insert(sql: &str) -> Result<ParsedInsert<'_>, Error> {
     })
 }
 
-fn insert_row_write_lock_targets(
+struct InsertConstraintWriteTarget {
+    table_name: String,
+    constraint_name: String,
+    column_indexes: Vec<usize>,
+    key: SerializableRowKey,
+    primary_key: bool,
+}
+
+fn insert_row_write_constraint_targets(
     snapshot_dir: &Path,
-    database_dir: &Path,
     sql: &str,
-) -> HashSet<RowWriteLockKey> {
+) -> Vec<InsertConstraintWriteTarget> {
     let Ok(statements) = split_statements(sql) else {
-        return HashSet::new();
+        return Vec::new();
     };
-    let database = transaction_database_key(database_dir);
-    let mut targets = HashSet::new();
+    let mut targets = Vec::new();
     for statement in statements {
         let Ok(parsed) = parse_insert(statement) else {
             continue;
@@ -7883,8 +8037,8 @@ fn insert_row_write_lock_targets(
                 }
             });
         let unique_constraints = unique_constraints
-            .into_values()
-            .filter(|indexes| indexes.iter().all(|index| !options[*index].unique_deferred))
+            .into_iter()
+            .filter(|(_, indexes)| indexes.iter().all(|index| !options[*index].unique_deferred))
             .collect::<Vec<_>>();
         for values in value_rows {
             let values = if values.trim().is_empty() {
@@ -7987,10 +8141,20 @@ fn insert_row_write_lock_targets(
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(key) = key {
-                    targets.insert((database.clone(), parsed.table_name.clone(), key));
+                    let constraint_name = primary_keys
+                        .first()
+                        .and_then(|index| options[*index].primary_key_name.clone())
+                        .unwrap_or_else(|| format!("{}_pkey", parsed.table_name));
+                    targets.push(InsertConstraintWriteTarget {
+                        table_name: parsed.table_name.clone(),
+                        constraint_name,
+                        column_indexes: primary_keys.clone(),
+                        key,
+                        primary_key: true,
+                    });
                 }
             }
-            for indexes in &unique_constraints {
+            for (constraint_name, indexes) in &unique_constraints {
                 if indexes.iter().any(|index| !lockable[*index]) {
                     continue;
                 }
@@ -8002,12 +8166,72 @@ fn insert_row_write_lock_targets(
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(key) = key {
-                    targets.insert((database.clone(), parsed.table_name.clone(), key));
+                    targets.push(InsertConstraintWriteTarget {
+                        table_name: parsed.table_name.clone(),
+                        constraint_name: constraint_name.clone(),
+                        column_indexes: indexes.clone(),
+                        key,
+                        primary_key: false,
+                    });
                 }
             }
         }
     }
     targets
+}
+
+fn insert_row_write_lock_targets(
+    snapshot_dir: &Path,
+    database_dir: &Path,
+    sql: &str,
+) -> HashSet<RowWriteLockKey> {
+    let database = transaction_database_key(database_dir);
+    insert_row_write_constraint_targets(snapshot_dir, sql)
+        .into_iter()
+        .map(|target| (database.clone(), target.table_name, target.key))
+        .collect()
+}
+
+fn committed_insert_constraint_conflict(
+    data_dir: &Path,
+    targets: &[InsertConstraintWriteTarget],
+) -> Result<Option<Error>, Error> {
+    for target in targets {
+        let Ok(table) = open_table(data_dir, &target.table_name) else {
+            continue;
+        };
+        if target
+            .column_indexes
+            .iter()
+            .any(|index| *index >= table.meta.columns.len())
+        {
+            continue;
+        }
+        for row_index in 0..table.row_count() {
+            let values = target
+                .column_indexes
+                .iter()
+                .map(|index| &table.columns[*index][row_index])
+                .collect::<Vec<_>>();
+            if !target.primary_key && values.iter().any(|value| value.is_null()) {
+                continue;
+            }
+            let key = values
+                .iter()
+                .map(|value| CascadeValueKey::from(*value))
+                .collect::<SerializableRowKey>();
+            if key == target.key {
+                return Ok(Some(Error::with_sqlstate(
+                    "23505",
+                    format!(
+                        "duplicate key value violates unique constraint \"{}\"",
+                        target.constraint_name
+                    ),
+                )));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn parse_literal(literal: &str) -> Result<Scalar, Error> {
@@ -11350,6 +11574,85 @@ mod tests {
     }
 
     #[test]
+    fn repeatable_read_unique_insert_waits_and_checks_latest_committed_rows() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE repeatable_unique_rows (id bigint PRIMARY KEY, email text UNIQUE)",
+        )
+        .unwrap();
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second
+            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        second
+            .execute(&root, "SELECT id FROM repeatable_unique_rows")
+            .unwrap();
+        first
+            .execute(
+                &root,
+                "INSERT INTO repeatable_unique_rows VALUES (1, 'same@example.test')",
+            )
+            .unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let second_owner = second.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let outcome = match second.execute(
+                &root_for_thread,
+                "INSERT INTO repeatable_unique_rows VALUES (2, 'same@example.test')",
+            ) {
+                Ok(_) => {
+                    second.execute(&root_for_thread, "COMMIT").unwrap();
+                    (None, second.status())
+                }
+                Err(error) => {
+                    let sqlstate = error.sqlstate;
+                    let status = second.status();
+                    second.execute(&root_for_thread, "ROLLBACK").unwrap();
+                    (sqlstate, status)
+                }
+            };
+            done_tx.send(outcome).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&second_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "REPEATABLE READ INSERT did not wait for the unique key"
+            );
+            std::thread::yield_now();
+        }
+        first.execute(&root, "COMMIT").unwrap();
+        let (sqlstate, status) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(sqlstate.as_deref(), Some("23505"));
+        assert_eq!(status, b'E');
+        assert_eq!(
+            open_table(&root, "repeatable_unique_rows")
+                .unwrap()
+                .row_count(),
+            1
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn update_unique_key_locks_old_and_new_values_for_concurrent_insert() {
         let root = data_dir();
         execute(
@@ -11562,6 +11865,81 @@ mod tests {
         let table = open_table(&root, "unique_identity_rows").unwrap();
         assert_eq!(table.columns[1], vec![Scalar::Text("renamed".into())]);
         assert_eq!(table.columns[2], vec![Scalar::Text("before".into())]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeatable_read_update_waits_and_aborts_if_target_row_changed() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE repeatable_update_rows (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO repeatable_update_rows VALUES (1, 0)").unwrap();
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second
+            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        second
+            .execute(&root, "SELECT id FROM repeatable_update_rows")
+            .unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE repeatable_update_rows SET value = 10 WHERE id = 1",
+            )
+            .unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let second_owner = second.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let outcome = match second.execute(
+                &root_for_thread,
+                "UPDATE repeatable_update_rows SET value = 20 WHERE id = 1",
+            ) {
+                Ok(_) => (None, second.status()),
+                Err(error) => {
+                    let sqlstate = error.sqlstate;
+                    let status = second.status();
+                    second.execute(&root_for_thread, "ROLLBACK").unwrap();
+                    (sqlstate, status)
+                }
+            };
+            done_tx.send(outcome).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&second_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "REPEATABLE READ UPDATE did not wait for the row lock"
+            );
+            std::thread::yield_now();
+        }
+        first.execute(&root, "COMMIT").unwrap();
+        let (sqlstate, status) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(sqlstate.as_deref(), Some("40001"));
+        assert_eq!(status, b'E');
+        assert_eq!(
+            open_table(&root, "repeatable_update_rows").unwrap().columns[1],
+            vec![Scalar::Long(10)]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -12120,15 +12498,50 @@ mod tests {
                 "UPDATE repeatable_write_rows SET value = 12 WHERE id = 1",
             )
             .unwrap();
-        second
-            .execute(
-                &root,
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let second_owner = second.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = second.execute(
+                &root_for_thread,
                 "UPDATE repeatable_write_rows SET value = 13 WHERE id = 1",
-            )
-            .unwrap();
+            );
+            let outcome = match result {
+                Ok(_) => (None, second.status()),
+                Err(error) => {
+                    let sqlstate = error.sqlstate;
+                    let status = second.status();
+                    second.execute(&root_for_thread, "ROLLBACK").unwrap();
+                    (sqlstate, status)
+                }
+            };
+            done_tx.send(outcome).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&second_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "same-row REPEATABLE READ UPDATE did not wait for the row lock"
+            );
+            std::thread::yield_now();
+        }
         first.execute(&root, "COMMIT").unwrap();
-        let conflict = second.execute(&root, "COMMIT");
-        assert!(conflict.is_err(), "{conflict:?}");
+        let (sqlstate, status) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(sqlstate.as_deref(), Some("40001"));
+        assert_eq!(status, b'E');
         assert_eq!(
             open_table(&root, "repeatable_write_rows").unwrap().columns[1],
             vec![Scalar::Long(12), Scalar::Long(22)]
