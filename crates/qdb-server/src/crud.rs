@@ -12074,17 +12074,24 @@ mod tests {
         let first = session
             .execute(
                 &root,
-                "UPDATE transaction_clock_updates SET updated_at = current_timestamp WHERE id = 1 RETURNING updated_at",
+                "UPDATE transaction_clock_updates SET updated_at = current_timestamp(3) WHERE id = 1 RETURNING updated_at",
             )
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(10));
         let second = session
             .execute(
                 &root,
-                "UPDATE transaction_clock_updates SET updated_at = current_timestamp WHERE id = 2 RETURNING updated_at",
+                "UPDATE transaction_clock_updates SET updated_at = current_timestamp(3) WHERE id = 2 RETURNING updated_at",
             )
             .unwrap();
         assert_eq!(first.rows, second.rows);
+        assert_eq!(
+            first.rows,
+            vec![vec![Scalar::Timestamp(round_timestamp_precision(
+                session.transaction_timestamp_micros.unwrap(),
+                3,
+            ))]]
+        );
         session.execute(&root, "COMMIT").unwrap();
         let autocommit_timestamp = execute(&root, "SELECT CURRENT_TIMESTAMP").unwrap();
         assert_eq!(autocommit_timestamp.columns, vec!["current_timestamp"]);
