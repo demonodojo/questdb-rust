@@ -271,6 +271,34 @@ fn serializable_row_keys_conflict(
     if read_key == write_key {
         return true;
     }
+    if read_key.len() == 1 {
+        if let CascadeValueKey::CompositePrefixRange {
+            prefix,
+            lower,
+            upper,
+        } = &read_key[0]
+        {
+            if write_key.len() != prefix.len() + 1 || write_key[..prefix.len()] != prefix[..] {
+                return false;
+            }
+            let value = match write_key.last().unwrap() {
+                CascadeValueKey::Byte(value) => i128::from(*value),
+                CascadeValueKey::Short(value) => i128::from(*value),
+                CascadeValueKey::Char(value) => i128::from(*value),
+                CascadeValueKey::Int(value) => i128::from(*value),
+                CascadeValueKey::Long(value) => i128::from(*value),
+                CascadeValueKey::Date(value) | CascadeValueKey::Timestamp(value) => {
+                    i128::from(*value)
+                }
+                _ => return false,
+            };
+            let after_lower = lower
+                .is_none_or(|(bound, inclusive)| value > bound || (inclusive && value == bound));
+            let before_upper = upper
+                .is_none_or(|(bound, inclusive)| value < bound || (inclusive && value == bound));
+            return after_lower && before_upper;
+        }
+    }
     if read_key.len() != 1 || write_key.len() != 1 {
         return false;
     }
@@ -291,6 +319,207 @@ fn serializable_row_keys_conflict(
     let before_upper =
         upper.is_none_or(|(bound, inclusive)| value < bound || (inclusive && value == bound));
     after_lower && before_upper
+}
+
+fn serializable_filter_composite_integer_ranges(
+    filter: &Filter,
+    primary_keys: &[(String, i32)],
+) -> Option<HashSet<SerializableRowKey>> {
+    if primary_keys.len() < 2
+        || primary_keys[..primary_keys.len() - 1]
+            .iter()
+            .any(|(_, tag)| !matches!(*tag, TAG_BYTE | TAG_SHORT | TAG_CHAR | TAG_INT | TAG_LONG))
+        || !matches!(
+            primary_keys.last()?.1,
+            TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG
+        )
+    {
+        return None;
+    }
+
+    fn key(value: &Scalar, tag: i32) -> CascadeValueKey {
+        match (tag, value) {
+            (TAG_BYTE, Scalar::Int(value)) => CascadeValueKey::Byte(*value as i8),
+            (TAG_SHORT, Scalar::Int(value)) => CascadeValueKey::Short(*value as i16),
+            (TAG_CHAR, Scalar::Int(value)) => CascadeValueKey::Char(*value as u16),
+            (TAG_INT, Scalar::Long(value)) => CascadeValueKey::Int(*value as i32),
+            (TAG_LONG, Scalar::Int(value)) => CascadeValueKey::Long(i64::from(*value)),
+            _ => CascadeValueKey::from(value),
+        }
+    }
+
+    fn number(value: &Scalar) -> Option<i128> {
+        match value {
+            Scalar::Byte(value) => Some(i128::from(*value)),
+            Scalar::Short(value) => Some(i128::from(*value)),
+            Scalar::Int(value) => Some(i128::from(*value)),
+            Scalar::Long(value) => Some(i128::from(*value)),
+            _ => None,
+        }
+    }
+
+    type Range = (Option<(i128, bool)>, Option<(i128, bool)>);
+    fn intersect(left: Range, right: Range) -> Option<Range> {
+        let lower = match (left.0, right.0) {
+            (Some(a), Some(b)) if a.0 > b.0 => Some(a),
+            (Some(a), Some(b)) if b.0 > a.0 => Some(b),
+            (Some(a), Some(b)) => Some((a.0, a.1 && b.1)),
+            (Some(bound), None) | (None, Some(bound)) => Some(bound),
+            (None, None) => None,
+        };
+        let upper = match (left.1, right.1) {
+            (Some(a), Some(b)) if a.0 < b.0 => Some(a),
+            (Some(a), Some(b)) if b.0 < a.0 => Some(b),
+            (Some(a), Some(b)) => Some((a.0, a.1 && b.1)),
+            (Some(bound), None) | (None, Some(bound)) => Some(bound),
+            (None, None) => None,
+        };
+        match (lower, upper) {
+            (Some((low, low_inclusive)), Some((high, high_inclusive)))
+                if low > high || (low == high && !(low_inclusive && high_inclusive)) =>
+            {
+                None
+            }
+            _ => Some((lower, upper)),
+        }
+    }
+
+    let columns = primary_keys
+        .iter()
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let mut terms = Vec::new();
+    fn flatten<'a>(filter: &'a Filter, terms: &mut Vec<&'a Filter>) {
+        if let Filter::And(left, right) = filter {
+            flatten(left, terms);
+            flatten(right, terms);
+        } else {
+            terms.push(filter);
+        }
+    }
+    flatten(filter, &mut terms);
+
+    let column_index = |column: &str| {
+        let name = column.rsplit('.').next().unwrap_or(column);
+        columns
+            .iter()
+            .position(|key| name.eq_ignore_ascii_case(key))
+    };
+    let mut prefix_values = Vec::<HashSet<CascadeValueKey>>::new();
+    for (index, (_, tag)) in primary_keys[..primary_keys.len() - 1].iter().enumerate() {
+        let mut values: Option<HashSet<CascadeValueKey>> = None;
+        for term in &terms {
+            let candidates = match term {
+                Filter::Compare {
+                    column,
+                    op: CmpOp::Eq,
+                    literal,
+                } if column_index(column) == Some(index) => {
+                    Some(HashSet::from([key(literal, *tag)]))
+                }
+                Filter::InList {
+                    column,
+                    items,
+                    negated: false,
+                    ..
+                } if column_index(column) == Some(index) => {
+                    Some(items.iter().map(|value| key(value, *tag)).collect())
+                }
+                _ => None,
+            };
+            if let Some(candidates) = candidates {
+                values = Some(match values {
+                    Some(current) => current.intersection(&candidates).cloned().collect(),
+                    None => candidates,
+                });
+            }
+        }
+        let values = values?;
+        if values.is_empty() {
+            return Some(HashSet::new());
+        }
+        prefix_values.push(values);
+    }
+
+    let last_index = primary_keys.len() - 1;
+    let mut ranges = Vec::new();
+    let mut has_range = false;
+    for term in &terms {
+        let range = match term {
+            Filter::Compare {
+                column,
+                op,
+                literal,
+            } if column_index(column) == Some(last_index) => {
+                let value = number(literal)?;
+                Some(match op {
+                    CmpOp::Eq => (Some((value, true)), Some((value, true))),
+                    CmpOp::Gt => (Some((value, false)), None),
+                    CmpOp::GtEq => (Some((value, true)), None),
+                    CmpOp::Lt => (None, Some((value, false))),
+                    CmpOp::LtEq => (None, Some((value, true))),
+                    CmpOp::NotEq => continue,
+                })
+            }
+            Filter::Between {
+                column,
+                low,
+                high,
+                negated: false,
+            } if column_index(column) == Some(last_index) => {
+                Some((Some((number(low)?, true)), Some((number(high)?, true))))
+            }
+            _ => None,
+        };
+        if let Some(range) = range {
+            ranges = if !has_range {
+                has_range = true;
+                vec![range]
+            } else {
+                ranges
+                    .iter()
+                    .filter_map(|current| intersect(*current, range))
+                    .collect()
+            };
+        }
+    }
+    if !has_range {
+        return None;
+    }
+    if ranges.is_empty() {
+        return Some(HashSet::new());
+    }
+
+    let mut prefixes = HashSet::from([Vec::new()]);
+    for values in prefix_values {
+        let capacity = prefixes.len().checked_mul(values.len())?;
+        if capacity.checked_mul(ranges.len())? > 4096 {
+            return None;
+        }
+        let mut expanded = HashSet::with_capacity(capacity);
+        for prefix in &prefixes {
+            for value in &values {
+                let mut next = prefix.clone();
+                next.push(value.clone());
+                expanded.insert(next);
+            }
+        }
+        prefixes = expanded;
+    }
+    Some(
+        prefixes
+            .into_iter()
+            .flat_map(|prefix| {
+                ranges.iter().map(move |(lower, upper)| {
+                    vec![CascadeValueKey::CompositePrefixRange {
+                        prefix: prefix.clone(),
+                        lower: *lower,
+                        upper: *upper,
+                    }]
+                })
+            })
+            .collect(),
+    )
 }
 
 fn serializable_path_exists(
@@ -1290,15 +1519,17 @@ fn serializable_read_targets(
                     })
                     .collect::<Vec<_>>();
                 let filter = query.filter.as_ref()?;
-                serializable_filter_point_keys(filter, &primary_keys).or_else(|| {
-                    (primary_keys.len() == 1).then(|| {
-                        serializable_filter_integer_ranges(
-                            filter,
-                            &primary_keys[0].0,
-                            primary_keys[0].1,
-                        )
-                    })?
-                })
+                serializable_filter_point_keys(filter, &primary_keys)
+                    .or_else(|| {
+                        (primary_keys.len() == 1).then(|| {
+                            serializable_filter_integer_ranges(
+                                filter,
+                                &primary_keys[0].0,
+                                primary_keys[0].1,
+                            )
+                        })?
+                    })
+                    .or_else(|| serializable_filter_composite_integer_ranges(filter, &primary_keys))
             })
         } else {
             None
@@ -1383,15 +1614,17 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
             continue;
         };
         if let Some(points) = query.filter.as_ref().and_then(|filter| {
-            serializable_filter_point_keys(filter, &primary_keys).or_else(|| {
-                (primary_keys.len() == 1).then(|| {
-                    serializable_filter_integer_ranges(
-                        filter,
-                        &primary_keys[0].0,
-                        primary_keys[0].1,
-                    )
-                })?
-            })
+            serializable_filter_point_keys(filter, &primary_keys)
+                .or_else(|| {
+                    (primary_keys.len() == 1).then(|| {
+                        serializable_filter_integer_ranges(
+                            filter,
+                            &primary_keys[0].0,
+                            primary_keys[0].1,
+                        )
+                    })?
+                })
+                .or_else(|| serializable_filter_composite_integer_ranges(filter, &primary_keys))
         }) {
             targets
                 .entry(OsString::from(table_name))
@@ -6989,6 +7222,11 @@ struct CascadeChange {
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum CascadeValueKey {
     IntegerRange {
+        lower: Option<(i128, bool)>,
+        upper: Option<(i128, bool)>,
+    },
+    CompositePrefixRange {
+        prefix: Vec<CascadeValueKey>,
         lower: Option<(i128, bool)>,
         upper: Option<(i128, bool)>,
     },
@@ -13425,6 +13663,119 @@ mod tests {
         reader.execute(&root, "COMMIT").unwrap();
         writer.execute(&root, "COMMIT").unwrap();
         assert_eq!(open_table(&root, "ssi_range_rows").unwrap().row_count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_composite_primary_key_ranges_detect_only_matching_phantoms() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_composite_range_rows (tenant_id bigint, sequence_id bigint, active boolean, PRIMARY KEY (tenant_id, sequence_id))",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_composite_range_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_composite_range_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        let mut reader = Session::new();
+        let mut writer = Session::new();
+        reader
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        writer
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "SELECT sequence_id FROM ssi_composite_range_rows WHERE tenant_id = 7 AND sequence_id >= 10 AND sequence_id < 20",
+            )
+            .unwrap();
+        writer
+            .execute(
+                &root,
+                "SELECT active FROM ssi_composite_range_guard WHERE id = 1",
+            )
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "UPDATE ssi_composite_range_guard SET active = false WHERE id = 1",
+            )
+            .unwrap();
+        writer
+            .execute(
+                &root,
+                "INSERT INTO ssi_composite_range_rows VALUES (7, 15, true)",
+            )
+            .unwrap();
+        reader.execute(&root, "COMMIT").unwrap();
+        let serialization_failure = writer.execute(&root, "COMMIT");
+        assert_eq!(
+            serialization_failure.unwrap_err().sqlstate.as_deref(),
+            Some("40001")
+        );
+        assert_eq!(writer.status(), b'I');
+        assert_eq!(
+            open_table(&root, "ssi_composite_range_rows")
+                .unwrap()
+                .row_count(),
+            0
+        );
+
+        execute(
+            &root,
+            "UPDATE ssi_composite_range_guard SET active = true WHERE id = 1",
+        )
+        .unwrap();
+        let mut reader = Session::new();
+        let mut writer = Session::new();
+        reader
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        writer
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "SELECT sequence_id FROM ssi_composite_range_rows WHERE tenant_id = 7 AND sequence_id >= 10 AND sequence_id < 20",
+            )
+            .unwrap();
+        writer
+            .execute(
+                &root,
+                "SELECT active FROM ssi_composite_range_guard WHERE id = 1",
+            )
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "UPDATE ssi_composite_range_guard SET active = false WHERE id = 1",
+            )
+            .unwrap();
+        writer
+            .execute(
+                &root,
+                "INSERT INTO ssi_composite_range_rows VALUES (7, 25, true)",
+            )
+            .unwrap();
+        reader.execute(&root, "COMMIT").unwrap();
+        writer.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "ssi_composite_range_rows")
+                .unwrap()
+                .row_count(),
+            1
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
