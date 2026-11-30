@@ -1396,7 +1396,7 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
 
 #[derive(Default)]
 struct RowWriteTableTargets {
-    primary_key_columns: Vec<String>,
+    identity_columns: Vec<String>,
     rows: HashMap<SerializableRowKey, Vec<Scalar>>,
 }
 
@@ -1431,11 +1431,11 @@ fn row_write_target_predicate(targets: &RowWriteTableTargets) -> Option<String> 
     }
     let mut alternatives = Vec::with_capacity(targets.rows.len());
     for values in targets.rows.values() {
-        if values.len() != targets.primary_key_columns.len() {
+        if values.len() != targets.identity_columns.len() {
             return None;
         }
         let mut components = Vec::with_capacity(values.len());
-        for (column, value) in targets.primary_key_columns.iter().zip(values) {
+        for (column, value) in targets.identity_columns.iter().zip(values) {
             let literal = sql_literal_for_row_lock(value)?;
             let column = format!("\"{}\"", column.replace('"', "\"\""));
             components.push(format!("{column} = {literal}"));
@@ -1471,54 +1471,21 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
         let Ok(options) = load_schema_options(snapshot_dir, &mutation.table_name, &table) else {
             continue;
         };
-        let primary_keys = options
+        let mut primary_key_indexes = options
             .iter()
             .enumerate()
-            .filter(|(_, option)| option.primary_key)
-            .map(|(index, _)| {
-                (
-                    table.meta.columns[index].name.clone(),
-                    table.meta.columns[index].tag,
-                )
+            .filter_map(|(index, option)| {
+                (option.primary_key && !option.primary_key_deferred).then_some(index)
             })
-            .collect::<Vec<_>>();
-        if primary_keys.is_empty() || mutation.predicate.is_empty() {
-            continue;
-        }
-        let query = format!(
-            "SELECT * FROM {} WHERE {}",
-            mutation.table_name, mutation.predicate
-        );
-        let Ok(parsed_query) = parse_query(&query) else {
-            continue;
-        };
-        let Some(filter) = parsed_query.filter.as_ref() else {
-            continue;
-        };
-        let point_filter = serializable_filter_point_keys(filter, &primary_keys);
-        let range_filter = (primary_keys.len() == 1).then(|| {
-            serializable_filter_integer_ranges(filter, &primary_keys[0].0, primary_keys[0].1)
-        });
-        if point_filter.is_none() && range_filter.flatten().is_none() {
-            continue;
-        }
-        let Ok(selected) = execute_sql(snapshot_dir, &query) else {
-            continue;
-        };
-        if selected.rows.len() > 4096 {
-            continue;
-        }
-        let primary_key_indexes = options
-            .iter()
-            .enumerate()
-            .filter_map(|(index, option)| option.primary_key.then_some(index))
             .collect::<Vec<_>>();
         let mut unique_constraints = HashMap::<String, Vec<usize>>::new();
         for (index, option) in options.iter().enumerate() {
-            if option.unique
-                && ((option.primary_key && !option.primary_key_deferred)
-                    || (!option.primary_key && !option.unique_deferred))
-            {
+            let immediate = if option.primary_key {
+                !option.primary_key_deferred
+            } else {
+                option.unique && !option.unique_deferred
+            };
+            if immediate {
                 let name = option
                     .unique_name
                     .clone()
@@ -1532,6 +1499,52 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
                 unique_constraints.entry(name).or_default().push(index);
             }
         }
+        if primary_key_indexes.is_empty() {
+            let mut candidates = unique_constraints.iter().collect::<Vec<_>>();
+            candidates.sort_by(|left, right| left.0.cmp(right.0));
+            if let Some((_, indexes)) = candidates.first() {
+                primary_key_indexes.clone_from(indexes);
+            }
+        }
+        if primary_key_indexes.is_empty() || mutation.predicate.is_empty() {
+            continue;
+        }
+        let identity_columns = primary_key_indexes
+            .iter()
+            .map(|index| {
+                (
+                    table.meta.columns[*index].name.clone(),
+                    table.meta.columns[*index].tag,
+                )
+            })
+            .collect::<Vec<_>>();
+        let query = format!(
+            "SELECT * FROM {} WHERE {}",
+            mutation.table_name, mutation.predicate
+        );
+        let Ok(parsed_query) = parse_query(&query) else {
+            continue;
+        };
+        let Some(filter) = parsed_query.filter.as_ref() else {
+            continue;
+        };
+        let point_filter = serializable_filter_point_keys(filter, &identity_columns);
+        let range_filter = (identity_columns.len() == 1).then(|| {
+            serializable_filter_integer_ranges(
+                filter,
+                &identity_columns[0].0,
+                identity_columns[0].1,
+            )
+        });
+        if point_filter.is_none() && range_filter.flatten().is_none() {
+            continue;
+        }
+        let Ok(selected) = execute_sql(snapshot_dir, &query) else {
+            continue;
+        };
+        if selected.rows.len() > 4096 {
+            continue;
+        }
         let assignment_values = mutation
             .assignments
             .iter()
@@ -1540,12 +1553,13 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
             })
             .collect::<HashMap<_, _>>();
         let mut table_targets = RowWriteTableTargets {
-            primary_key_columns: primary_key_indexes
+            identity_columns: primary_key_indexes
                 .iter()
                 .map(|index| table.meta.columns[*index].name.clone())
                 .collect(),
             rows: HashMap::new(),
         };
+        let mut table_locks = HashSet::new();
         for row in selected.rows {
             for indexes in unique_constraints.values() {
                 let old_key = indexes
@@ -1576,14 +1590,10 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
                     })
                     .flatten();
                 if let Some(old_key) = old_key {
-                    targets
-                        .locks
-                        .insert((database.clone(), mutation.table_name.clone(), old_key));
+                    table_locks.insert((database.clone(), mutation.table_name.clone(), old_key));
                 }
                 if let Some(new_key) = new_key {
-                    targets
-                        .locks
-                        .insert((database.clone(), mutation.table_name.clone(), new_key));
+                    table_locks.insert((database.clone(), mutation.table_name.clone(), new_key));
                 }
             }
             let values = primary_key_indexes
@@ -1620,9 +1630,7 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
             };
             if let Some(new_key) = new_primary_key {
                 if new_key != key {
-                    targets
-                        .locks
-                        .insert((database.clone(), mutation.table_name.clone(), new_key));
+                    table_locks.insert((database.clone(), mutation.table_name.clone(), new_key));
                 }
             }
             table_targets.rows.insert(key, values);
@@ -1630,6 +1638,7 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
         if row_write_target_predicate(&table_targets).is_none() {
             continue;
         }
+        targets.locks.extend(table_locks);
         targets.locks.extend(
             table_targets
                 .rows
@@ -3587,24 +3596,48 @@ impl Session {
             }
             self.row_write_locks.extend(lock_keys.iter().cloned());
             if !lock_keys.is_empty() {
-                let _guard = TABLE_LOCK
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let _database_guard = match qdb_storage::DatabaseLock::shared(data_dir) {
-                    Ok(lock) => lock,
-                    Err(error) => {
+                loop {
+                    {
+                        let _guard = TABLE_LOCK
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let _database_guard = match qdb_storage::DatabaseLock::shared(data_dir) {
+                            Ok(lock) => lock,
+                            Err(error) => {
+                                self.failed = true;
+                                return Err(error);
+                            }
+                        };
+                        if let Err(error) = merge_read_committed_snapshot(
+                            &root,
+                            data_dir,
+                            self.base_entries.as_mut().unwrap(),
+                            &mut self.transaction_base_row_states,
+                        ) {
+                            self.failed = true;
+                            return Err(error);
+                        }
+                    }
+                    let refreshed_insert_locks =
+                        insert_row_write_lock_targets(&root, data_dir, sql);
+                    let additional_locks = refreshed_insert_locks
+                        .difference(&self.row_write_locks)
+                        .cloned()
+                        .collect::<HashSet<_>>();
+                    if additional_locks.is_empty() {
+                        break;
+                    }
+                    if let Err(error) = acquire_row_write_locks(&root, &additional_locks) {
                         self.failed = true;
+                        if error.sqlstate.as_deref() == Some("40P01") {
+                            release_row_write_locks(&root);
+                            self.row_write_locks.clear();
+                        }
                         return Err(error);
                     }
-                };
-                if let Err(error) = merge_read_committed_snapshot(
-                    &root,
-                    data_dir,
-                    self.base_entries.as_mut().unwrap(),
-                    &mut self.transaction_base_row_states,
-                ) {
-                    self.failed = true;
-                    return Err(error);
+                    self.row_write_locks
+                        .extend(additional_locks.iter().cloned());
+                    lock_keys.extend(additional_locks);
                 }
                 if !targets.locks.is_empty() {
                     let restricted = restrict_mutation_to_row_targets(sql, &targets);
@@ -7795,89 +7828,157 @@ fn insert_row_write_lock_targets(
         if primary_keys.is_empty() && unique_constraints.is_empty() {
             continue;
         }
-        let Some(value_rows) = parsed.values else {
-            continue;
-        };
-        let supplied_columns = parsed.columns.unwrap_or_else(|| {
-            table
+        let supplied_columns = match parsed.columns {
+            Some(columns) => columns,
+            None if parsed.values.is_some() => table
                 .meta
                 .columns
                 .iter()
-                .map(|column| column.name.to_ascii_lowercase())
-                .collect()
-        });
-        let primary_positions = primary_keys
+                .map(|column| column.name.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        let value_rows = parsed.values.unwrap_or_else(|| vec![""]);
+        let mut next_id = table
+            .meta
+            .columns
             .iter()
-            .map(|index| {
-                supplied_columns
-                    .iter()
-                    .position(|name| name.eq_ignore_ascii_case(&table.meta.columns[*index].name))
+            .enumerate()
+            .find(|(_, column)| {
+                column.name.eq_ignore_ascii_case("id") && column.tag == qdb_types::TAG_LONG
             })
-            .collect::<Vec<_>>();
+            .map(|(index, _)| {
+                let row_high_water = table.columns[index]
+                    .iter()
+                    .filter_map(|value| match value {
+                        Scalar::Long(value) => Some(*value),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if table.row_count() == 0 {
+                    row_high_water.max(table.txn.txn)
+                } else {
+                    row_high_water
+                }
+            });
         let unique_constraints = unique_constraints
             .into_values()
             .filter(|indexes| indexes.iter().all(|index| !options[*index].unique_deferred))
             .collect::<Vec<_>>();
-        let unique_positions = unique_constraints
-            .iter()
-            .map(|indexes| {
-                indexes
-                    .iter()
-                    .map(|index| {
-                        supplied_columns.iter().position(|name| {
-                            name.eq_ignore_ascii_case(&table.meta.columns[*index].name)
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
         for values in value_rows {
-            let Ok(values) = split_top_level(values, b',') else {
+            let values = if values.trim().is_empty() {
+                Vec::new()
+            } else {
+                let Ok(values) = split_top_level(values, b',') else {
+                    continue;
+                };
+                values
+            };
+            let Ok(supplied_values) = values
+                .iter()
+                .map(|value| parse_literal(value))
+                .collect::<Result<Vec<_>, _>>()
+            else {
                 continue;
             };
-            if supplied_columns.len() != values.len() {
+            if supplied_columns.len() != supplied_values.len() {
+                continue;
+            }
+            let mut row = vec![Scalar::Null; table.meta.columns.len()];
+            let mut provided = vec![false; table.meta.columns.len()];
+            let mut lockable = vec![true; table.meta.columns.len()];
+            let mut valid = true;
+            for ((name, value), raw_value) in
+                supplied_columns.iter().zip(supplied_values).zip(&values)
+            {
+                let Some(index) = table.column_index(name) else {
+                    valid = false;
+                    break;
+                };
+                if matches!(
+                    raw_value.trim().to_ascii_lowercase().as_str(),
+                    "now()" | "current_timestamp"
+                ) {
+                    lockable[index] = false;
+                }
+                let Ok(value) = coerce_value(
+                    value,
+                    table.meta.columns[index].tag,
+                    &table.meta.columns[index].name,
+                ) else {
+                    valid = false;
+                    break;
+                };
+                row[index] = value;
+                provided[index] = true;
+            }
+            if !valid {
+                continue;
+            }
+            for (index, option) in options.iter().enumerate() {
+                if provided[index] {
+                    continue;
+                }
+                if let Some(expression) = &option.default_expr {
+                    if matches!(
+                        expression.trim().to_ascii_lowercase().as_str(),
+                        "now()" | "current_timestamp"
+                    ) {
+                        lockable[index] = false;
+                        continue;
+                    }
+                    let Ok(value) = parse_literal(expression).and_then(|value| {
+                        coerce_value(
+                            value,
+                            table.meta.columns[index].tag,
+                            &table.meta.columns[index].name,
+                        )
+                    }) else {
+                        lockable[index] = false;
+                        continue;
+                    };
+                    row[index] = value;
+                    provided[index] = true;
+                }
+            }
+            for (index, column) in table.meta.columns.iter().enumerate() {
+                if !provided[index]
+                    && column.tag == qdb_types::TAG_TIMESTAMP
+                    && (column.name.ends_with("_at") || column.name == "applied_at")
+                {
+                    lockable[index] = false;
+                }
+            }
+            if supply_native_defaults(&table, &mut row, &mut provided, &mut next_id).is_err() {
                 continue;
             }
             if !primary_keys.is_empty()
-                && primary_positions.iter().all(Option::is_some)
                 && !primary_keys
                     .iter()
                     .any(|index| options[*index].primary_key_deferred)
+                && primary_keys.iter().all(|index| lockable[*index])
             {
                 let key = primary_keys
                     .iter()
-                    .zip(&primary_positions)
-                    .map(|(index, position)| {
-                        let value = parse_literal(values[position.unwrap()]).ok()?;
-                        let value = coerce_value(
-                            value,
-                            table.meta.columns[*index].tag,
-                            &table.meta.columns[*index].name,
-                        )
-                        .ok()?;
-                        (!value.is_null()).then(|| CascadeValueKey::from(&value))
+                    .map(|index| {
+                        let value = &row[*index];
+                        (!value.is_null()).then(|| CascadeValueKey::from(value))
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(key) = key {
                     targets.insert((database.clone(), parsed.table_name.clone(), key));
                 }
             }
-            for (indexes, positions) in unique_constraints.iter().zip(&unique_positions) {
-                if positions.iter().any(Option::is_none) {
+            for indexes in &unique_constraints {
+                if indexes.iter().any(|index| !lockable[*index]) {
                     continue;
                 }
                 let key = indexes
                     .iter()
-                    .zip(positions)
-                    .map(|(index, position)| {
-                        let value = parse_literal(values[position.unwrap()]).ok()?;
-                        let value = coerce_value(
-                            value,
-                            table.meta.columns[*index].tag,
-                            &table.meta.columns[*index].name,
-                        )
-                        .ok()?;
-                        (!value.is_null()).then(|| CascadeValueKey::from(&value))
+                    .map(|index| {
+                        let value = &row[*index];
+                        (!value.is_null()).then(|| CascadeValueKey::from(value))
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(key) = key {
@@ -11025,6 +11126,67 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_generated_primary_keys_refresh_after_waiting() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE concurrent_generated_rows (id bigserial PRIMARY KEY, title text)",
+        )
+        .unwrap();
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(
+                &root,
+                "INSERT INTO concurrent_generated_rows DEFAULT VALUES",
+            )
+            .unwrap();
+        assert_eq!(first.row_write_locks.len(), 1);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let second_owner = second.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = second.execute(
+                &root_for_thread,
+                "INSERT INTO concurrent_generated_rows DEFAULT VALUES RETURNING id",
+            );
+            let _ = second.execute(&root_for_thread, "ROLLBACK");
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&second_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "generated key INSERT did not wait for the same provisional primary key"
+            );
+            std::thread::yield_now();
+        }
+        first.execute(&root, "COMMIT").unwrap();
+        let second_result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_result.rows, vec![vec![Scalar::Long(2)]]);
+        let table = open_table(&root, "concurrent_generated_rows").unwrap();
+        assert_eq!(table.row_count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn concurrent_immediate_unique_insert_waits_and_reports_violation_in_statement() {
         let root = data_dir();
         execute(
@@ -11096,6 +11258,74 @@ mod tests {
                 .row_count(),
             1
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_unique_default_waits_and_reports_violation_in_insert() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE concurrent_unique_default (id bigint PRIMARY KEY, email text DEFAULT 'default@example.test' UNIQUE)",
+        )
+        .unwrap();
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(
+                &root,
+                "INSERT INTO concurrent_unique_default (id) VALUES (1)",
+            )
+            .unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let second_owner = second.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let outcome = match second.execute(
+                &root_for_thread,
+                "INSERT INTO concurrent_unique_default (id) VALUES (2)",
+            ) {
+                Ok(_) => {
+                    second.execute(&root_for_thread, "COMMIT").unwrap();
+                    (None, second.status())
+                }
+                Err(error) => {
+                    let sqlstate = error.sqlstate;
+                    let status = second.status();
+                    second.execute(&root_for_thread, "ROLLBACK").unwrap();
+                    (sqlstate, status)
+                }
+            };
+            done_tx.send(outcome).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&second_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "INSERT did not wait for the unique default value"
+            );
+            std::thread::yield_now();
+        }
+        first.execute(&root, "COMMIT").unwrap();
+        let (sqlstate, status) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(sqlstate.as_deref(), Some("23505"));
+        assert_eq!(status, b'E');
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -11241,6 +11471,77 @@ mod tests {
         let table = open_table(&root, "concurrent_unique_delete").unwrap();
         assert_eq!(table.row_count(), 1);
         assert_eq!(table.columns[0], vec![Scalar::Long(2)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_updates_same_unique_row_without_primary_key() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE unique_identity_rows (id bigint, slug text UNIQUE, value text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO unique_identity_rows VALUES (1, 'original', 'before')",
+        )
+        .unwrap();
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE unique_identity_rows SET slug = 'renamed' WHERE slug = 'original'",
+            )
+            .unwrap();
+        assert_eq!(first.row_write_locks.len(), 2);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let second_owner = second.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let outcome = second
+                .execute(
+                    &root_for_thread,
+                    "UPDATE unique_identity_rows SET value = 'after' WHERE slug = 'original' RETURNING id",
+                )
+                .map(|result| result.rows.len());
+            let _ = second.execute(&root_for_thread, "ROLLBACK");
+            done_tx.send(outcome).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&second_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "UPDATE did not wait for the unique row identity"
+            );
+            std::thread::yield_now();
+        }
+        first.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let table = open_table(&root, "unique_identity_rows").unwrap();
+        assert_eq!(table.columns[1], vec![Scalar::Text("renamed".into())]);
+        assert_eq!(table.columns[2], vec![Scalar::Text("before".into())]);
         fs::remove_dir_all(root).unwrap();
     }
 
