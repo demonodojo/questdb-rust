@@ -4358,7 +4358,161 @@ fn execute_one_at(
     if is_update(sql) || is_delete(sql) {
         return execute_mutation_at(data_dir, sql, transaction_timestamp);
     }
-    execute_select(data_dir, sql)
+    let timestamp_sql =
+        transaction_timestamp.map(|timestamp| rewrite_transaction_timestamp(sql, timestamp));
+    execute_select(data_dir, timestamp_sql.as_deref().unwrap_or(sql))
+}
+
+fn rewrite_transaction_timestamp(sql: &str, timestamp_micros: i64) -> String {
+    let bytes = sql.as_bytes();
+    let replacement = format!("to_timestamp('{timestamp_micros}')");
+    let mut rewritten = String::with_capacity(sql.len());
+    let mut index = 0;
+    let mut copied_until = 0;
+    let mut block_comment_depth = 0usize;
+    let mut single_quoted = false;
+    let mut double_quoted = false;
+    let mut line_comment = false;
+
+    while index < bytes.len() {
+        if line_comment {
+            if bytes[index] == b'\n' {
+                line_comment = false;
+            }
+            index += 1;
+            continue;
+        }
+        if block_comment_depth > 0 {
+            if bytes[index..].starts_with(b"/*") {
+                block_comment_depth += 1;
+                index += 2;
+            } else if bytes[index..].starts_with(b"*/") {
+                block_comment_depth -= 1;
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if single_quoted {
+            if bytes[index] == b'\'' {
+                if bytes.get(index + 1) == Some(&b'\'') {
+                    index += 2;
+                } else {
+                    single_quoted = false;
+                    index += 1;
+                }
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if double_quoted {
+            if bytes[index] == b'"' {
+                if bytes.get(index + 1) == Some(&b'"') {
+                    index += 2;
+                } else {
+                    double_quoted = false;
+                    index += 1;
+                }
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if bytes[index..].starts_with(b"--") {
+            line_comment = true;
+            index += 2;
+            continue;
+        }
+        if bytes[index..].starts_with(b"/*") {
+            block_comment_depth = 1;
+            index += 2;
+            continue;
+        }
+        match bytes[index] {
+            b'\'' => {
+                single_quoted = true;
+                index += 1;
+                continue;
+            }
+            b'"' => {
+                double_quoted = true;
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        let previous_is_identifier = index > 0
+            && (bytes[index - 1].is_ascii_alphanumeric()
+                || matches!(bytes[index - 1], b'_' | b'$' | b'.'));
+        if previous_is_identifier {
+            index += 1;
+            continue;
+        }
+        let current_timestamp_end = index + "current_timestamp".len();
+        let current_timestamp = bytes
+            .get(index..current_timestamp_end)
+            .is_some_and(|token| token.eq_ignore_ascii_case(b"current_timestamp"))
+            && bytes
+                .get(current_timestamp_end)
+                .is_none_or(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')));
+        let now_end = index + 3;
+        let is_now = bytes
+            .get(index..now_end)
+            .is_some_and(|token| token.eq_ignore_ascii_case(b"now"))
+            && bytes
+                .get(now_end)
+                .is_none_or(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')));
+        let mut token_end = if current_timestamp {
+            current_timestamp_end
+        } else if is_now {
+            let mut open = now_end;
+            while bytes.get(open).is_some_and(u8::is_ascii_whitespace) {
+                open += 1;
+            }
+            if bytes.get(open) == Some(&b'(') {
+                let mut close = open + 1;
+                while bytes.get(close).is_some_and(u8::is_ascii_whitespace) {
+                    close += 1;
+                }
+                if bytes.get(close) == Some(&b')') {
+                    close + 1
+                } else {
+                    index += 1;
+                    continue;
+                }
+            } else {
+                index += 1;
+                continue;
+            }
+        } else {
+            index += 1;
+            continue;
+        };
+        if current_timestamp {
+            let mut after = token_end;
+            while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+                after += 1;
+            }
+            if bytes.get(after) == Some(&b'(') {
+                let mut close = after + 1;
+                while bytes.get(close).is_some_and(u8::is_ascii_whitespace) {
+                    close += 1;
+                }
+                if bytes.get(close) == Some(&b')') {
+                    token_end = close + 1;
+                }
+            }
+        }
+        rewritten.push_str(&sql[copied_until..index]);
+        rewritten.push_str(&replacement);
+        index = token_end;
+        copied_until = token_end;
+    }
+    rewritten.push_str(&sql[copied_until..]);
+    rewritten
 }
 
 fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
@@ -11652,8 +11806,25 @@ mod tests {
             "CREATE TABLE transaction_clock_rows (id bigint PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT current_timestamp UNIQUE)",
         )
         .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE transaction_clock_reads (id bigint PRIMARY KEY)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO transaction_clock_reads VALUES (1)").unwrap();
         let mut session = Session::new();
         session.execute(&root, "BEGIN").unwrap();
+        let selected_timestamp = session
+            .execute(
+                &root,
+                "SELECT current_timestamp FROM transaction_clock_reads LIMIT 1",
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let selected_now = session
+            .execute(&root, "SELECT now() FROM transaction_clock_reads LIMIT 1")
+            .unwrap();
+        assert_eq!(selected_timestamp.rows, selected_now.rows);
         let first = session
             .execute(
                 &root,
@@ -11710,6 +11881,17 @@ mod tests {
         assert_eq!(first.rows, second.rows);
         session.execute(&root, "COMMIT").unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transaction_timestamp_rewriter_skips_quoted_text_identifiers_and_comments() {
+        assert_eq!(
+            rewrite_transaction_timestamp(
+                "SELECT current_timestamp, now(), 'now() current_timestamp', \"current_timestamp\" FROM t -- now()\n/* current_timestamp */",
+                123,
+            ),
+            "SELECT to_timestamp('123'), to_timestamp('123'), 'now() current_timestamp', \"current_timestamp\" FROM t -- now()\n/* current_timestamp */"
+        );
     }
 
     #[test]
