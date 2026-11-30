@@ -2628,3 +2628,9 @@ La cobertura conserva el límite de 4096 filas y requiere clave PK/UNIQUE inmedi
 `read_committed_composite_range_delete_waits_and_limits_original_rows` cubre ahora una tabla sin PK identificada por UNIQUE compuesta `(tenant_id, bucket_id, sequence_id)`. Un DELETE por igualdad de prefijo y rango intermedio espera al DELETE concurrente de una fila objetivo; después del COMMIT, `RETURNING` solo devuelve la fila original restante y se conserva la fila de otro prefijo. La regresión prueba tanto locks sobre la identidad UNIQUE compuesta como la reevaluación restringida tras esperar.
 
 El soporte sigue sujeto a una identidad PK/UNIQUE inmediata no nula y el límite de 4096 objetivos; sin clave reconocible o para predicados no materializables se mantienen los límites documentados. Test focalizado; `tools/check.sh` pasó (104 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
+
+## 2026-12-01 — REPEATABLE READ aborta rangos compuestos concurrentemente modificados
+
+`repeatable_read_composite_range_update_aborts_when_a_target_changes` verifica un UPDATE por rango intermedio identificado mediante una UNIQUE compuesta en una tabla sin PK. La transacción fija el snapshot, otra transacción cambia una de las dos filas objetivo y confirma; tras esperar, la primera aborta con `40001` y no publica la actualización de la fila restante. Esto demuestra el conflicto de fila en REPEATABLE READ para las identidades compuestas incorporadas al camino de locks.
+
+La cobertura verifica UPDATE, sin extenderse a todos los predicados ni a filas sin PK/UNIQUE identificable. Test focalizado; `tools/check.sh` pasó (105 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.

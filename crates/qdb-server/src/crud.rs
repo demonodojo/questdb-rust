@@ -13100,6 +13100,91 @@ mod tests {
     }
 
     #[test]
+    fn repeatable_read_composite_range_update_aborts_when_a_target_changes() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE repeatable_composite_range_rows (tenant_id bigint, bucket_id bigint, sequence_id bigint, value bigint, CONSTRAINT repeatable_composite_range_rows_key UNIQUE (tenant_id, bucket_id, sequence_id))",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO repeatable_composite_range_rows VALUES (1, 10, 1, 0), (1, 20, 2, 0), (2, 15, 3, 0)",
+        )
+        .unwrap();
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        second
+            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        second
+            .execute(
+                &root,
+                "SELECT count(*) FROM repeatable_composite_range_rows",
+            )
+            .unwrap();
+        first.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE repeatable_composite_range_rows SET value = 10 WHERE tenant_id = 1 AND bucket_id = 20 AND sequence_id = 2",
+            )
+            .unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let second_owner = second.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let outcome = match second.execute(
+                &root_for_thread,
+                "UPDATE repeatable_composite_range_rows SET value = 20 WHERE tenant_id = 1 AND bucket_id BETWEEN 10 AND 20 AND value = 0",
+            ) {
+                Ok(_) => (None, second.status()),
+                Err(error) => {
+                    let sqlstate = error.sqlstate;
+                    let status = second.status();
+                    second.execute(&root_for_thread, "ROLLBACK").unwrap();
+                    (sqlstate, status)
+                }
+            };
+            done_tx.send(outcome).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&second_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "REPEATABLE READ composite range UPDATE did not wait for the row lock"
+            );
+            std::thread::yield_now();
+        }
+
+        first.execute(&root, "COMMIT").unwrap();
+        let (sqlstate, status) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(sqlstate.as_deref(), Some("40001"));
+        assert_eq!(status, b'E');
+        let rows = open_table(&root, "repeatable_composite_range_rows").unwrap();
+        assert_eq!(
+            rows.columns[3],
+            vec![Scalar::Long(0), Scalar::Long(10), Scalar::Long(0)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn read_committed_update_waits_and_reevaluates_primary_key_predicate() {
         let root = data_dir();
         execute(
