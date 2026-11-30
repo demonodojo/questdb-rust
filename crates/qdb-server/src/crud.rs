@@ -979,9 +979,17 @@ fn execute_transaction_batch(data_dir: &Path, statements: &[&str]) -> Result<Que
 }
 
 fn execute_unlocked(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    execute_unlocked_at(data_dir, sql, None)
+}
+
+fn execute_unlocked_at(
+    data_dir: &Path,
+    sql: &str,
+    transaction_timestamp: Option<i64>,
+) -> Result<QueryResult, Error> {
     let mut result = empty_result();
     for statement in split_statements(sql)? {
-        result = execute_one(data_dir, statement)?;
+        result = execute_one_at(data_dir, statement, transaction_timestamp)?;
     }
     Ok(result)
 }
@@ -1453,7 +1461,17 @@ fn row_write_target_predicate(targets: &RowWriteTableTargets) -> Option<String> 
     Some(format!("({})", alternatives.join(" OR ")))
 }
 
+#[cfg(test)]
 fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -> RowWriteTargets {
+    row_write_lock_targets_at(snapshot_dir, database_dir, sql, None)
+}
+
+fn row_write_lock_targets_at(
+    snapshot_dir: &Path,
+    database_dir: &Path,
+    sql: &str,
+    transaction_timestamp: Option<i64>,
+) -> RowWriteTargets {
     let Ok(statements) = split_statements(sql) else {
         return RowWriteTargets::default();
     };
@@ -1463,7 +1481,7 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
     let database = transaction_database_key(database_dir);
     let mut targets = RowWriteTargets::default();
     for statement in statements {
-        let Ok(mutation) = parse_mutation(statement) else {
+        let Ok(mutation) = parse_mutation_at(statement, transaction_timestamp) else {
             continue;
         };
         let Ok(table) = open_table(snapshot_dir, &mutation.table_name) else {
@@ -2580,6 +2598,7 @@ pub struct Session {
     serializable_write_rows: SerializableRowSets,
     transaction_base_row_states: HashMap<OsString, TransactionRowSnapshot>,
     row_write_locks: HashSet<RowWriteLockKey>,
+    transaction_timestamp_micros: Option<i64>,
     default_transaction: TransactionDefaults,
     pending_default_transaction: Option<TransactionDefaults>,
     transaction_started: bool,
@@ -2623,6 +2642,7 @@ impl Session {
             serializable_write_rows: HashMap::new(),
             transaction_base_row_states: HashMap::new(),
             row_write_locks: HashSet::new(),
+            transaction_timestamp_micros: None,
             default_transaction: TransactionDefaults {
                 isolation: TransactionIsolation::ReadCommitted,
                 read_only: false,
@@ -2888,6 +2908,7 @@ impl Session {
             return Ok(result);
         }
         if self.transaction_root.is_none() && is_transaction_begin(statements[0]) {
+            let transaction_timestamp_micros = current_timestamp_micros()?;
             let options = parse_transaction_begin(statements[0]).unwrap();
             let isolation = options
                 .isolation
@@ -2984,6 +3005,7 @@ impl Session {
             self.serializable_write_rows.clear();
             self.transaction_base_row_states.clear();
             self.row_write_locks.clear();
+            self.transaction_timestamp_micros = Some(transaction_timestamp_micros);
             self.pending_default_transaction = None;
             self.transaction_started = false;
             self.dirty = false;
@@ -3659,9 +3681,15 @@ impl Session {
         }
         let mut execution_sql = None;
         if self.isolation == TransactionIsolation::ReadCommitted && is_transactional_write(sql) {
-            let targets = row_write_lock_targets(&root, data_dir, sql);
+            let targets =
+                row_write_lock_targets_at(&root, data_dir, sql, self.transaction_timestamp_micros);
             let mut lock_keys = targets.locks.clone();
-            lock_keys.extend(insert_row_write_lock_targets(&root, data_dir, sql));
+            lock_keys.extend(insert_row_write_lock_targets_at(
+                &root,
+                data_dir,
+                sql,
+                self.transaction_timestamp_micros,
+            ));
             if let Err(error) = acquire_row_write_locks(&root, &lock_keys) {
                 self.failed = true;
                 if error.sqlstate.as_deref() == Some("40P01") {
@@ -3694,8 +3722,12 @@ impl Session {
                             return Err(error);
                         }
                     }
-                    let refreshed_insert_locks =
-                        insert_row_write_lock_targets(&root, data_dir, sql);
+                    let refreshed_insert_locks = insert_row_write_lock_targets_at(
+                        &root,
+                        data_dir,
+                        sql,
+                        self.transaction_timestamp_micros,
+                    );
                     let additional_locks = refreshed_insert_locks
                         .difference(&self.row_write_locks)
                         .cloned()
@@ -3727,7 +3759,8 @@ impl Session {
                 }
             }
         } else if is_transactional_write(sql) && parse_mutation(sql).is_ok() {
-            let targets = row_write_lock_targets(&root, data_dir, sql);
+            let targets =
+                row_write_lock_targets_at(&root, data_dir, sql, self.transaction_timestamp_micros);
             if !targets.locks.is_empty() {
                 let waited = match acquire_row_write_locks(&root, &targets.locks) {
                     Ok(waited) => waited,
@@ -3769,7 +3802,8 @@ impl Session {
                 }
             }
         } else if is_transactional_write(sql) {
-            let constraint_targets = insert_row_write_constraint_targets(&root, sql);
+            let constraint_targets =
+                insert_row_write_constraint_targets(&root, sql, self.transaction_timestamp_micros);
             let database = transaction_database_key(data_dir);
             let lock_keys = constraint_targets
                 .iter()
@@ -3840,7 +3874,11 @@ impl Session {
                 }
             }
         }
-        match execute_unlocked(&root, execution_sql.as_deref().unwrap_or(sql)) {
+        match execute_unlocked_at(
+            &root,
+            execution_sql.as_deref().unwrap_or(sql),
+            self.transaction_timestamp_micros,
+        ) {
             Ok(result) => {
                 self.transaction_started = true;
                 self.dirty |= is_transactional_write(sql);
@@ -4030,6 +4068,7 @@ impl Session {
             release_row_write_locks(root);
         }
         self.row_write_locks.clear();
+        self.transaction_timestamp_micros = None;
         let cleanup = self
             .transaction_root
             .take()
@@ -4204,6 +4243,14 @@ fn describe_unlocked(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
 }
 
 fn execute_one(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    execute_one_at(data_dir, sql, None)
+}
+
+fn execute_one_at(
+    data_dir: &Path,
+    sql: &str,
+    transaction_timestamp: Option<i64>,
+) -> Result<QueryResult, Error> {
     let sql = sql.trim();
     if sql.is_empty() || is_transaction_control(sql) {
         return Ok(empty_result());
@@ -4222,7 +4269,7 @@ fn execute_one(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     }
     if is_json_insert_wrapper(sql) {
         let insert = json_wrapper_insert(sql)?;
-        let result = execute_insert(data_dir, insert)?;
+        let result = execute_insert_at(data_dir, insert, transaction_timestamp)?;
         return Ok(QueryResult {
             columns: vec!["to_jsonb".into()],
             column_types: vec![qdb_types::TAG_STRING],
@@ -4236,7 +4283,7 @@ fn execute_one(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     }
     if is_json_mutation_wrapper(sql) {
         let inner = json_wrapper_mutation(sql)?;
-        let result = execute_mutation(data_dir, inner)?;
+        let result = execute_mutation_at(data_dir, inner, transaction_timestamp)?;
         let Some(row) = result.rows.first() else {
             return Ok(QueryResult {
                 columns: vec!["to_jsonb".into()],
@@ -4284,7 +4331,7 @@ fn execute_one(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
                 rows: vec![vec![Scalar::Text(text)]],
             });
         }
-        let selected = execute_unlocked(data_dir, inner)?;
+        let selected = execute_unlocked_at(data_dir, inner, transaction_timestamp)?;
         let text = if aggregate {
             let rows = selected
                 .rows
@@ -4306,10 +4353,10 @@ fn execute_one(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         });
     }
     if is_insert(sql) {
-        return execute_insert(data_dir, sql);
+        return execute_insert_at(data_dir, sql, transaction_timestamp);
     }
     if is_update(sql) || is_delete(sql) {
-        return execute_mutation(data_dir, sql);
+        return execute_mutation_at(data_dir, sql, transaction_timestamp);
     }
     execute_select(data_dir, sql)
 }
@@ -6463,7 +6510,11 @@ fn postgres_type_tag(name: &str) -> Result<i32, Error> {
     }
 }
 
-fn execute_insert(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+fn execute_insert_at(
+    data_dir: &Path,
+    sql: &str,
+    transaction_timestamp: Option<i64>,
+) -> Result<QueryResult, Error> {
     let parsed = parse_insert(sql)?;
     let table_name = parsed.table_name;
     let columns = parsed.columns;
@@ -6528,7 +6579,7 @@ fn execute_insert(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             if raw_value.trim().eq_ignore_ascii_case("default") {
                 continue;
             }
-            let value = parse_literal(raw_value)?;
+            let value = parse_literal_at(raw_value, transaction_timestamp)?;
             row[index] = coerce_value(value, table.meta.columns[index].tag, name)?;
             provided[index] = true;
         }
@@ -6536,7 +6587,7 @@ fn execute_insert(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             if !provided[index] {
                 if let Some(expression) = &option.default_expr {
                     row[index] = coerce_value(
-                        parse_literal(expression)?,
+                        parse_literal_at(expression, transaction_timestamp)?,
                         table.meta.columns[index].tag,
                         &table.meta.columns[index].name,
                     )?;
@@ -6713,6 +6764,13 @@ struct WorkingTable {
 }
 
 fn parse_mutation(sql: &str) -> Result<ParsedMutation, Error> {
+    parse_mutation_at(sql, None)
+}
+
+fn parse_mutation_at(
+    sql: &str,
+    transaction_timestamp: Option<i64>,
+) -> Result<ParsedMutation, Error> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let lower = trimmed.to_ascii_lowercase();
     let delete = lower.starts_with("delete from ");
@@ -6749,7 +6807,7 @@ fn parse_mutation(sql: &str) -> Result<ParsedMutation, Error> {
             let (name, _) = read_identifier(assignment, 0)?;
             assignments.push((
                 name.to_ascii_lowercase(),
-                parse_literal(assignment[equal + 1..].trim())?,
+                parse_literal_at(assignment[equal + 1..].trim(), transaction_timestamp)?,
             ));
         }
         if assignments.is_empty() {
@@ -6839,8 +6897,12 @@ fn is_identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-fn execute_mutation(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
-    let parsed = parse_mutation(sql)?;
+fn execute_mutation_at(
+    data_dir: &Path,
+    sql: &str,
+    transaction_timestamp: Option<i64>,
+) -> Result<QueryResult, Error> {
+    let parsed = parse_mutation_at(sql, transaction_timestamp)?;
     let cascade_mode = has_incoming_cascade(data_dir, &parsed.table_name)?;
     if cascade_mode {
         if is_transaction_staging_root(data_dir) {
@@ -7962,6 +8024,7 @@ struct InsertConstraintWriteTarget {
 fn insert_row_write_constraint_targets(
     snapshot_dir: &Path,
     sql: &str,
+    transaction_timestamp: Option<i64>,
 ) -> Vec<InsertConstraintWriteTarget> {
     let Ok(statements) = split_statements(sql) else {
         return Vec::new();
@@ -8065,13 +8128,7 @@ fn insert_row_write_constraint_targets(
                 if raw_value.trim().eq_ignore_ascii_case("default") {
                     continue;
                 }
-                if matches!(
-                    raw_value.trim().to_ascii_lowercase().as_str(),
-                    "now()" | "current_timestamp"
-                ) {
-                    lockable[index] = false;
-                }
-                let Ok(value) = parse_literal(raw_value) else {
+                let Ok(value) = parse_literal_at(raw_value, transaction_timestamp) else {
                     valid = false;
                     break;
                 };
@@ -8094,20 +8151,15 @@ fn insert_row_write_constraint_targets(
                     continue;
                 }
                 if let Some(expression) = &option.default_expr {
-                    if matches!(
-                        expression.trim().to_ascii_lowercase().as_str(),
-                        "now()" | "current_timestamp"
-                    ) {
-                        lockable[index] = false;
-                        continue;
-                    }
-                    let Ok(value) = parse_literal(expression).and_then(|value| {
-                        coerce_value(
-                            value,
-                            table.meta.columns[index].tag,
-                            &table.meta.columns[index].name,
-                        )
-                    }) else {
+                    let Ok(value) =
+                        parse_literal_at(expression, transaction_timestamp).and_then(|value| {
+                            coerce_value(
+                                value,
+                                table.meta.columns[index].tag,
+                                &table.meta.columns[index].name,
+                            )
+                        })
+                    else {
                         lockable[index] = false;
                         continue;
                     };
@@ -8179,13 +8231,23 @@ fn insert_row_write_constraint_targets(
     targets
 }
 
+#[cfg(test)]
 fn insert_row_write_lock_targets(
     snapshot_dir: &Path,
     database_dir: &Path,
     sql: &str,
 ) -> HashSet<RowWriteLockKey> {
+    insert_row_write_lock_targets_at(snapshot_dir, database_dir, sql, None)
+}
+
+fn insert_row_write_lock_targets_at(
+    snapshot_dir: &Path,
+    database_dir: &Path,
+    sql: &str,
+    transaction_timestamp: Option<i64>,
+) -> HashSet<RowWriteLockKey> {
     let database = transaction_database_key(database_dir);
-    insert_row_write_constraint_targets(snapshot_dir, sql)
+    insert_row_write_constraint_targets(snapshot_dir, sql, transaction_timestamp)
         .into_iter()
         .map(|target| (database.clone(), target.table_name, target.key))
         .collect()
@@ -8234,6 +8296,18 @@ fn committed_insert_constraint_conflict(
 }
 
 fn parse_literal(literal: &str) -> Result<Scalar, Error> {
+    parse_literal_at(literal, None)
+}
+
+fn current_timestamp_micros() -> Result<i64, Error> {
+    let micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| Error::new(format!("system clock before Unix epoch: {error}")))?
+        .as_micros();
+    i64::try_from(micros).map_err(|_| Error::new("timestamp overflow"))
+}
+
+fn parse_literal_at(literal: &str, transaction_timestamp: Option<i64>) -> Result<Scalar, Error> {
     let literal = literal.trim();
     let lower = literal.to_ascii_lowercase();
     if lower == "null" {
@@ -8243,13 +8317,11 @@ fn parse_literal(literal: &str) -> Result<Scalar, Error> {
         return Ok(Scalar::Boolean(lower == "true"));
     }
     if lower == "now()" || lower == "current_timestamp" {
-        let micros = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| Error::new(format!("system clock before Unix epoch: {error}")))?
-            .as_micros();
-        return i64::try_from(micros)
-            .map(Scalar::Timestamp)
-            .map_err(|_| Error::new("timestamp overflow"));
+        let micros = match transaction_timestamp {
+            Some(micros) => micros,
+            None => current_timestamp_micros()?,
+        };
+        return Ok(Scalar::Timestamp(micros));
     }
     let literal = literal
         .strip_suffix("::timestamptz")
@@ -11569,6 +11641,74 @@ mod tests {
             .unwrap();
         assert_eq!(sqlstate.as_deref(), Some("23505"));
         assert_eq!(status, b'E');
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn current_timestamp_default_is_stable_for_the_transaction_and_locks_unique_key() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE transaction_clock_rows (id bigint PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT current_timestamp UNIQUE)",
+        )
+        .unwrap();
+        let mut session = Session::new();
+        session.execute(&root, "BEGIN").unwrap();
+        let first = session
+            .execute(
+                &root,
+                "INSERT INTO transaction_clock_rows (id, created_at) VALUES (1, DEFAULT) RETURNING created_at",
+            )
+            .unwrap();
+        assert_eq!(session.row_write_locks.len(), 2);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let second = session.execute(
+            &root,
+            "INSERT INTO transaction_clock_rows (id, created_at) VALUES (2, DEFAULT)",
+        );
+        assert_eq!(
+            first.rows,
+            vec![vec![Scalar::Timestamp(
+                session.transaction_timestamp_micros.unwrap()
+            )]]
+        );
+        assert_eq!(second.unwrap_err().sqlstate.as_deref(), Some("23505"));
+        assert_eq!(session.status(), b'E');
+        session.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "transaction_clock_rows")
+                .unwrap()
+                .row_count(),
+            0
+        );
+
+        execute(
+            &root,
+            "CREATE TABLE transaction_clock_updates (id bigint PRIMARY KEY, updated_at timestamptz)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO transaction_clock_updates VALUES (1, NULL), (2, NULL)",
+        )
+        .unwrap();
+        let mut session = Session::new();
+        session.execute(&root, "BEGIN").unwrap();
+        let first = session
+            .execute(
+                &root,
+                "UPDATE transaction_clock_updates SET updated_at = current_timestamp WHERE id = 1 RETURNING updated_at",
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let second = session
+            .execute(
+                &root,
+                "UPDATE transaction_clock_updates SET updated_at = current_timestamp WHERE id = 2 RETURNING updated_at",
+            )
+            .unwrap();
+        assert_eq!(first.rows, second.rows);
+        session.execute(&root, "COMMIT").unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
