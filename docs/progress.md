@@ -2604,3 +2604,9 @@ La cobertura sigue limitada a un componente de rango por rama, tipos enteros y m
 `serializable_unique_secondary_ranges_track_updates_into_and_out_of_range` verifica el seguimiento de las claves UNIQUE secundaria anteriores y nuevas en un UPDATE concurrente: cambiar `score` de 25 a 15 dentro del rango leído forma el ciclo y aborta con `40001`; cambiarlo de 25 a 35 fuera del rango permite COMMIT. Esto confirma los cambios UPDATE, además de los INSERT phantom ya cubiertos.
 
 La cobertura sigue siendo de una columna UNIQUE numérica y de DML identificado por PK. UNIQUE compuestas con varias restricciones solapadas, DELETE, filas sin PK y predicates/joins no reconocidos siguen pendientes. Verificación focalizada; `tools/check.sh` pasó (100 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
+
+## 2026-12-01 — DELETE sobre UNIQUE secundaria dentro de rangos SSI
+
+`serializable_unique_secondary_ranges_track_deletes_into_and_out_of_range` verifica que DELETE registre la firma UNIQUE secundaria anterior: borrar `score = 15` dentro del rango leído forma el ciclo y aborta con `40001`, mientras borrar `score = 25` fuera del rango permite COMMIT. Junto al test de UPDATE, confirma entradas y salidas por mutación además de INSERT phantom.
+
+El alcance sigue limitado a UNIQUE numérica simple y filas identificadas por PK para la escritura; DELETE de filas sin clave, joins y predicates no reconocidos siguen pendientes. Verificación focalizada; `tools/check.sh` pasó (101 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
