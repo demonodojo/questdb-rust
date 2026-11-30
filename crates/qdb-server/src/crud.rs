@@ -11071,6 +11071,23 @@ mod tests {
         assert_eq!(open_table(&root, "timing_children").unwrap().row_count(), 1);
 
         transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "SET CONSTRAINTS ALL DEFERRED")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO timing_children VALUES (2, 42)")
+            .unwrap();
+        transaction
+            .execute(&root, "SET CONSTRAINTS timing_children_parent_fk IMMEDIATE")
+            .unwrap();
+        let error = transaction
+            .execute(&root, "INSERT INTO timing_children VALUES (3, 99)")
+            .unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("23503"));
+        assert_eq!(transaction.status(), b'E');
+        transaction.execute(&root, "ROLLBACK").unwrap();
+
+        transaction.execute(&root, "BEGIN").unwrap();
         assert!(transaction
             .execute(&root, "INSERT INTO timing_children VALUES (2, 99)")
             .is_err());
@@ -11201,6 +11218,32 @@ mod tests {
             )
             .unwrap();
         transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "switched_unique_rows")
+                .unwrap()
+                .row_count(),
+            1
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "SET CONSTRAINTS ALL DEFERRED")
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO switched_unique_rows VALUES (3, 30)")
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "SET CONSTRAINTS switched_unique_rows_id_key IMMEDIATE",
+            )
+            .unwrap();
+        let error = transaction
+            .execute(&root, "INSERT INTO switched_unique_rows VALUES (3, 40)")
+            .unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("23505"));
+        assert_eq!(transaction.status(), b'E');
+        transaction.execute(&root, "ROLLBACK").unwrap();
         assert_eq!(
             open_table(&root, "switched_unique_rows")
                 .unwrap()

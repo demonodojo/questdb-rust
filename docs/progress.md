@@ -2646,3 +2646,9 @@ La cobertura de conflictos REPEATABLE READ abarca ahora UPDATE y DELETE por rang
 `concurrent_deferred_unique_inserts_are_checked_at_commit` abre dos transacciones READ COMMITTED, permite que ambas inserten la misma clave bajo `UNIQUE DEFERRABLE INITIALLY DEFERRED`, y verifica que la primera confirma y la segunda falla en COMMIT con `23505`, dejando intacta la fila ganadora y el estado de sesión idle. `concurrent_deferred_foreign_key_is_checked_at_commit` verifica el otro orden de conflicto: una transacción elimina el padre mientras otra inserta el hijo; tras confirmar el borrado, el COMMIT del hijo falla con `23503` y no publica la fila huérfana. Ambas prueban restricciones concurrentes tras combinar filas en tablas `PARTITION BY NONE`.
 
 Es cobertura de UNIQUE y FK diferibles; no demuestra la resolución concurrente de todas las restricciones diferibles ni paridad transaccional PostgreSQL completa. Tras ambos casos, `tools/check.sh` pasó (108 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
+
+## 2026-12-01 — SET CONSTRAINTS conserva el modo IMMEDIATE
+
+Se amplió `set_constraints_changes_fk_timing_and_checks_deferred_rows_retroactively`: además de la validación retroactiva, comprueba que tras cambiar UNIQUE o FK diferibles a IMMEDIATE, una inserción inválida posterior falla en esa sentencia con `23505` o `23503`, aborta la transacción y no publica sus filas al hacer ROLLBACK. Esto verifica el efecto temporal completo de `SET CONSTRAINTS` sobre escrituras posteriores.
+
+La cobertura no resuelve el resto de SSI ni los límites de conflictos diferibles concurrentes documentados arriba. `tools/check.sh` pasó (108 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
