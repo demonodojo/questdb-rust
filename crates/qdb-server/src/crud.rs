@@ -8613,12 +8613,32 @@ fn parse_literal_at(literal: &str, transaction_timestamp: Option<i64>) -> Result
     if lower == "true" || lower == "false" {
         return Ok(Scalar::Boolean(lower == "true"));
     }
-    if lower == "now()" || lower == "current_timestamp" {
+    let precision = if lower == "current_timestamp" {
+        Some(None)
+    } else if let Some(arguments) = lower.strip_prefix("current_timestamp") {
+        let arguments = arguments.trim();
+        if arguments.starts_with('(') && arguments.ends_with(')') {
+            let digits = arguments[1..arguments.len() - 1].trim();
+            digits
+                .parse::<u32>()
+                .ok()
+                .map(|precision| Some(precision.min(6)))
+        } else {
+            None
+        }
+    } else if lower == "now()" {
+        Some(None)
+    } else {
+        None
+    };
+    if let Some(precision) = precision {
         let micros = match transaction_timestamp {
             Some(micros) => micros,
             None => current_timestamp_micros()?,
         };
-        return Ok(Scalar::Timestamp(micros));
+        return Ok(Scalar::Timestamp(precision.map_or(micros, |precision| {
+            round_timestamp_precision(micros, precision)
+        })));
     }
     let literal = literal
         .strip_suffix("::timestamptz")
@@ -11946,7 +11966,7 @@ mod tests {
         let root = data_dir();
         execute(
             &root,
-            "CREATE TABLE transaction_clock_rows (id bigint PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT current_timestamp UNIQUE)",
+            "CREATE TABLE transaction_clock_rows (id bigint PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT current_timestamp(3) UNIQUE)",
         )
         .unwrap();
         execute(
@@ -12024,9 +12044,10 @@ mod tests {
         );
         assert_eq!(
             first.rows,
-            vec![vec![Scalar::Timestamp(
-                session.transaction_timestamp_micros.unwrap()
-            )]]
+            vec![vec![Scalar::Timestamp(round_timestamp_precision(
+                session.transaction_timestamp_micros.unwrap(),
+                3
+            ))]]
         );
         assert_eq!(second.unwrap_err().sqlstate.as_deref(), Some("23505"));
         assert_eq!(session.status(), b'E');
