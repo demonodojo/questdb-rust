@@ -6511,9 +6511,6 @@ fn execute_insert(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             Vec::new()
         } else {
             split_top_level(values, b',')?
-                .into_iter()
-                .map(parse_literal)
-                .collect::<Result<Vec<_>, _>>()?
         };
         if supplied_columns.len() != supplied_values.len() {
             return Err(Error::new(format!(
@@ -6524,10 +6521,14 @@ fn execute_insert(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         }
         let mut row = vec![Scalar::Null; table.meta.columns.len()];
         let mut provided = vec![false; table.meta.columns.len()];
-        for (name, value) in supplied_columns.iter().zip(supplied_values) {
+        for (name, raw_value) in supplied_columns.iter().zip(supplied_values) {
             let index = table.column_index(name).ok_or_else(|| {
                 Error::new(format!("column `{name}` does not exist in `{table_name}`"))
             })?;
+            if raw_value.trim().eq_ignore_ascii_case("default") {
+                continue;
+            }
+            let value = parse_literal(raw_value)?;
             row[index] = coerce_value(value, table.meta.columns[index].tag, name)?;
             provided[index] = true;
         }
@@ -8049,33 +8050,31 @@ fn insert_row_write_constraint_targets(
                 };
                 values
             };
-            let Ok(supplied_values) = values
-                .iter()
-                .map(|value| parse_literal(value))
-                .collect::<Result<Vec<_>, _>>()
-            else {
-                continue;
-            };
-            if supplied_columns.len() != supplied_values.len() {
+            if supplied_columns.len() != values.len() {
                 continue;
             }
             let mut row = vec![Scalar::Null; table.meta.columns.len()];
             let mut provided = vec![false; table.meta.columns.len()];
             let mut lockable = vec![true; table.meta.columns.len()];
             let mut valid = true;
-            for ((name, value), raw_value) in
-                supplied_columns.iter().zip(supplied_values).zip(&values)
-            {
+            for (name, raw_value) in supplied_columns.iter().zip(&values) {
                 let Some(index) = table.column_index(name) else {
                     valid = false;
                     break;
                 };
+                if raw_value.trim().eq_ignore_ascii_case("default") {
+                    continue;
+                }
                 if matches!(
                     raw_value.trim().to_ascii_lowercase().as_str(),
                     "now()" | "current_timestamp"
                 ) {
                     lockable[index] = false;
                 }
+                let Ok(value) = parse_literal(raw_value) else {
+                    valid = false;
+                    break;
+                };
                 let Ok(value) = coerce_value(
                     value,
                     table.meta.columns[index].tag,
@@ -11532,7 +11531,7 @@ mod tests {
             started_tx.send(()).unwrap();
             let outcome = match second.execute(
                 &root_for_thread,
-                "INSERT INTO concurrent_unique_default (id) VALUES (2)",
+                "INSERT INTO concurrent_unique_default (id, email) VALUES (2, DEFAULT)",
             ) {
                 Ok(_) => {
                     second.execute(&root_for_thread, "COMMIT").unwrap();
