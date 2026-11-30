@@ -14148,6 +14148,85 @@ mod tests {
     }
 
     #[test]
+    fn serializable_unique_secondary_ranges_track_updates_into_and_out_of_range() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_update_rows (id bigint PRIMARY KEY, score bigint UNIQUE, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_update_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_unique_update_rows VALUES (1, 25, true)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_unique_update_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (new_score, expect_serialization_failure) in [(15, true), (35, false)] {
+            execute(
+                &root,
+                "UPDATE ssi_unique_update_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT id FROM ssi_unique_update_rows WHERE score >= 10 AND score < 20",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_unique_update_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_unique_update_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!("UPDATE ssi_unique_update_rows SET score = {new_score} WHERE id = 1"),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let commit = writer.execute(&root, "COMMIT");
+            if expect_serialization_failure {
+                assert_eq!(commit.unwrap_err().sqlstate.as_deref(), Some("40001"));
+                assert_eq!(writer.status(), b'I');
+            } else {
+                commit.unwrap();
+            }
+        }
+
+        assert_eq!(
+            open_table(&root, "ssi_unique_update_rows").unwrap().columns[1],
+            vec![Scalar::Long(35)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn serializable_composite_primary_key_points_track_full_tuples() {
         let root = data_dir();
         execute(

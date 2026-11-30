@@ -2598,3 +2598,9 @@ La expansión de prefijos sigue limitada a 4096; solo se reconoce un componente 
 El tracking de rangos compuestos expande filtros `AND`/`OR` a ramas DNF acotadas a 4096 y exige que cada rama tenga un prefijo igualdad/`IN` y un rango numérico reconocible; luego une las firmas de cada rama. Si una rama no puede analizarse o la expansión excede el límite, se conserva el fallback conservador por tabla. `serializable_composite_primary_key_ranges_detect_only_matching_phantoms` usa `(tenant_id = 7 AND bucket_id ∈ [10,20)) OR (tenant_id = 8 AND bucket_id ∈ [30,40))`, con suffix sin restringir; una inserción en la segunda rama aborta el ciclo con `40001` y otra fuera de ambas confirma.
 
 La cobertura sigue limitada a un componente de rango por rama, tipos enteros y máximo 4096 ramas/firmas; predicados no reconocidos, joins y límites excedidos usan tracking amplio. `tools/check.sh` pasó (99 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
+
+## 2026-12-01 — UPDATE sobre UNIQUE secundaria dentro de rangos SSI
+
+`serializable_unique_secondary_ranges_track_updates_into_and_out_of_range` verifica el seguimiento de las claves UNIQUE secundaria anteriores y nuevas en un UPDATE concurrente: cambiar `score` de 25 a 15 dentro del rango leído forma el ciclo y aborta con `40001`; cambiarlo de 25 a 35 fuera del rango permite COMMIT. Esto confirma los cambios UPDATE, además de los INSERT phantom ya cubiertos.
+
+La cobertura sigue siendo de una columna UNIQUE numérica y de DML identificado por PK. UNIQUE compuestas con varias restricciones solapadas, DELETE, filas sin PK y predicates/joins no reconocidos siguen pendientes. Verificación focalizada; `tools/check.sh` pasó (100 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
