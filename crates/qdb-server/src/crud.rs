@@ -13,7 +13,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, LazyLock, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static TABLE_LOCK: RwLock<()> = RwLock::new(());
 static ACTIVE_TRANSACTIONS: Mutex<ActiveTransactionState> = Mutex::new(ActiveTransactionState {
@@ -54,11 +54,18 @@ fn row_lock_wait_reaches(
     })
 }
 
-fn acquire_row_write_locks(owner: &Path, keys: &HashSet<RowWriteLockKey>) -> Result<bool, Error> {
+fn acquire_row_write_locks(
+    owner: &Path,
+    keys: &HashSet<RowWriteLockKey>,
+    timeout: Duration,
+) -> Result<bool, Error> {
     if keys.is_empty() {
         return Ok(false);
     }
     let owner = owner.to_path_buf();
+    let deadline = (!timeout.is_zero())
+        .then(|| Instant::now().checked_add(timeout))
+        .flatten();
     let mut waited = false;
     let mut locks = ROW_WRITE_LOCKS
         .lock()
@@ -82,9 +89,39 @@ fn acquire_row_write_locks(owner: &Path, keys: &HashSet<RowWriteLockKey>) -> Res
                     "deadlock detected while waiting for a row update",
                 ));
             }
-            locks = ROW_WRITE_LOCKS_CHANGED
-                .wait(locks)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    locks.waits_for.remove(&owner);
+                    return Err(Error::with_sqlstate(
+                        "55P03",
+                        "canceling statement due to lock timeout",
+                    ));
+                }
+                let (next_locks, timed_out) = ROW_WRITE_LOCKS_CHANGED
+                    .wait_timeout(locks, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                locks = next_locks;
+                if timed_out.timed_out() {
+                    let still_blocked = keys.iter().any(|key| {
+                        locks
+                            .owners
+                            .get(key)
+                            .is_some_and(|current| current != &owner)
+                    });
+                    if still_blocked {
+                        locks.waits_for.remove(&owner);
+                        return Err(Error::with_sqlstate(
+                            "55P03",
+                            "canceling statement due to lock timeout",
+                        ));
+                    }
+                }
+            } else {
+                locks = ROW_WRITE_LOCKS_CHANGED
+                    .wait(locks)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
             locks.waits_for.remove(&owner);
             continue;
         }
@@ -1103,6 +1140,61 @@ fn is_set_constraints(sql: &str) -> bool {
     sql.trim_start()
         .to_ascii_lowercase()
         .starts_with("set constraints")
+}
+
+fn parse_lock_timeout_setting(sql: &str) -> Option<Result<Duration, Error>> {
+    let normalized = sql.trim().trim_end_matches(';').trim();
+    let lower = normalized.to_ascii_lowercase();
+    if lower == "reset lock_timeout" {
+        return Some(Ok(Duration::ZERO));
+    }
+    let setting = lower.strip_prefix("set ")?;
+    let setting = setting.strip_prefix("session ").unwrap_or(setting).trim();
+    let (name, value) = setting.split_once('=').or_else(|| {
+        let (name, value) = setting.split_once(" to ")?;
+        Some((name, value))
+    })?;
+    if !name.trim().eq_ignore_ascii_case("lock_timeout") {
+        return None;
+    }
+    let value = value.trim();
+    let value = if value.len() >= 2
+        && ((value.starts_with('\'') && value.ends_with('\''))
+            || (value.starts_with('"') && value.ends_with('"')))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    };
+    if value.eq_ignore_ascii_case("default") {
+        return Some(Ok(Duration::ZERO));
+    }
+    let compact = value
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let (digits, multiplier) = if let Some(value) = compact.strip_suffix("ms") {
+        (value, 1_u64)
+    } else if let Some(value) = compact.strip_suffix('s') {
+        (value, 1_000)
+    } else if let Some(value) = compact.strip_suffix("min") {
+        (value, 60_000)
+    } else if let Some(value) = compact.strip_suffix('h') {
+        (value, 3_600_000)
+    } else {
+        (compact.as_str(), 1)
+    };
+    Some(
+        digits
+            .parse::<u64>()
+            .ok()
+            .and_then(|value| value.checked_mul(multiplier))
+            .map(Duration::from_millis)
+            .ok_or_else(|| {
+                Error::with_sqlstate("22023", "invalid value for parameter \"lock_timeout\"")
+            }),
+    )
 }
 
 fn parse_set_constraints(sql: &str) -> Result<Option<ParsedSetConstraints>, Error> {
@@ -3171,6 +3263,8 @@ pub struct Session {
     transaction_base_row_states: HashMap<OsString, TransactionRowSnapshot>,
     row_write_locks: HashSet<RowWriteLockKey>,
     transaction_timestamp_micros: Option<i64>,
+    lock_timeout: Duration,
+    transaction_lock_timeout_base: Option<Duration>,
     default_transaction: TransactionDefaults,
     pending_default_transaction: Option<TransactionDefaults>,
     transaction_started: bool,
@@ -3191,6 +3285,7 @@ struct Savepoint {
     serializable_write_rows: SerializableRowSets,
     transaction_base_row_states: HashMap<OsString, TransactionRowSnapshot>,
     row_write_locks: HashSet<RowWriteLockKey>,
+    lock_timeout: Duration,
 }
 
 impl Session {
@@ -3215,6 +3310,8 @@ impl Session {
             transaction_base_row_states: HashMap::new(),
             row_write_locks: HashSet::new(),
             transaction_timestamp_micros: None,
+            lock_timeout: Duration::ZERO,
+            transaction_lock_timeout_base: None,
             default_transaction: TransactionDefaults {
                 isolation: TransactionIsolation::ReadCommitted,
                 read_only: false,
@@ -3437,6 +3534,9 @@ impl Session {
             && is_transaction_batch(&statements)
             && !parse_transaction_chain(statements[statements.len() - 1])
                 .is_some_and(|(_, chain)| chain)
+            && !statements
+                .iter()
+                .any(|statement| parse_lock_timeout_setting(statement).is_some())
         {
             return execute_transaction_batch(data_dir, &statements);
         }
@@ -3562,6 +3662,7 @@ impl Session {
                 ACTIVE_TRANSACTIONS_CHANGED.notify_all();
             }
             self.transaction_root = Some(root);
+            self.transaction_lock_timeout_base = Some(self.lock_timeout);
             self.stage_lock = Some(stage_lock);
             self.savepoints.clear();
             self.base_entries = Some(base_entries);
@@ -3602,6 +3703,28 @@ impl Session {
                 }
             }
             return Ok(result);
+        }
+        if statements.len() == 1 {
+            if let Some(parsed) = parse_lock_timeout_setting(statements[0]) {
+                if self.failed {
+                    return Err(Error::with_sqlstate(
+                        "25P02",
+                        "current transaction is aborted; issue ROLLBACK",
+                    ));
+                }
+                match parsed {
+                    Ok(timeout) => {
+                        self.lock_timeout = timeout;
+                        return Ok(empty_result());
+                    }
+                    Err(error) => {
+                        if self.transaction_root.is_some() {
+                            self.failed = true;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
         }
         if self.transaction_root.is_none() {
             if parse_savepoint_command(statements[0])?.is_some() {
@@ -3722,6 +3845,7 @@ impl Session {
                 if let Some(defaults) = self.pending_default_transaction.take() {
                     self.default_transaction = defaults;
                 }
+                self.transaction_lock_timeout_base = Some(self.lock_timeout);
                 self.discard_transaction()?;
                 return Ok(empty_result());
             }
@@ -3918,10 +4042,14 @@ impl Session {
             self.failed = false;
             self.savepoints.clear();
             if result.is_ok() {
+                self.transaction_lock_timeout_base = None;
                 if let Some(defaults) = self.pending_default_transaction.take() {
                     self.default_transaction = defaults;
                 }
             } else {
+                if let Some(timeout) = self.transaction_lock_timeout_base.take() {
+                    self.lock_timeout = timeout;
+                }
                 self.pending_default_transaction = None;
             }
             return result.map(|()| empty_result());
@@ -4092,6 +4220,7 @@ impl Session {
                     }
                     self.pending_default_transaction =
                         self.savepoints[index].pending_default_transaction;
+                    self.lock_timeout = self.savepoints[index].lock_timeout;
                     let refresh = if !saved_dirty
                         && self.isolation == TransactionIsolation::ReadCommitted
                     {
@@ -4158,6 +4287,7 @@ impl Session {
                         serializable_write_rows: self.serializable_write_rows.clone(),
                         transaction_base_row_states: self.transaction_base_row_states.clone(),
                         row_write_locks: self.row_write_locks.clone(),
+                        lock_timeout: self.lock_timeout,
                     });
                     return Ok(empty_result());
                 }
@@ -4262,7 +4392,7 @@ impl Session {
                 sql,
                 self.transaction_timestamp_micros,
             ));
-            if let Err(error) = acquire_row_write_locks(&root, &lock_keys) {
+            if let Err(error) = acquire_row_write_locks(&root, &lock_keys, self.lock_timeout) {
                 self.failed = true;
                 if error.sqlstate.as_deref() == Some("40P01") {
                     release_row_write_locks(&root);
@@ -4307,7 +4437,9 @@ impl Session {
                     if additional_locks.is_empty() {
                         break;
                     }
-                    if let Err(error) = acquire_row_write_locks(&root, &additional_locks) {
+                    if let Err(error) =
+                        acquire_row_write_locks(&root, &additional_locks, self.lock_timeout)
+                    {
                         self.failed = true;
                         if error.sqlstate.as_deref() == Some("40P01") {
                             release_row_write_locks(&root);
@@ -4334,7 +4466,8 @@ impl Session {
             let targets =
                 row_write_lock_targets_at(&root, data_dir, sql, self.transaction_timestamp_micros);
             if !targets.locks.is_empty() {
-                let waited = match acquire_row_write_locks(&root, &targets.locks) {
+                let waited = match acquire_row_write_locks(&root, &targets.locks, self.lock_timeout)
+                {
                     Ok(waited) => waited,
                     Err(error) => {
                         self.failed = true;
@@ -4388,7 +4521,7 @@ impl Session {
                 })
                 .collect::<HashSet<_>>();
             if !lock_keys.is_empty() {
-                let waited = match acquire_row_write_locks(&root, &lock_keys) {
+                let waited = match acquire_row_write_locks(&root, &lock_keys, self.lock_timeout) {
                     Ok(waited) => waited,
                     Err(error) => {
                         self.failed = true;
@@ -4647,6 +4780,9 @@ impl Session {
         }
         self.row_write_locks.clear();
         self.transaction_timestamp_micros = None;
+        if let Some(timeout) = self.transaction_lock_timeout_base.take() {
+            self.lock_timeout = timeout;
+        }
         let cleanup = self
             .transaction_root
             .take()
@@ -12593,6 +12729,48 @@ mod tests {
                 .unwrap()
                 .row_count(),
             1
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lock_timeout_aborts_a_statement_waiting_for_a_unique_key() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE lock_timeout_rows (id bigint PRIMARY KEY)",
+        )
+        .unwrap();
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(&root, "INSERT INTO lock_timeout_rows VALUES (1)")
+            .unwrap();
+        second.execute(&root, "SET lock_timeout = '20ms'").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        second
+            .execute(&root, "SAVEPOINT timeout_before_change")
+            .unwrap();
+        second.execute(&root, "SET lock_timeout = '0'").unwrap();
+        second
+            .execute(&root, "ROLLBACK TO SAVEPOINT timeout_before_change")
+            .unwrap();
+        assert_eq!(second.lock_timeout, Duration::from_millis(20));
+        second.execute(&root, "SET lock_timeout = '0'").unwrap();
+        second.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(second.lock_timeout, Duration::from_millis(20));
+        second.execute(&root, "BEGIN").unwrap();
+        let error = second
+            .execute(&root, "INSERT INTO lock_timeout_rows VALUES (1)")
+            .unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("55P03"));
+        assert_eq!(second.status(), b'E');
+        second.execute(&root, "ROLLBACK").unwrap();
+        first.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "lock_timeout_rows").unwrap().row_count(),
+            0
         );
         fs::remove_dir_all(root).unwrap();
     }

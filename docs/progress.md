@@ -2647,6 +2647,12 @@ La cobertura de conflictos REPEATABLE READ abarca ahora UPDATE y DELETE por rang
 
 Es cobertura de UNIQUE y FK diferibles; no demuestra la resolución concurrente de todas las restricciones diferibles ni paridad transaccional PostgreSQL completa. Tras ambos casos, `tools/check.sh` pasó (108 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
 
+## 2026-12-01 — `lock_timeout` para locks de fila
+
+El servidor acepta `SET lock_timeout`/`SET SESSION lock_timeout`, `RESET lock_timeout` y valores en milisegundos, segundos, minutos u horas. La espera temporizada de locks de fila termina con `55P03`; el test `lock_timeout_aborts_a_statement_waiting_for_a_unique_key` comprueba además que el error deja la transacción abortada y que `ROLLBACK TO SAVEPOINT` restaura el valor previo. `ROLLBACK` completo también restaura el ajuste de sesión anterior; commit lo conserva.
+
+Solo se temporizan los locks de fila del CRUD. Esperas por safe snapshots, locks de base de datos y cancelación PostgreSQL siguen fuera de esta implementación. `tools/check.sh` pasó (109 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
+
 ## 2026-12-01 — SET CONSTRAINTS conserva el modo IMMEDIATE
 
 Se amplió `set_constraints_changes_fk_timing_and_checks_deferred_rows_retroactively`: además de la validación retroactiva, comprueba que tras cambiar UNIQUE o FK diferibles a IMMEDIATE, una inserción inválida posterior falla en esa sentencia con `23505` o `23503`, aborta la transacción y no publica sus filas al hacer ROLLBACK. Esto verifica el efecto temporal completo de `SET CONSTRAINTS` sobre escrituras posteriores.
