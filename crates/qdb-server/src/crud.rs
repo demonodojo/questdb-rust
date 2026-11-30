@@ -13696,7 +13696,7 @@ mod tests {
         reader
             .execute(
                 &root,
-                "SELECT sequence_id FROM ssi_composite_range_rows WHERE tenant_id = 7 AND sequence_id >= 10 AND sequence_id < 20",
+                "SELECT sequence_id FROM ssi_composite_range_rows WHERE tenant_id IN (7, 8) AND sequence_id >= 10 AND sequence_id < 20",
             )
             .unwrap();
         writer
@@ -13714,7 +13714,7 @@ mod tests {
         writer
             .execute(
                 &root,
-                "INSERT INTO ssi_composite_range_rows VALUES (7, 15, true)",
+                "INSERT INTO ssi_composite_range_rows VALUES (8, 15, true)",
             )
             .unwrap();
         reader.execute(&root, "COMMIT").unwrap();
@@ -13747,7 +13747,7 @@ mod tests {
         reader
             .execute(
                 &root,
-                "SELECT sequence_id FROM ssi_composite_range_rows WHERE tenant_id = 7 AND sequence_id >= 10 AND sequence_id < 20",
+                "SELECT sequence_id FROM ssi_composite_range_rows WHERE tenant_id IN (7, 8) AND sequence_id >= 10 AND sequence_id < 20",
             )
             .unwrap();
         writer
@@ -13765,7 +13765,7 @@ mod tests {
         writer
             .execute(
                 &root,
-                "INSERT INTO ssi_composite_range_rows VALUES (7, 25, true)",
+                "INSERT INTO ssi_composite_range_rows VALUES (8, 25, true)",
             )
             .unwrap();
         reader.execute(&root, "COMMIT").unwrap();
