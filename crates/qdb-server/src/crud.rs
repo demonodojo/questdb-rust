@@ -11369,6 +11369,40 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_deferred_foreign_key_is_checked_at_commit() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE deferred_fk_parent (id bigint PRIMARY KEY); CREATE TABLE deferred_fk_child (id bigint PRIMARY KEY, parent_id bigint, CONSTRAINT deferred_fk_child_parent FOREIGN KEY (parent_id) REFERENCES deferred_fk_parent(id) DEFERRABLE INITIALLY DEFERRED); INSERT INTO deferred_fk_parent VALUES (1)",
+        )
+        .unwrap();
+        let mut deleting = Session::new();
+        let mut inserting = Session::new();
+        deleting.execute(&root, "BEGIN").unwrap();
+        inserting.execute(&root, "BEGIN").unwrap();
+        deleting
+            .execute(&root, "DELETE FROM deferred_fk_parent WHERE id = 1")
+            .unwrap();
+        inserting
+            .execute(&root, "INSERT INTO deferred_fk_child VALUES (10, 1)")
+            .unwrap();
+
+        deleting.execute(&root, "COMMIT").unwrap();
+        let error = inserting.execute(&root, "COMMIT").unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("23503"));
+        assert_eq!(inserting.status(), b'I');
+        assert_eq!(
+            open_table(&root, "deferred_fk_parent").unwrap().row_count(),
+            0
+        );
+        assert_eq!(
+            open_table(&root, "deferred_fk_child").unwrap().row_count(),
+            0
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn foreign_key_cascade_actions_apply_recursively_and_rollback_atomically() {
         let root = data_dir();
         execute(
