@@ -275,31 +275,42 @@ fn serializable_row_keys_conflict(
         if let CascadeValueKey::UniqueIntegerRange {
             index_name,
             prefix,
+            suffix_len,
             lower,
             upper,
         } = &read_key[0]
         {
-            if write_key.len() != prefix.len() + 2
+            if write_key.len() != prefix.len() + suffix_len + 2
                 || !matches!(write_key.first(), Some(CascadeValueKey::UniqueIndex(name)) if name == index_name)
-                || write_key[1..write_key.len() - 1] != prefix[..]
+                || write_key[1..prefix.len() + 1] != prefix[..]
             {
                 return false;
             }
-            let Some(value) = write_key.last().and_then(serializable_integer_key) else {
+            let range_index = prefix.len() + 1;
+            let Some(value) = write_key
+                .get(range_index)
+                .and_then(serializable_integer_key)
+            else {
                 return false;
             };
             return serializable_integer_in_range(value, *lower, *upper);
         }
         if let CascadeValueKey::CompositePrefixRange {
             prefix,
+            suffix_len,
             lower,
             upper,
         } = &read_key[0]
         {
-            if write_key.len() != prefix.len() + 1 || write_key[..prefix.len()] != prefix[..] {
+            if write_key.len() != prefix.len() + suffix_len + 1
+                || write_key[..prefix.len()] != prefix[..]
+            {
                 return false;
             }
-            let Some(value) = write_key.last().and_then(serializable_integer_key) else {
+            let Some(value) = write_key
+                .get(prefix.len())
+                .and_then(serializable_integer_key)
+            else {
                 return false;
             };
             return serializable_integer_in_range(value, *lower, *upper);
@@ -351,6 +362,76 @@ fn serializable_integer_in_range(
 }
 
 fn serializable_filter_composite_integer_ranges(
+    filter: &Filter,
+    key_columns: &[(String, i32)],
+) -> Option<HashSet<SerializableRowKey>> {
+    if key_columns.len() < 2 {
+        return None;
+    }
+    let mut selected = None;
+    for range_index in 0..key_columns.len() {
+        let candidate = if range_index == 0 {
+            serializable_filter_integer_ranges(filter, &key_columns[0].0, key_columns[0].1).map(
+                |ranges| {
+                    ranges
+                        .into_iter()
+                        .filter_map(|mut key| {
+                            if key.len() != 1 {
+                                return None;
+                            }
+                            match key.pop()? {
+                                CascadeValueKey::IntegerRange { lower, upper } => {
+                                    Some(vec![CascadeValueKey::CompositePrefixRange {
+                                        prefix: Vec::new(),
+                                        suffix_len: key_columns.len() - 1,
+                                        lower,
+                                        upper,
+                                    }])
+                                }
+                                _ => None,
+                            }
+                        })
+                        .collect()
+                },
+            )
+        } else {
+            serializable_filter_composite_prefix_integer_ranges(
+                filter,
+                &key_columns[..=range_index],
+            )
+            .map(|ranges| {
+                ranges
+                    .into_iter()
+                    .filter_map(|mut key| {
+                        if key.len() != 1 {
+                            return None;
+                        }
+                        match key.pop()? {
+                            CascadeValueKey::CompositePrefixRange {
+                                prefix,
+                                lower,
+                                upper,
+                                ..
+                            } => Some(vec![CascadeValueKey::CompositePrefixRange {
+                                prefix,
+                                suffix_len: key_columns.len() - range_index - 1,
+                                lower,
+                                upper,
+                            }]),
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            })
+        };
+        if candidate.is_some() {
+            selected = candidate;
+        }
+    }
+    selected
+}
+
+fn serializable_filter_composite_prefix_integer_ranges(
     filter: &Filter,
     primary_keys: &[(String, i32)],
 ) -> Option<HashSet<SerializableRowKey>> {
@@ -539,6 +620,7 @@ fn serializable_filter_composite_integer_ranges(
                 ranges.iter().map(move |(lower, upper)| {
                     vec![CascadeValueKey::CompositePrefixRange {
                         prefix: prefix.clone(),
+                        suffix_len: 0,
                         lower: *lower,
                         upper: *upper,
                     }]
@@ -1576,18 +1658,20 @@ fn serializable_filter_unique_points(
                     return None;
                 }
                 let range = key.pop()?;
-                let (prefix, lower, upper) = match range {
-                    CascadeValueKey::IntegerRange { lower, upper } => (Vec::new(), lower, upper),
+                let (prefix, suffix_len, lower, upper) = match range {
+                    CascadeValueKey::IntegerRange { lower, upper } => (Vec::new(), 0, lower, upper),
                     CascadeValueKey::CompositePrefixRange {
                         prefix,
+                        suffix_len,
                         lower,
                         upper,
-                    } => (prefix, lower, upper),
+                    } => (prefix, suffix_len, lower, upper),
                     _ => return None,
                 };
                 Some(vec![CascadeValueKey::UniqueIntegerRange {
                     index_name: name.clone(),
                     prefix,
+                    suffix_len,
                     lower,
                     upper,
                 }])
@@ -7404,6 +7488,7 @@ enum CascadeValueKey {
     UniqueIntegerRange {
         index_name: String,
         prefix: Vec<CascadeValueKey>,
+        suffix_len: usize,
         lower: Option<(i128, bool)>,
         upper: Option<(i128, bool)>,
     },
@@ -7413,6 +7498,7 @@ enum CascadeValueKey {
     },
     CompositePrefixRange {
         prefix: Vec<CascadeValueKey>,
+        suffix_len: usize,
         lower: Option<(i128, bool)>,
         upper: Option<(i128, bool)>,
     },
@@ -13895,20 +13981,38 @@ mod tests {
                 )
                 .unwrap();
             writer.execute(root, insert).unwrap();
+            let reads = reader
+                .serializable_read_rows
+                .get(&OsString::from("ssi_unique_range_rows"));
+            let writes = writer
+                .serializable_write_rows
+                .get(&OsString::from("ssi_unique_range_rows"));
+            let conflicts = reads.is_some_and(|reads| {
+                writes.is_some_and(|writes| {
+                    reads.iter().any(|read| {
+                        writes
+                            .iter()
+                            .any(|write| serializable_row_keys_conflict(read, write))
+                    })
+                })
+            });
+            assert!(conflicts == expect_serialization_failure);
             reader.execute(root, "COMMIT").unwrap();
             let commit = writer.execute(root, "COMMIT");
             if expect_serialization_failure {
                 assert_eq!(commit.unwrap_err().sqlstate.as_deref(), Some("40001"));
                 assert_eq!(writer.status(), b'I');
             } else {
-                commit.unwrap();
+                commit.unwrap_or_else(|error| {
+                    panic!("unexpected serialization failure for {predicate}: {error:?}")
+                });
             }
         }
 
         let root = data_dir();
         execute(
             &root,
-            "CREATE TABLE ssi_unique_range_rows (id bigint PRIMARY KEY, score bigint UNIQUE, tenant text, ordinal bigint, active boolean, CONSTRAINT ssi_unique_range_tenant_ordinal_key UNIQUE (tenant, ordinal))",
+            "CREATE TABLE ssi_unique_range_rows (id bigint PRIMARY KEY, score bigint UNIQUE, bucket bigint, tenant text, ordinal bigint, active boolean, CONSTRAINT ssi_unique_range_bucket_ordinal_key UNIQUE (bucket, ordinal))",
         )
         .unwrap();
         execute(
@@ -13920,33 +14024,45 @@ mod tests {
 
         run_range_cycle(
             &root,
-            "tenant = 'west' AND ordinal >= 10 AND ordinal < 20",
-            "INSERT INTO ssi_unique_range_rows VALUES (1, 1015, 'west', 15, true)",
+            "bucket >= 10 AND bucket < 20",
+            "INSERT INTO ssi_unique_range_rows VALUES (1, 1015, 15, 'west', 15, true)",
             true,
         );
         run_range_cycle(
             &root,
-            "tenant = 'west' AND ordinal >= 10 AND ordinal < 20",
-            "INSERT INTO ssi_unique_range_rows VALUES (2, 1025, 'west', 25, true)",
+            "bucket >= 10 AND bucket < 20",
+            "INSERT INTO ssi_unique_range_rows VALUES (2, 1025, 25, 'west', 25, true)",
             false,
         );
         run_range_cycle(
             &root,
             "score >= 10 AND score < 20",
-            "INSERT INTO ssi_unique_range_rows VALUES (3, 15, 'east', 3, true)",
+            "INSERT INTO ssi_unique_range_rows VALUES (3, 15, 15, 'east', 3, true)",
             true,
         );
         run_range_cycle(
             &root,
             "score >= 10 AND score < 20",
-            "INSERT INTO ssi_unique_range_rows VALUES (4, 25, 'east', 4, true)",
+            "INSERT INTO ssi_unique_range_rows VALUES (4, 25, 25, 'east', 4, true)",
+            false,
+        );
+        run_range_cycle(
+            &root,
+            "bucket >= 10 AND bucket < 20",
+            "INSERT INTO ssi_unique_range_rows VALUES (5, 105, 15, 'south', 5, true)",
+            true,
+        );
+        run_range_cycle(
+            &root,
+            "bucket >= 10 AND bucket < 20",
+            "INSERT INTO ssi_unique_range_rows VALUES (6, 106, 25, 'south', 6, true)",
             false,
         );
         assert_eq!(
             open_table(&root, "ssi_unique_range_rows")
                 .unwrap()
                 .row_count(),
-            2
+            3
         );
         fs::remove_dir_all(root).unwrap();
     }
