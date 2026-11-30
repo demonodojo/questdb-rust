@@ -1220,6 +1220,89 @@ fn format_lock_timeout(timeout: Duration) -> String {
     }
 }
 
+struct CurrentSettingProjection {
+    alias: String,
+    has_from: bool,
+}
+
+fn current_setting_lock_timeout_projection(sql: &str) -> Option<CurrentSettingProjection> {
+    let normalized = sql.trim().trim_end_matches(';').trim();
+    let select = normalized.get(..6)?;
+    if !select.eq_ignore_ascii_case("select") {
+        return None;
+    }
+    let expression = normalized.get(6..)?.trim_start();
+    let expression_lower = expression.to_ascii_lowercase();
+    let close = expression_lower.find(')')?;
+    let call = expression_lower[..=close]
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect::<String>();
+    if call != "current_setting('lock_timeout')"
+        && call != "pg_catalog.current_setting('lock_timeout')"
+    {
+        return None;
+    }
+    let mut suffix = expression[close + 1..].trim();
+    let mut alias = "current_setting".to_owned();
+    let words = suffix.split_whitespace().collect::<Vec<_>>();
+    if words
+        .first()
+        .is_some_and(|word| word.eq_ignore_ascii_case("as"))
+    {
+        if words.len() < 2 {
+            return None;
+        }
+        alias = words[1].trim_matches('"').to_owned();
+        suffix = suffix[suffix.find(words[1])? + words[1].len()..].trim();
+    } else if !words.is_empty() && !words[0].eq_ignore_ascii_case("from") {
+        alias = words[0].trim_matches('"').to_owned();
+        suffix = suffix[suffix.find(words[0])? + words[0].len()..].trim();
+    }
+    let has_from = suffix
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("from"));
+    if !has_from && !suffix.is_empty() {
+        return None;
+    }
+    Some(CurrentSettingProjection { alias, has_from })
+}
+
+fn apply_lock_timeout_setting(result: &mut QueryResult, timeout: Duration) {
+    if result.columns.is_empty() {
+        return;
+    }
+    let column = 0;
+    let value = Scalar::Text(format_lock_timeout(timeout));
+    for row in &mut result.rows {
+        if let Some(cell) = row.get_mut(column) {
+            *cell = value.clone();
+        }
+    }
+}
+
+fn execute_session_query(
+    data_dir: &Path,
+    sql: &str,
+    timeout: Duration,
+) -> Result<QueryResult, Error> {
+    if let Some(projection) = current_setting_lock_timeout_projection(sql) {
+        if !projection.has_from {
+            return Ok(QueryResult {
+                columns: vec![projection.alias],
+                column_types: vec![qdb_types::TAG_STRING],
+                timestamp_index: -1,
+                rows: vec![vec![Scalar::Text(format_lock_timeout(timeout))]],
+            });
+        }
+        let mut result = execute(data_dir, sql)?;
+        apply_lock_timeout_setting(&mut result, timeout);
+        return Ok(result);
+    }
+    execute(data_dir, sql)
+}
+
 fn parse_set_constraints(sql: &str) -> Result<Option<ParsedSetConstraints>, Error> {
     const PREFIX: &str = "set constraints";
     let normalized = sql.trim().trim_end_matches(';').trim();
@@ -3781,6 +3864,24 @@ impl Session {
                     rows: vec![vec![Scalar::Text(value)]],
                 });
             }
+            if current_setting_lock_timeout_projection(statements[0])
+                .is_some_and(|projection| !projection.has_from)
+            {
+                if self.failed {
+                    return Err(Error::with_sqlstate(
+                        "25P02",
+                        "current transaction is aborted; issue ROLLBACK",
+                    ));
+                }
+                if self.transaction_root.is_some() {
+                    self.transaction_started = true;
+                }
+                return execute_session_query(
+                    data_dir,
+                    statements[0],
+                    self.effective_lock_timeout(),
+                );
+            }
         }
         if self.transaction_root.is_none() {
             if parse_savepoint_command(statements[0])?.is_some() {
@@ -3817,7 +3918,7 @@ impl Session {
                 return Ok(empty_result());
             }
             if is_transaction_control(statements[0]) {
-                return execute(data_dir, sql);
+                return execute_session_query(data_dir, sql, self.effective_lock_timeout());
             }
             if !is_transactional_write(statements[0]) {
                 if self.default_transaction.isolation == TransactionIsolation::Serializable
@@ -3840,7 +3941,8 @@ impl Session {
                     self.active_transaction_registered = true;
                     self.active_transaction_database = Some(database_key.clone());
                     drop(active_transactions);
-                    let result = execute(data_dir, sql);
+                    let result =
+                        execute_session_query(data_dir, sql, self.effective_lock_timeout());
                     let mut active_transactions = ACTIVE_TRANSACTIONS
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3851,7 +3953,7 @@ impl Session {
                     ACTIVE_TRANSACTIONS_CHANGED.notify_all();
                     return result;
                 }
-                return execute(data_dir, sql);
+                return execute_session_query(data_dir, sql, self.effective_lock_timeout());
             }
             if self.default_transaction.read_only {
                 return Err(Error::with_sqlstate(
@@ -4654,7 +4756,12 @@ impl Session {
             execution_sql.as_deref().unwrap_or(sql),
             self.transaction_timestamp_micros,
         ) {
-            Ok(result) => {
+            Ok(mut result) => {
+                if let Some(projection) = current_setting_lock_timeout_projection(sql) {
+                    if projection.has_from {
+                        apply_lock_timeout_setting(&mut result, self.effective_lock_timeout());
+                    }
+                }
                 self.transaction_started = true;
                 self.dirty |= is_transactional_write(sql);
                 if let Some(id) = self.serializable_transaction_id {
@@ -12823,11 +12930,39 @@ mod tests {
             second.execute(&root, "SHOW lock_timeout").unwrap().rows,
             vec![vec![Scalar::Text("20ms".to_owned())]]
         );
+        let current_setting = second
+            .execute(
+                &root,
+                "SELECT current_setting('lock_timeout') AS active_timeout",
+            )
+            .unwrap();
+        assert_eq!(current_setting.columns, vec!["active_timeout"]);
+        assert_eq!(
+            current_setting.rows,
+            vec![vec![Scalar::Text("20ms".to_owned())]]
+        );
         second.execute(&root, "BEGIN").unwrap();
         second
             .execute(&root, "SET LOCAL lock_timeout = '1s'")
             .unwrap();
         assert_eq!(second.effective_lock_timeout(), Duration::from_secs(1));
+        assert_eq!(
+            second
+                .execute(&root, "SELECT current_setting('lock_timeout')")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("1000ms".to_owned())]]
+        );
+        assert_eq!(
+            second
+                .execute(
+                    &root,
+                    "SELECT current_setting('lock_timeout') FROM long_sequence(1)",
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("1000ms".to_owned())]]
+        );
         assert_eq!(
             second.execute(&root, "SHOW lock_timeout").unwrap().rows,
             vec![vec![Scalar::Text("1000ms".to_owned())]]

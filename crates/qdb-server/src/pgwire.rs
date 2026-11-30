@@ -1349,6 +1349,33 @@ mod tests {
         assert_eq!(i16::from_be_bytes(row[0..2].try_into().unwrap()), 1);
         assert_eq!(i32::from_be_bytes(row[2..6].try_into().unwrap()), 4);
         assert_eq!(&row[6..], b"20ms");
+
+        let mut current_setting = Vec::new();
+        put_cstr(
+            &mut current_setting,
+            "SELECT current_setting('lock_timeout')",
+        );
+        send_message(&mut client, b'Q', &current_setting).unwrap();
+        let messages = read_until_ready(&mut client);
+        let row = messages
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("current_setting should return one DataRow");
+        assert_eq!(&row[6..], b"20ms");
+
+        let mut current_setting_with_from = Vec::new();
+        put_cstr(
+            &mut current_setting_with_from,
+            "SELECT current_setting('lock_timeout') FROM sensors LIMIT 1",
+        );
+        send_message(&mut client, b'Q', &current_setting_with_from).unwrap();
+        let messages = read_until_ready(&mut client);
+        let row = messages
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("current_setting with FROM should return one DataRow");
+        assert_eq!(&row[6..], b"20ms");
+
         client.shutdown(std::net::Shutdown::Both).unwrap();
         server.join().unwrap();
     }
