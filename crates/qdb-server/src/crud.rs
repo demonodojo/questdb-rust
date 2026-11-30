@@ -4358,11 +4358,14 @@ fn execute_one_at(
     if is_update(sql) || is_delete(sql) {
         return execute_mutation_at(data_dir, sql, transaction_timestamp);
     }
-    if let Some((default_label, alias)) = parse_clock_select_without_from(sql) {
+    if let Some((default_label, alias, precision)) = parse_clock_select_without_from(sql) {
         let timestamp = match transaction_timestamp {
             Some(timestamp) => timestamp,
             None => current_timestamp_micros()?,
         };
+        let timestamp = precision.map_or(timestamp, |precision| {
+            round_timestamp_precision(timestamp, precision)
+        });
         return Ok(QueryResult {
             columns: vec![alias.unwrap_or(default_label)],
             column_types: vec![qdb_types::TAG_TIMESTAMP],
@@ -4375,19 +4378,24 @@ fn execute_one_at(
     execute_select(data_dir, timestamp_sql.as_deref().unwrap_or(sql))
 }
 
-fn parse_clock_select_without_from(sql: &str) -> Option<(String, Option<String>)> {
+fn parse_clock_select_without_from(sql: &str) -> Option<(String, Option<String>, Option<u32>)> {
     let statement = sql.trim().trim_end_matches(';').trim();
     let lower = statement.to_ascii_lowercase();
     let select_end = skip_keyword(&lower, 0, "select").ok()?;
     let projection = skip_space(statement, select_end);
     let lower_projection = statement[projection..].to_ascii_lowercase();
-    let (default_label, expression_end) = if lower_projection.starts_with("current_timestamp")
+    let (default_label, mut expression_end, precision) = if lower_projection
+        .starts_with("current_timestamp")
         && lower_projection
             .as_bytes()
             .get("current_timestamp".len())
             .is_none_or(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')))
     {
-        ("current_timestamp", projection + "current_timestamp".len())
+        (
+            "current_timestamp",
+            projection + "current_timestamp".len(),
+            None,
+        )
     } else if lower_projection.starts_with("now")
         && lower_projection
             .as_bytes()
@@ -4416,13 +4424,38 @@ fn parse_clock_select_without_from(sql: &str) -> Option<(String, Option<String>)
         if statement.as_bytes().get(close) != Some(&b')') {
             return None;
         }
-        ("now", close + 1)
+        ("now", close + 1, None)
     } else {
         return None;
     };
+    if default_label == "current_timestamp" {
+        let open = skip_space(statement, expression_end);
+        if statement.as_bytes().get(open) == Some(&b'(') {
+            let close = statement[open + 1..].find(')')? + open + 1;
+            let digits = statement[open + 1..close].trim();
+            let value = digits.parse::<u32>().ok()?;
+            expression_end = close + 1;
+            // PostgreSQL accepts precision above its microsecond resolution, clamping it to 6.
+            let precision = value.min(6);
+            let alias_start = skip_space(statement, expression_end);
+            return parse_clock_alias(statement, default_label, alias_start, Some(precision));
+        }
+    }
     let alias_start = skip_space(statement, expression_end);
     if alias_start == statement.len() {
-        return Some((default_label.to_string(), None));
+        return Some((default_label.to_string(), None, precision));
+    }
+    parse_clock_alias(statement, default_label, alias_start, precision)
+}
+
+fn parse_clock_alias(
+    statement: &str,
+    default_label: &str,
+    alias_start: usize,
+    precision: Option<u32>,
+) -> Option<(String, Option<String>, Option<u32>)> {
+    if alias_start == statement.len() {
+        return Some((default_label.to_string(), None, precision));
     }
     let rest = &statement[alias_start..];
     let rest_lower = rest.to_ascii_lowercase();
@@ -4443,12 +4476,23 @@ fn parse_clock_select_without_from(sql: &str) -> Option<(String, Option<String>)
     {
         return None;
     }
-    Some((default_label.to_string(), Some(alias)))
+    Some((default_label.to_string(), Some(alias), precision))
+}
+
+fn round_timestamp_precision(timestamp_micros: i64, precision: u32) -> i64 {
+    let scale = 10_i128.pow(6 - precision.min(6));
+    let value = i128::from(timestamp_micros);
+    let offset = scale / 2;
+    let rounded = if value < 0 {
+        -(((-value + offset) / scale) * scale)
+    } else {
+        ((value + offset) / scale) * scale
+    };
+    rounded as i64
 }
 
 fn rewrite_transaction_timestamp(sql: &str, timestamp_micros: i64) -> String {
     let bytes = sql.as_bytes();
-    let replacement = format!("to_timestamp('{timestamp_micros}')");
     let mut rewritten = String::with_capacity(sql.len());
     let mut index = 0;
     let mut copied_until = 0;
@@ -4574,6 +4618,7 @@ fn rewrite_transaction_timestamp(sql: &str, timestamp_micros: i64) -> String {
             index += 1;
             continue;
         };
+        let mut precision = None;
         if current_timestamp {
             let mut after = token_end;
             while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
@@ -4586,11 +4631,26 @@ fn rewrite_transaction_timestamp(sql: &str, timestamp_micros: i64) -> String {
                 }
                 if bytes.get(close) == Some(&b')') {
                     token_end = close + 1;
+                } else if let Some(relative_close) =
+                    bytes[after + 1..].iter().position(|byte| *byte == b')')
+                {
+                    let close = after + 1 + relative_close;
+                    let digits = sql[after + 1..close].trim();
+                    if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                        precision = digits.parse::<u32>().ok();
+                        if precision.is_some() {
+                            precision = precision.map(|value| value.min(6));
+                            token_end = close + 1;
+                        }
+                    }
                 }
             }
         }
         rewritten.push_str(&sql[copied_until..index]);
-        rewritten.push_str(&replacement);
+        let timestamp = precision.map_or(timestamp_micros, |precision| {
+            round_timestamp_precision(timestamp_micros, precision)
+        });
+        rewritten.push_str(&format!("to_timestamp('{timestamp}')"));
         index = token_end;
         copied_until = token_end;
     }
@@ -11909,6 +11969,17 @@ mod tests {
                 session.transaction_timestamp_micros.unwrap()
             )]]
         );
+        let rounded_timestamp = session
+            .execute(&root, "SELECT CURRENT_TIMESTAMP(3) AS rounded_clock")
+            .unwrap();
+        assert_eq!(rounded_timestamp.columns, vec!["rounded_clock"]);
+        assert_eq!(
+            rounded_timestamp.rows,
+            vec![vec![Scalar::Timestamp(round_timestamp_precision(
+                session.transaction_timestamp_micros.unwrap(),
+                3,
+            ))]]
+        );
         std::thread::sleep(std::time::Duration::from_millis(10));
         let aliased_now = session
             .execute(&root, "SELECT now() AS transaction_clock")
@@ -11926,6 +11997,19 @@ mod tests {
             .execute(&root, "SELECT now() FROM transaction_clock_reads LIMIT 1")
             .unwrap();
         assert_eq!(selected_timestamp.rows, selected_now.rows);
+        let selected_precision = session
+            .execute(
+                &root,
+                "SELECT CURRENT_TIMESTAMP(0) FROM transaction_clock_reads LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(
+            selected_precision.rows,
+            vec![vec![Scalar::Timestamp(round_timestamp_precision(
+                session.transaction_timestamp_micros.unwrap(),
+                0,
+            ))]]
+        );
         let first = session
             .execute(
                 &root,
@@ -12006,6 +12090,23 @@ mod tests {
             ),
             "SELECT to_timestamp('123'), to_timestamp('123'), 'now() current_timestamp', \"current_timestamp\" FROM t -- now()\n/* current_timestamp */"
         );
+        assert_eq!(
+            rewrite_transaction_timestamp(
+                "SELECT current_timestamp(3), current_timestamp(9) FROM t",
+                1_234_567
+            ),
+            "SELECT to_timestamp('1235000'), to_timestamp('1234567') FROM t"
+        );
+    }
+
+    #[test]
+    fn current_timestamp_precision_rounds_half_away_from_zero() {
+        assert_eq!(round_timestamp_precision(1_234_567, 3), 1_235_000);
+        assert_eq!(round_timestamp_precision(1_234_499, 3), 1_234_000);
+        assert_eq!(round_timestamp_precision(-1_234_567, 3), -1_235_000);
+        assert_eq!(round_timestamp_precision(-1_234_499, 3), -1_234_000);
+        assert_eq!(round_timestamp_precision(999_999, 0), 1_000_000);
+        assert_eq!(round_timestamp_precision(-999_999, 0), -1_000_000);
     }
 
     #[test]
