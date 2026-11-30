@@ -13696,7 +13696,7 @@ mod tests {
         reader
             .execute(
                 &root,
-                "SELECT sequence_id FROM ssi_composite_range_rows WHERE tenant_id IN (7, 8) AND sequence_id >= 10 AND sequence_id < 20",
+                "UPDATE ssi_composite_range_rows SET active = false WHERE tenant_id IN (7, 8) AND sequence_id >= 10 AND sequence_id < 20",
             )
             .unwrap();
         writer
