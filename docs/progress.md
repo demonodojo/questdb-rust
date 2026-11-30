@@ -2622,3 +2622,9 @@ Sigue pendiente DELETE en índices compuestos con columnas compartidas por varia
 `row_write_lock_targets_at` acepta ahora rangos numéricos compuestos cuando el filtro fija con igualdad/`IN` los componentes anteriores. La selección de filas sigue materializándose desde el snapshot inicial; tras esperar, READ COMMITTED reevalúa solo esas identidades completas y excluye las filas que dejaron de cumplir el predicado. `read_committed_composite_range_update_waits_and_limits_original_rows` reproducía que antes no se adquirían locks (0 frente a 2 esperados); ahora verifica espera, reevalúa dos filas tras un cambio concurrente y solo actualiza la restante, sin tocar otra partición lógica del prefijo.
 
 La cobertura conserva el límite de 4096 filas y requiere clave PK/UNIQUE inmediata reconocible, prefijo igualdad/`IN` y un componente numérico de rango. Test focalizado; `tools/check.sh` pasó (103 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
+
+## 2026-12-01 — DELETE READ COMMITTED por rango compuesto de UNIQUE
+
+`read_committed_composite_range_delete_waits_and_limits_original_rows` cubre ahora una tabla sin PK identificada por UNIQUE compuesta `(tenant_id, bucket_id, sequence_id)`. Un DELETE por igualdad de prefijo y rango intermedio espera al DELETE concurrente de una fila objetivo; después del COMMIT, `RETURNING` solo devuelve la fila original restante y se conserva la fila de otro prefijo. La regresión prueba tanto locks sobre la identidad UNIQUE compuesta como la reevaluación restringida tras esperar.
+
+El soporte sigue sujeto a una identidad PK/UNIQUE inmediata no nula y el límite de 4096 objetivos; sin clave reconocible o para predicados no materializables se mantienen los límites documentados. Test focalizado; `tools/check.sh` pasó (104 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
