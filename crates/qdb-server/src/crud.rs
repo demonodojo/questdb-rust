@@ -14012,7 +14012,7 @@ mod tests {
         let root = data_dir();
         execute(
             &root,
-            "CREATE TABLE ssi_unique_range_rows (id bigint PRIMARY KEY, score bigint UNIQUE, bucket bigint, tenant text, ordinal bigint, active boolean, CONSTRAINT ssi_unique_range_bucket_ordinal_key UNIQUE (bucket, ordinal))",
+            "CREATE TABLE ssi_unique_range_rows (id bigint PRIMARY KEY, score bigint UNIQUE, bucket bigint, tenant text, ordinal bigint, active boolean, CONSTRAINT ssi_unique_range_tenant_bucket_ordinal_key UNIQUE (tenant, bucket, ordinal))",
         )
         .unwrap();
         execute(
@@ -14024,13 +14024,13 @@ mod tests {
 
         run_range_cycle(
             &root,
-            "bucket >= 10 AND bucket < 20",
+            "tenant = 'west' AND bucket >= 10 AND bucket < 20",
             "INSERT INTO ssi_unique_range_rows VALUES (1, 1015, 15, 'west', 15, true)",
             true,
         );
         run_range_cycle(
             &root,
-            "bucket >= 10 AND bucket < 20",
+            "tenant = 'west' AND bucket >= 10 AND bucket < 20",
             "INSERT INTO ssi_unique_range_rows VALUES (2, 1025, 25, 'west', 25, true)",
             false,
         );
@@ -14048,14 +14048,14 @@ mod tests {
         );
         run_range_cycle(
             &root,
-            "bucket >= 10 AND bucket < 20",
-            "INSERT INTO ssi_unique_range_rows VALUES (5, 105, 15, 'south', 5, true)",
+            "tenant = 'west' AND bucket >= 10 AND bucket < 20",
+            "INSERT INTO ssi_unique_range_rows VALUES (5, 105, 15, 'west', 5, true)",
             true,
         );
         run_range_cycle(
             &root,
-            "bucket >= 10 AND bucket < 20",
-            "INSERT INTO ssi_unique_range_rows VALUES (6, 106, 25, 'south', 6, true)",
+            "tenant = 'west' AND bucket >= 10 AND bucket < 20",
+            "INSERT INTO ssi_unique_range_rows VALUES (6, 106, 25, 'west', 6, true)",
             false,
         );
         assert_eq!(
