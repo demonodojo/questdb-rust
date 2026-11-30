@@ -1366,7 +1366,7 @@ mod tests {
         let mut current_setting_with_from = Vec::new();
         put_cstr(
             &mut current_setting_with_from,
-            "SELECT current_setting('lock_timeout') FROM sensors LIMIT 1",
+            "SELECT current_setting('lock_timeout', true) FROM sensors LIMIT 1",
         );
         send_message(&mut client, b'Q', &current_setting_with_from).unwrap();
         let messages = read_until_ready(&mut client);

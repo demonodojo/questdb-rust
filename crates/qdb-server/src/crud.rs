@@ -1223,6 +1223,8 @@ fn format_lock_timeout(timeout: Duration) -> String {
 struct CurrentSettingProjection {
     alias: String,
     has_from: bool,
+    has_missing_ok: bool,
+    call_end: usize,
 }
 
 fn current_setting_lock_timeout_projection(sql: &str) -> Option<CurrentSettingProjection> {
@@ -1231,16 +1233,24 @@ fn current_setting_lock_timeout_projection(sql: &str) -> Option<CurrentSettingPr
     if !select.eq_ignore_ascii_case("select") {
         return None;
     }
-    let expression = normalized.get(6..)?.trim_start();
+    let after_select = normalized.get(6..)?;
+    let expression_offset = 6 + after_select.len() - after_select.trim_start().len();
+    let expression = after_select.trim_start();
     let expression_lower = expression.to_ascii_lowercase();
     let close = expression_lower.find(')')?;
     let call = expression_lower[..=close]
         .chars()
         .filter(|character| !character.is_ascii_whitespace())
         .collect::<String>();
-    if call != "current_setting('lock_timeout')"
-        && call != "pg_catalog.current_setting('lock_timeout')"
-    {
+    let accepted = [
+        "current_setting('lock_timeout')",
+        "pg_catalog.current_setting('lock_timeout')",
+        "current_setting('lock_timeout',true)",
+        "current_setting('lock_timeout',false)",
+        "pg_catalog.current_setting('lock_timeout',true)",
+        "pg_catalog.current_setting('lock_timeout',false)",
+    ];
+    if !accepted.contains(&call.as_str()) {
         return None;
     }
     let mut suffix = expression[close + 1..].trim();
@@ -1266,7 +1276,23 @@ fn current_setting_lock_timeout_projection(sql: &str) -> Option<CurrentSettingPr
     if !has_from && !suffix.is_empty() {
         return None;
     }
-    Some(CurrentSettingProjection { alias, has_from })
+    Some(CurrentSettingProjection {
+        alias,
+        has_from,
+        has_missing_ok: call.contains(','),
+        call_end: expression_offset + close + 1,
+    })
+}
+
+fn normalize_current_setting_missing_ok(sql: &str) -> Option<String> {
+    let projection = current_setting_lock_timeout_projection(sql)?;
+    if !projection.has_missing_ok {
+        return None;
+    }
+    let trimmed = sql.trim();
+    let close = projection.call_end.checked_sub(1)?;
+    let comma = trimmed.get(..close)?.rfind(',')?;
+    Some(format!("{}{}", &trimmed[..comma], &trimmed[close..]))
 }
 
 fn apply_lock_timeout_setting(result: &mut QueryResult, timeout: Duration) {
@@ -1296,7 +1322,8 @@ fn execute_session_query(
                 rows: vec![vec![Scalar::Text(format_lock_timeout(timeout))]],
             });
         }
-        let mut result = execute(data_dir, sql)?;
+        let normalized = normalize_current_setting_missing_ok(sql);
+        let mut result = execute(data_dir, normalized.as_deref().unwrap_or(sql))?;
         apply_lock_timeout_setting(&mut result, timeout);
         return Ok(result);
     }
@@ -4751,11 +4778,12 @@ impl Session {
                 }
             }
         }
-        match execute_unlocked_at(
-            &root,
-            execution_sql.as_deref().unwrap_or(sql),
-            self.transaction_timestamp_micros,
-        ) {
+        let normalized_current_setting = normalize_current_setting_missing_ok(sql);
+        let execution_sql = execution_sql
+            .as_deref()
+            .or(normalized_current_setting.as_deref())
+            .unwrap_or(sql);
+        match execute_unlocked_at(&root, execution_sql, self.transaction_timestamp_micros) {
             Ok(mut result) => {
                 if let Some(projection) = current_setting_lock_timeout_projection(sql) {
                     if projection.has_from {
@@ -12941,6 +12969,16 @@ mod tests {
             current_setting.rows,
             vec![vec![Scalar::Text("20ms".to_owned())]]
         );
+        assert_eq!(
+            second
+                .execute(&root, "SELECT current_setting('lock_timeout', true)")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("20ms".to_owned())]]
+        );
+        assert!(second
+            .execute(&root, "SELECT current_setting('lock_timeout', 1)")
+            .is_err());
         second.execute(&root, "BEGIN").unwrap();
         second
             .execute(&root, "SET LOCAL lock_timeout = '1s'")
@@ -12957,7 +12995,7 @@ mod tests {
             second
                 .execute(
                     &root,
-                    "SELECT current_setting('lock_timeout') FROM long_sequence(1)",
+                    "SELECT current_setting('lock_timeout', false) FROM long_sequence(1)",
                 )
                 .unwrap()
                 .rows,
