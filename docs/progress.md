@@ -2658,3 +2658,9 @@ Solo se temporizan los locks de fila del CRUD. Esperas por safe snapshots, locks
 Se amplió `set_constraints_changes_fk_timing_and_checks_deferred_rows_retroactively`: además de la validación retroactiva, comprueba que tras cambiar UNIQUE o FK diferibles a IMMEDIATE, una inserción inválida posterior falla en esa sentencia con `23505` o `23503`, aborta la transacción y no publica sus filas al hacer ROLLBACK. Esto verifica el efecto temporal completo de `SET CONSTRAINTS` sobre escrituras posteriores.
 
 La cobertura no resuelve el resto de SSI ni los límites de conflictos diferibles concurrentes documentados arriba. `tools/check.sh` pasó (108 tests de servidor, 422 SQL, 19 storage; Clippy incluido), junto con formato y diff-check.
+
+## 2026-12-01 — SHOW de características de transacción
+
+`SHOW transaction_isolation`, `SHOW transaction_read_only` y `SHOW transaction_deferrable` ahora reflejan el modo activo dentro de una transacción y los defaults configurados en sesión cuando no hay una transacción abierta. `transaction_modes_keep_repeatable_snapshot_and_enforce_read_only` comprueba `repeatable read`, `on`/`off` y que ROLLBACK restaura la lectura del default `read committed`.
+
+Esto expone solo esos tres parámetros mediante SHOW; `current_setting` para ellos y los parámetros `default_transaction_*` siguen pendientes. Verificación: test focalizado; `tools/check.sh` pasó (109 tests de servidor, 422 SQL, 19 storage y crates restantes; Clippy incluido), junto con formato y diff-check.

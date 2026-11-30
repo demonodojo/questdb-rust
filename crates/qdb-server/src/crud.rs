@@ -1212,6 +1212,29 @@ fn is_show_lock_timeout(sql: &str) -> bool {
         .eq_ignore_ascii_case("show lock_timeout")
 }
 
+fn show_transaction_setting(sql: &str) -> Option<&'static str> {
+    let setting = sql.trim().trim_end_matches(';').trim();
+    [
+        ("show transaction_isolation", "transaction_isolation"),
+        ("show transaction_read_only", "transaction_read_only"),
+        ("show transaction_deferrable", "transaction_deferrable"),
+    ]
+    .into_iter()
+    .find_map(|(command, setting_name)| {
+        setting
+            .eq_ignore_ascii_case(command)
+            .then_some(setting_name)
+    })
+}
+
+fn transaction_isolation_name(isolation: TransactionIsolation) -> &'static str {
+    match isolation {
+        TransactionIsolation::ReadCommitted => "read committed",
+        TransactionIsolation::RepeatableRead => "repeatable read",
+        TransactionIsolation::Serializable => "serializable",
+    }
+}
+
 fn format_lock_timeout(timeout: Duration) -> String {
     if timeout.is_zero() {
         "0".to_owned()
@@ -3886,6 +3909,35 @@ impl Session {
                 }
                 return Ok(QueryResult {
                     columns: vec!["lock_timeout".to_owned()],
+                    column_types: vec![qdb_types::TAG_STRING],
+                    timestamp_index: -1,
+                    rows: vec![vec![Scalar::Text(value)]],
+                });
+            }
+            if let Some(setting) = show_transaction_setting(statements[0]) {
+                if self.failed {
+                    return Err(Error::with_sqlstate(
+                        "25P02",
+                        "current transaction is aborted; issue ROLLBACK",
+                    ));
+                }
+                let (isolation, read_only, deferrable) = if self.transaction_root.is_some() {
+                    (self.isolation, self.read_only, self.deferrable)
+                } else {
+                    (
+                        self.default_transaction.isolation,
+                        self.default_transaction.read_only,
+                        self.default_transaction.deferrable,
+                    )
+                };
+                let value = match setting {
+                    "transaction_isolation" => transaction_isolation_name(isolation).to_owned(),
+                    "transaction_read_only" => if read_only { "on" } else { "off" }.to_owned(),
+                    "transaction_deferrable" => if deferrable { "on" } else { "off" }.to_owned(),
+                    _ => unreachable!(),
+                };
+                return Ok(QueryResult {
+                    columns: vec![setting.to_owned()],
                     column_types: vec![qdb_types::TAG_STRING],
                     timestamp_index: -1,
                     rows: vec![vec![Scalar::Text(value)]],
@@ -14360,6 +14412,27 @@ mod tests {
             .unwrap();
         assert_eq!(
             reader
+                .execute(&root, "SHOW transaction_isolation")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("repeatable read".to_owned())]]
+        );
+        assert_eq!(
+            reader
+                .execute(&root, "SHOW transaction_read_only")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("on".to_owned())]]
+        );
+        assert_eq!(
+            reader
+                .execute(&root, "SHOW transaction_deferrable")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("off".to_owned())]]
+        );
+        assert_eq!(
+            reader
                 .execute(&root, "SELECT count(*) FROM mode_rows")
                 .unwrap()
                 .rows,
@@ -14378,6 +14451,43 @@ mod tests {
             .is_err());
         assert_eq!(reader.status(), b'E');
         reader.execute(&root, "ROLLBACK").unwrap();
+
+        assert_eq!(
+            reader
+                .execute(&root, "SHOW transaction_isolation")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("read committed".to_owned())]]
+        );
+
+        let mut session_defaults = Session::new();
+        session_defaults
+            .execute(
+                &root,
+                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE",
+            )
+            .unwrap();
+        assert_eq!(
+            session_defaults
+                .execute(&root, "SHOW transaction_isolation")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("serializable".to_owned())]]
+        );
+        assert_eq!(
+            session_defaults
+                .execute(&root, "SHOW transaction_read_only")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("on".to_owned())]]
+        );
+        assert_eq!(
+            session_defaults
+                .execute(&root, "SHOW transaction_deferrable")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("on".to_owned())]]
+        );
 
         let mut late_setting = Session::new();
         late_setting.execute(&root, "BEGIN").unwrap();
