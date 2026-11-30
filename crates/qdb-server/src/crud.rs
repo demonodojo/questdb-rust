@@ -368,11 +368,49 @@ fn serializable_filter_composite_integer_ranges(
     if key_columns.len() < 2 {
         return None;
     }
-    let mut selected = None;
-    for range_index in 0..key_columns.len() {
-        let candidate = if range_index == 0 {
-            serializable_filter_integer_ranges(filter, &key_columns[0].0, key_columns[0].1).map(
-                |ranges| {
+    fn dnf(filter: &Filter) -> Option<Vec<Vec<Filter>>> {
+        match filter {
+            Filter::And(left, right) => {
+                let left = dnf(left)?;
+                let right = dnf(right)?;
+                let capacity = left.len().checked_mul(right.len())?;
+                if capacity > 4096 {
+                    return None;
+                }
+                let mut branches = Vec::with_capacity(capacity);
+                for left_branch in &left {
+                    for right_branch in &right {
+                        let mut branch = left_branch.clone();
+                        branch.extend(right_branch.iter().cloned());
+                        branches.push(branch);
+                    }
+                }
+                Some(branches)
+            }
+            Filter::Or(left, right) => {
+                let mut branches = dnf(left)?;
+                branches.extend(dnf(right)?);
+                (branches.len() <= 4096).then_some(branches)
+            }
+            _ => Some(vec![vec![filter.clone()]]),
+        }
+    }
+
+    let branches = dnf(filter)?;
+    let mut result = HashSet::new();
+    for branch in branches {
+        let branch_filter = branch
+            .into_iter()
+            .reduce(|left, right| Filter::And(Box::new(left), Box::new(right)))?;
+        let mut selected: Option<HashSet<SerializableRowKey>> = None;
+        for range_index in 0..key_columns.len() {
+            let candidate = if range_index == 0 {
+                serializable_filter_integer_ranges(
+                    &branch_filter,
+                    &key_columns[0].0,
+                    key_columns[0].1,
+                )
+                .map(|ranges| {
                     ranges
                         .into_iter()
                         .filter_map(|mut key| {
@@ -392,43 +430,48 @@ fn serializable_filter_composite_integer_ranges(
                             }
                         })
                         .collect()
-                },
-            )
-        } else {
-            serializable_filter_composite_prefix_integer_ranges(
-                filter,
-                &key_columns[..=range_index],
-            )
-            .map(|ranges| {
-                ranges
-                    .into_iter()
-                    .filter_map(|mut key| {
-                        if key.len() != 1 {
-                            return None;
-                        }
-                        match key.pop()? {
-                            CascadeValueKey::CompositePrefixRange {
-                                prefix,
-                                lower,
-                                upper,
-                                ..
-                            } => Some(vec![CascadeValueKey::CompositePrefixRange {
-                                prefix,
-                                suffix_len: key_columns.len() - range_index - 1,
-                                lower,
-                                upper,
-                            }]),
-                            _ => None,
-                        }
-                    })
-                    .collect()
-            })
-        };
-        if candidate.is_some() {
-            selected = candidate;
+                })
+            } else {
+                serializable_filter_composite_prefix_integer_ranges(
+                    &branch_filter,
+                    &key_columns[..=range_index],
+                )
+                .map(|ranges| {
+                    ranges
+                        .into_iter()
+                        .filter_map(|mut key| {
+                            if key.len() != 1 {
+                                return None;
+                            }
+                            match key.pop()? {
+                                CascadeValueKey::CompositePrefixRange {
+                                    prefix,
+                                    lower,
+                                    upper,
+                                    ..
+                                } => Some(vec![CascadeValueKey::CompositePrefixRange {
+                                    prefix,
+                                    suffix_len: key_columns.len() - range_index - 1,
+                                    lower,
+                                    upper,
+                                }]),
+                                _ => None,
+                            }
+                        })
+                        .collect()
+                })
+            };
+            if candidate.is_some() {
+                selected = candidate;
+            }
+        }
+        let branch_ranges = selected?;
+        result.extend(branch_ranges);
+        if result.len() > 4096 {
+            return None;
         }
     }
-    selected
+    Some(result)
 }
 
 fn serializable_filter_composite_prefix_integer_ranges(
@@ -14277,7 +14320,7 @@ mod tests {
         reader
             .execute(
                 &root,
-                "UPDATE ssi_composite_range_rows SET active = false WHERE tenant_id IN (7, 8) AND (bucket_id >= 10 AND bucket_id < 20 OR bucket_id >= 30 AND bucket_id < 40)",
+                "UPDATE ssi_composite_range_rows SET active = false WHERE (tenant_id = 7 AND bucket_id >= 10 AND bucket_id < 20) OR (tenant_id = 8 AND bucket_id >= 30 AND bucket_id < 40)",
             )
             .unwrap();
         writer
@@ -14328,7 +14371,7 @@ mod tests {
         reader
             .execute(
                 &root,
-                "SELECT sequence_id FROM ssi_composite_range_rows WHERE tenant_id IN (7, 8) AND (bucket_id >= 10 AND bucket_id < 20 OR bucket_id >= 30 AND bucket_id < 40)",
+                "SELECT sequence_id FROM ssi_composite_range_rows WHERE (tenant_id = 7 AND bucket_id >= 10 AND bucket_id < 20) OR (tenant_id = 8 AND bucket_id >= 30 AND bucket_id < 40)",
             )
             .unwrap();
         writer
