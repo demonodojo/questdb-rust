@@ -1142,14 +1142,21 @@ fn is_set_constraints(sql: &str) -> bool {
         .starts_with("set constraints")
 }
 
-fn parse_lock_timeout_setting(sql: &str) -> Option<Result<Duration, Error>> {
+fn parse_lock_timeout_setting(sql: &str) -> Option<Result<(Duration, bool), Error>> {
     let normalized = sql.trim().trim_end_matches(';').trim();
     let lower = normalized.to_ascii_lowercase();
     if lower == "reset lock_timeout" {
-        return Some(Ok(Duration::ZERO));
+        return Some(Ok((Duration::ZERO, false)));
     }
     let setting = lower.strip_prefix("set ")?;
-    let setting = setting.strip_prefix("session ").unwrap_or(setting).trim();
+    let (setting, local) = if let Some(setting) = setting.strip_prefix("local ") {
+        (setting, true)
+    } else if let Some(setting) = setting.strip_prefix("session ") {
+        (setting, false)
+    } else {
+        (setting, false)
+    };
+    let setting = setting.trim();
     let (name, value) = setting.split_once('=').or_else(|| {
         let (name, value) = setting.split_once(" to ")?;
         Some((name, value))
@@ -1167,7 +1174,7 @@ fn parse_lock_timeout_setting(sql: &str) -> Option<Result<Duration, Error>> {
         value
     };
     if value.eq_ignore_ascii_case("default") {
-        return Some(Ok(Duration::ZERO));
+        return Some(Ok((Duration::ZERO, local)));
     }
     let compact = value
         .chars()
@@ -1191,6 +1198,7 @@ fn parse_lock_timeout_setting(sql: &str) -> Option<Result<Duration, Error>> {
             .ok()
             .and_then(|value| value.checked_mul(multiplier))
             .map(Duration::from_millis)
+            .map(|timeout| (timeout, local))
             .ok_or_else(|| {
                 Error::with_sqlstate("22023", "invalid value for parameter \"lock_timeout\"")
             }),
@@ -3264,6 +3272,7 @@ pub struct Session {
     row_write_locks: HashSet<RowWriteLockKey>,
     transaction_timestamp_micros: Option<i64>,
     lock_timeout: Duration,
+    lock_timeout_local: Option<Duration>,
     transaction_lock_timeout_base: Option<Duration>,
     default_transaction: TransactionDefaults,
     pending_default_transaction: Option<TransactionDefaults>,
@@ -3286,9 +3295,14 @@ struct Savepoint {
     transaction_base_row_states: HashMap<OsString, TransactionRowSnapshot>,
     row_write_locks: HashSet<RowWriteLockKey>,
     lock_timeout: Duration,
+    lock_timeout_local: Option<Duration>,
 }
 
 impl Session {
+    fn effective_lock_timeout(&self) -> Duration {
+        self.lock_timeout_local.unwrap_or(self.lock_timeout)
+    }
+
     pub fn new() -> Self {
         Self {
             transaction_root: None,
@@ -3311,6 +3325,7 @@ impl Session {
             row_write_locks: HashSet::new(),
             transaction_timestamp_micros: None,
             lock_timeout: Duration::ZERO,
+            lock_timeout_local: None,
             transaction_lock_timeout_base: None,
             default_transaction: TransactionDefaults {
                 isolation: TransactionIsolation::ReadCommitted,
@@ -3663,6 +3678,7 @@ impl Session {
             }
             self.transaction_root = Some(root);
             self.transaction_lock_timeout_base = Some(self.lock_timeout);
+            self.lock_timeout_local = None;
             self.stage_lock = Some(stage_lock);
             self.savepoints.clear();
             self.base_entries = Some(base_entries);
@@ -3713,8 +3729,15 @@ impl Session {
                     ));
                 }
                 match parsed {
-                    Ok(timeout) => {
-                        self.lock_timeout = timeout;
+                    Ok((timeout, local)) => {
+                        if local {
+                            if self.transaction_root.is_some() {
+                                self.lock_timeout_local = Some(timeout);
+                            }
+                        } else {
+                            self.lock_timeout = timeout;
+                            self.lock_timeout_local = None;
+                        }
                         return Ok(empty_result());
                     }
                     Err(error) => {
@@ -3846,6 +3869,7 @@ impl Session {
                     self.default_transaction = defaults;
                 }
                 self.transaction_lock_timeout_base = Some(self.lock_timeout);
+                self.lock_timeout_local = None;
                 self.discard_transaction()?;
                 return Ok(empty_result());
             }
@@ -4043,6 +4067,7 @@ impl Session {
             self.savepoints.clear();
             if result.is_ok() {
                 self.transaction_lock_timeout_base = None;
+                self.lock_timeout_local = None;
                 if let Some(defaults) = self.pending_default_transaction.take() {
                     self.default_transaction = defaults;
                 }
@@ -4050,6 +4075,7 @@ impl Session {
                 if let Some(timeout) = self.transaction_lock_timeout_base.take() {
                     self.lock_timeout = timeout;
                 }
+                self.lock_timeout_local = None;
                 self.pending_default_transaction = None;
             }
             return result.map(|()| empty_result());
@@ -4221,6 +4247,7 @@ impl Session {
                     self.pending_default_transaction =
                         self.savepoints[index].pending_default_transaction;
                     self.lock_timeout = self.savepoints[index].lock_timeout;
+                    self.lock_timeout_local = self.savepoints[index].lock_timeout_local;
                     let refresh = if !saved_dirty
                         && self.isolation == TransactionIsolation::ReadCommitted
                     {
@@ -4288,6 +4315,7 @@ impl Session {
                         transaction_base_row_states: self.transaction_base_row_states.clone(),
                         row_write_locks: self.row_write_locks.clone(),
                         lock_timeout: self.lock_timeout,
+                        lock_timeout_local: self.lock_timeout_local,
                     });
                     return Ok(empty_result());
                 }
@@ -4392,7 +4420,9 @@ impl Session {
                 sql,
                 self.transaction_timestamp_micros,
             ));
-            if let Err(error) = acquire_row_write_locks(&root, &lock_keys, self.lock_timeout) {
+            if let Err(error) =
+                acquire_row_write_locks(&root, &lock_keys, self.effective_lock_timeout())
+            {
                 self.failed = true;
                 if error.sqlstate.as_deref() == Some("40P01") {
                     release_row_write_locks(&root);
@@ -4437,9 +4467,11 @@ impl Session {
                     if additional_locks.is_empty() {
                         break;
                     }
-                    if let Err(error) =
-                        acquire_row_write_locks(&root, &additional_locks, self.lock_timeout)
-                    {
+                    if let Err(error) = acquire_row_write_locks(
+                        &root,
+                        &additional_locks,
+                        self.effective_lock_timeout(),
+                    ) {
                         self.failed = true;
                         if error.sqlstate.as_deref() == Some("40P01") {
                             release_row_write_locks(&root);
@@ -4466,8 +4498,11 @@ impl Session {
             let targets =
                 row_write_lock_targets_at(&root, data_dir, sql, self.transaction_timestamp_micros);
             if !targets.locks.is_empty() {
-                let waited = match acquire_row_write_locks(&root, &targets.locks, self.lock_timeout)
-                {
+                let waited = match acquire_row_write_locks(
+                    &root,
+                    &targets.locks,
+                    self.effective_lock_timeout(),
+                ) {
                     Ok(waited) => waited,
                     Err(error) => {
                         self.failed = true;
@@ -4521,17 +4556,19 @@ impl Session {
                 })
                 .collect::<HashSet<_>>();
             if !lock_keys.is_empty() {
-                let waited = match acquire_row_write_locks(&root, &lock_keys, self.lock_timeout) {
-                    Ok(waited) => waited,
-                    Err(error) => {
-                        self.failed = true;
-                        if error.sqlstate.as_deref() == Some("40P01") {
-                            release_row_write_locks(&root);
-                            self.row_write_locks.clear();
+                let waited =
+                    match acquire_row_write_locks(&root, &lock_keys, self.effective_lock_timeout())
+                    {
+                        Ok(waited) => waited,
+                        Err(error) => {
+                            self.failed = true;
+                            if error.sqlstate.as_deref() == Some("40P01") {
+                                release_row_write_locks(&root);
+                                self.row_write_locks.clear();
+                            }
+                            return Err(error);
                         }
-                        return Err(error);
-                    }
-                };
+                    };
                 self.row_write_locks.extend(lock_keys);
                 if waited {
                     let _guard = TABLE_LOCK
@@ -4783,6 +4820,7 @@ impl Session {
         if let Some(timeout) = self.transaction_lock_timeout_base.take() {
             self.lock_timeout = timeout;
         }
+        self.lock_timeout_local = None;
         let cleanup = self
             .transaction_root
             .take()
@@ -12750,13 +12788,25 @@ mod tests {
         second.execute(&root, "SET lock_timeout = '20ms'").unwrap();
         second.execute(&root, "BEGIN").unwrap();
         second
+            .execute(&root, "SET LOCAL lock_timeout = '1s'")
+            .unwrap();
+        assert_eq!(second.effective_lock_timeout(), Duration::from_secs(1));
+        second.execute(&root, "COMMIT").unwrap();
+        assert_eq!(second.effective_lock_timeout(), Duration::from_millis(20));
+
+        second.execute(&root, "BEGIN").unwrap();
+        second
             .execute(&root, "SAVEPOINT timeout_before_change")
+            .unwrap();
+        second
+            .execute(&root, "SET LOCAL lock_timeout = '1s'")
             .unwrap();
         second.execute(&root, "SET lock_timeout = '0'").unwrap();
         second
             .execute(&root, "ROLLBACK TO SAVEPOINT timeout_before_change")
             .unwrap();
         assert_eq!(second.lock_timeout, Duration::from_millis(20));
+        assert_eq!(second.effective_lock_timeout(), Duration::from_millis(20));
         second.execute(&root, "SET lock_timeout = '0'").unwrap();
         second.execute(&root, "ROLLBACK").unwrap();
         assert_eq!(second.lock_timeout, Duration::from_millis(20));
