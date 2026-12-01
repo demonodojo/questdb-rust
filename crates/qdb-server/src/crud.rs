@@ -2372,11 +2372,11 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
             .enumerate()
             .filter_map(|(index, option)| option.primary_key.then_some(index))
             .collect::<Vec<_>>();
-        if primary_keys.is_empty()
-            || options.iter().enumerate().any(|(index, option)| {
-                option.unique && !option.primary_key && !primary_keys.contains(&index)
-            })
-            || mutation.predicate.trim().is_empty()
+        if mutation.predicate.trim().is_empty()
+            || (!primary_keys.is_empty()
+                && options.iter().enumerate().any(|(index, option)| {
+                    option.unique && !option.primary_key && !primary_keys.contains(&index)
+                }))
         {
             continue;
         }
@@ -2405,7 +2405,7 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
         if has_foreign_key {
             continue;
         }
-        let primary_keys = primary_keys
+        let primary_key_columns = primary_keys
             .iter()
             .map(|index| {
                 (
@@ -2418,19 +2418,26 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
         let Ok(query) = parse_query(&query_sql) else {
             continue;
         };
-        if let Some(points) = query.filter.as_ref().and_then(|filter| {
-            serializable_filter_point_keys(filter, &primary_keys)
-                .or_else(|| {
-                    (primary_keys.len() == 1).then(|| {
-                        serializable_filter_integer_ranges(
-                            filter,
-                            &primary_keys[0].0,
-                            primary_keys[0].1,
-                        )
-                    })?
-                })
-                .or_else(|| serializable_filter_composite_integer_ranges(filter, &primary_keys))
-        }) {
+        let points = query.filter.as_ref().and_then(|filter| {
+            if primary_key_columns.is_empty() {
+                serializable_filter_unique_points(filter, &table, &options)
+            } else {
+                serializable_filter_point_keys(filter, &primary_key_columns)
+                    .or_else(|| {
+                        (primary_key_columns.len() == 1).then(|| {
+                            serializable_filter_integer_ranges(
+                                filter,
+                                &primary_key_columns[0].0,
+                                primary_key_columns[0].1,
+                            )
+                        })?
+                    })
+                    .or_else(|| {
+                        serializable_filter_composite_integer_ranges(filter, &primary_key_columns)
+                    })
+            }
+        });
+        if let Some(points) = points {
             targets
                 .entry(OsString::from(table_name))
                 .or_default()
@@ -3022,6 +3029,38 @@ fn serializable_row_state(data_dir: &Path, table_name: &str) -> Option<Serializa
             .map(|index| CascadeValueKey::from(&row[*index]))
             .collect();
         rows.insert(key, row);
+    }
+    Some(rows)
+}
+
+fn serializable_transaction_row_state(
+    data_dir: &Path,
+    table_name: &str,
+    transaction_row_ids: &HashMap<OsString, Vec<u64>>,
+) -> Option<SerializableRowState> {
+    if let Some(rows) = serializable_row_state(data_dir, table_name) {
+        return Some(rows);
+    }
+    let ids = transaction_row_ids
+        .iter()
+        .find_map(|(name, ids)| (name.to_string_lossy() == table_name).then_some(ids))?;
+    let table = open_table(data_dir, table_name).ok()?;
+    if ids.len() != table.row_count() {
+        return None;
+    }
+    let mut rows = HashMap::with_capacity(ids.len());
+    for (row_id, row_index) in ids.iter().zip(0..table.row_count()) {
+        let row = table
+            .columns
+            .iter()
+            .map(|column| column[row_index].clone())
+            .collect::<Vec<_>>();
+        if rows
+            .insert(vec![CascadeValueKey::TransactionRowId(*row_id)], row)
+            .is_some()
+        {
+            return None;
+        }
     }
     Some(rows)
 }
@@ -5845,7 +5884,8 @@ impl Session {
                 .into_iter()
                 .filter_map(|table| {
                     let name = table.to_string_lossy().into_owned();
-                    serializable_row_state(&root, &name).map(|rows| (table, rows))
+                    serializable_transaction_row_state(&root, &name, &self.transaction_row_ids)
+                        .map(|rows| (table, rows))
                 })
                 .collect::<HashMap<OsString, SerializableRowState>>()
         } else {
@@ -5898,7 +5938,11 @@ impl Session {
                     if is_transactional_write(sql) {
                         for (table, before) in &serializable_before_rows {
                             let name = table.to_string_lossy();
-                            if let Some(after) = serializable_row_state(&root, &name) {
+                            if let Some(after) = serializable_transaction_row_state(
+                                &root,
+                                &name,
+                                &self.transaction_row_ids,
+                            ) {
                                 match serializable_changed_access_keys(&root, &name, before, &after)
                                 {
                                     Some(changed) if !changed.is_empty() => {
@@ -16922,6 +16966,251 @@ mod tests {
             open_table(&root, "ssi_unique_rows").unwrap().columns[2],
             vec![Scalar::Text("other@example.test".into())]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_unique_points_track_writes_without_primary_key() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_heap (email text UNIQUE, note bigint)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_heap_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO ssi_unique_heap VALUES ('old', 1)").unwrap();
+        execute(&root, "INSERT INTO ssi_unique_heap_guard VALUES (1, true)").unwrap();
+
+        let mut reader = Session::new();
+        let mut writer = Session::new();
+        reader
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        writer
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "SELECT email FROM ssi_unique_heap WHERE email = 'old'",
+            )
+            .unwrap();
+        writer
+            .execute(
+                &root,
+                "SELECT id FROM ssi_unique_heap_guard WHERE id = 1 AND active = true",
+            )
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "UPDATE ssi_unique_heap_guard SET active = false WHERE id = 1",
+            )
+            .unwrap();
+        writer
+            .execute(
+                &root,
+                "UPDATE ssi_unique_heap SET email = 'new' WHERE email = 'old'",
+            )
+            .unwrap();
+        reader.execute(&root, "COMMIT").unwrap();
+        let conflict = writer.execute(&root, "COMMIT").unwrap_err();
+        assert_eq!(conflict.sqlstate.as_deref(), Some("40001"));
+
+        execute(&root, "UPDATE ssi_unique_heap_guard SET active = true").unwrap();
+        let mut reader = Session::new();
+        let mut writer = Session::new();
+        reader
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        writer
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "SELECT email FROM ssi_unique_heap WHERE email = 'unrelated'",
+            )
+            .unwrap();
+        writer
+            .execute(
+                &root,
+                "SELECT id FROM ssi_unique_heap_guard WHERE id = 1 AND active = true",
+            )
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "UPDATE ssi_unique_heap_guard SET active = false WHERE id = 1",
+            )
+            .unwrap();
+        writer
+            .execute(
+                &root,
+                "UPDATE ssi_unique_heap SET email = 'changed' WHERE email = 'new'",
+            )
+            .unwrap();
+        reader.execute(&root, "COMMIT").unwrap();
+        writer.execute(&root, "COMMIT").unwrap();
+
+        execute(&root, "UPDATE ssi_unique_heap_guard SET active = true").unwrap();
+        let mut reader = Session::new();
+        let mut writer = Session::new();
+        reader
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        writer
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "SELECT email FROM ssi_unique_heap WHERE email = 'phantom'",
+            )
+            .unwrap();
+        writer
+            .execute(
+                &root,
+                "SELECT id FROM ssi_unique_heap_guard WHERE id = 1 AND active = true",
+            )
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "UPDATE ssi_unique_heap_guard SET active = false WHERE id = 1",
+            )
+            .unwrap();
+        writer
+            .execute(&root, "INSERT INTO ssi_unique_heap VALUES ('phantom', 3)")
+            .unwrap();
+        reader.execute(&root, "COMMIT").unwrap();
+        let conflict = writer.execute(&root, "COMMIT").unwrap_err();
+        assert_eq!(conflict.sqlstate.as_deref(), Some("40001"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_unique_ranges_track_phantoms_without_primary_key() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_range_heap (score bigint UNIQUE, note bigint)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_range_heap_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_unique_range_heap VALUES (10, 1), (20, 2)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_unique_range_heap_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (phantom, should_abort) in [(12, true), (30, false)] {
+            execute(
+                &root,
+                "UPDATE ssi_unique_range_heap_guard SET active = true",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT score FROM ssi_unique_range_heap WHERE score BETWEEN 10 AND 15",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT id FROM ssi_unique_range_heap_guard WHERE id = 1 AND active = true",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_unique_range_heap_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!("INSERT INTO ssi_unique_range_heap VALUES ({phantom}, 9)"),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "phantom score {phantom}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+
+        execute(
+            &root,
+            "UPDATE ssi_unique_range_heap_guard SET active = true",
+        )
+        .unwrap();
+        let mut reader = Session::new();
+        let mut updater = Session::new();
+        reader
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        updater
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "SELECT score FROM ssi_unique_range_heap WHERE score BETWEEN 10 AND 15",
+            )
+            .unwrap();
+        updater
+            .execute(
+                &root,
+                "SELECT id FROM ssi_unique_range_heap_guard WHERE id = 1 AND active = true",
+            )
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "UPDATE ssi_unique_range_heap_guard SET active = false WHERE id = 1",
+            )
+            .unwrap();
+        updater
+            .execute(
+                &root,
+                "UPDATE ssi_unique_range_heap SET score = 12 WHERE score = 20",
+            )
+            .unwrap();
+        reader.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            updater
+                .execute(&root, "COMMIT")
+                .unwrap_err()
+                .sqlstate
+                .as_deref(),
+            Some("40001")
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 
