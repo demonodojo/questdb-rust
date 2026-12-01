@@ -381,6 +381,33 @@ fn serializable_row_keys_conflict(
                 });
             }
         }
+        if let CascadeValueKey::PredicateCompositeIntegerRange {
+            prefix,
+            column,
+            lower,
+            upper,
+        } = &read_key[0]
+        {
+            if let [CascadeValueKey::PredicateRow(values)] = write_key.as_slice() {
+                let prefix_matches = prefix.iter().all(|(column, expected)| {
+                    values
+                        .iter()
+                        .find(|(candidate, _)| candidate == column)
+                        .is_some_and(|(_, value)| value == expected)
+                });
+                if !prefix_matches {
+                    return false;
+                }
+                let Some(value) = values
+                    .iter()
+                    .find(|(candidate, _)| candidate == column)
+                    .and_then(|(_, value)| serializable_integer_key(value))
+                else {
+                    return false;
+                };
+                return serializable_integer_in_range(value, *lower, *upper);
+            }
+        }
         if let CascadeValueKey::PredicateIntegerRange {
             column,
             lower,
@@ -2359,6 +2386,50 @@ fn serializable_filter_column_ranges(
     (!result.is_empty()).then_some(result)
 }
 
+fn serializable_filter_composite_column_ranges(
+    filter: &Filter,
+    table: &qdb_storage::Table,
+) -> Option<HashSet<SerializableRowKey>> {
+    let columns = table
+        .meta
+        .columns
+        .iter()
+        .map(|column| (column.name.clone(), column.tag))
+        .collect::<Vec<_>>();
+    let ranges = serializable_filter_composite_integer_ranges(filter, &columns)?;
+    let mut result = HashSet::new();
+    for mut key in ranges {
+        if key.len() != 1 {
+            continue;
+        }
+        let CascadeValueKey::CompositePrefixRange {
+            prefix,
+            lower,
+            upper,
+            ..
+        } = key.pop()?
+        else {
+            continue;
+        };
+        if prefix.is_empty() || prefix.len() >= columns.len() {
+            continue;
+        }
+        let range_index = prefix.len();
+        let prefix = columns[..prefix.len()]
+            .iter()
+            .zip(prefix)
+            .map(|((column, _), value)| (column.to_ascii_lowercase(), value))
+            .collect();
+        result.insert(vec![CascadeValueKey::PredicateCompositeIntegerRange {
+            prefix,
+            column: columns[range_index].0.to_ascii_lowercase(),
+            lower,
+            upper,
+        }]);
+    }
+    (!result.is_empty()).then_some(result)
+}
+
 fn serializable_filter_unique_points(
     filter: &Filter,
     table: &qdb_storage::Table,
@@ -2559,6 +2630,7 @@ fn serializable_read_targets(
                 };
                 primary_key_points
                     .or_else(|| serializable_filter_unique_points(filter, &table, &options))
+                    .or_else(|| serializable_filter_composite_column_ranges(filter, &table))
                     .or_else(|| serializable_filter_composite_points(filter))
                     .or_else(|| serializable_filter_column_points(filter))
                     .or_else(|| serializable_filter_column_ranges(filter, &table))
@@ -2648,6 +2720,7 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
         let points = query.filter.as_ref().and_then(|filter| {
             if primary_key_columns.is_empty() {
                 serializable_filter_unique_points(filter, &table, &options)
+                    .or_else(|| serializable_filter_composite_column_ranges(filter, &table))
                     .or_else(|| serializable_filter_composite_points(filter))
                     .or_else(|| serializable_filter_column_points(filter))
                     .or_else(|| serializable_filter_column_ranges(filter, &table))
@@ -9299,6 +9372,12 @@ enum CascadeValueKey {
     TransactionRowId(u64),
     PredicateColumn(String),
     PredicateCompositePoint(Vec<(String, CascadeValueKey)>),
+    PredicateCompositeIntegerRange {
+        prefix: Vec<(String, CascadeValueKey)>,
+        column: String,
+        lower: Option<(i128, bool)>,
+        upper: Option<(i128, bool)>,
+    },
     PredicateRow(Vec<(String, CascadeValueKey)>),
     PredicateIntegerRange {
         column: String,
@@ -17843,6 +17922,84 @@ mod tests {
             reader.execute(&root, "COMMIT").unwrap();
             let outcome = writer.execute(&root, "COMMIT");
             assert_eq!(outcome.is_err(), should_abort, "composite score {score}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_composite_prefix_ranges_track_unindexed_heap_phantoms() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_composite_range (tenant bigint, score bigint, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_composite_range_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_composite_range VALUES (1, 5, 'low'), (1, 30, 'high'), (2, 12, 'other tenant')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_composite_range_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (tenant, score, should_abort) in [(1, 12, true), (1, 20, false), (2, 12, false)] {
+            execute(
+                &root,
+                "UPDATE ssi_heap_composite_range_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT payload FROM ssi_heap_composite_range WHERE tenant = 1 AND score >= 10 AND score < 15",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_heap_composite_range_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_heap_composite_range_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!(
+                        "INSERT INTO ssi_heap_composite_range VALUES ({tenant}, {score}, 'new')"
+                    ),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(
+                outcome.is_err(),
+                should_abort,
+                "tenant={tenant}, score={score}"
+            );
             if should_abort {
                 assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
             }
