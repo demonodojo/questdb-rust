@@ -2513,41 +2513,14 @@ fn row_write_lock_targets_at(
         if primary_key_indexes.is_empty() {
             continue;
         }
-        if mutation.predicate.is_empty() {
-            continue;
-        }
-        let identity_columns = primary_key_indexes
-            .iter()
-            .map(|index| {
-                (
-                    table.meta.columns[*index].name.clone(),
-                    table.meta.columns[*index].tag,
-                )
-            })
-            .collect::<Vec<_>>();
-        let query = format!(
-            "SELECT * FROM {} WHERE {}",
-            mutation.table_name, mutation.predicate
-        );
-        let Ok(parsed_query) = parse_query(&query) else {
-            continue;
-        };
-        let Some(filter) = parsed_query.filter.as_ref() else {
-            continue;
-        };
-        let point_filter = serializable_filter_point_keys(filter, &identity_columns);
-        let range_filter = if identity_columns.len() == 1 {
-            serializable_filter_integer_ranges(
-                filter,
-                &identity_columns[0].0,
-                identity_columns[0].1,
-            )
+        let query = if mutation.predicate.is_empty() {
+            format!("SELECT * FROM {}", mutation.table_name)
         } else {
-            serializable_filter_composite_integer_ranges(filter, &identity_columns)
+            format!(
+                "SELECT * FROM {} WHERE {}",
+                mutation.table_name, mutation.predicate
+            )
         };
-        if point_filter.is_none() && range_filter.is_none() {
-            continue;
-        }
         let Ok(selected) = execute_sql(snapshot_dir, &query) else {
             continue;
         };
@@ -14336,6 +14309,79 @@ mod tests {
         assert_eq!(
             open_table(&root, "concurrent_update_rows").unwrap().columns[1],
             vec![Scalar::Long(10)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_update_locks_rows_selected_by_non_key_predicate() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE non_key_lock_rows (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO non_key_lock_rows VALUES (1, 1)").unwrap();
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(&root, "UPDATE non_key_lock_rows SET value = 2 WHERE id = 1")
+            .unwrap();
+        let all_rows = row_write_lock_targets(
+            second.transaction_root.as_deref().unwrap(),
+            &root,
+            "UPDATE non_key_lock_rows SET value = 4",
+        );
+        assert_eq!(all_rows.locks.len(), 1);
+        assert_eq!(all_rows.tables["non_key_lock_rows"].rows.len(), 1);
+
+        let waiter_owner = second.transaction_root.as_ref().unwrap().clone();
+        let thread_root = root.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = second
+                .execute(
+                    &thread_root,
+                    "UPDATE non_key_lock_rows SET value = 3 WHERE value > 0 RETURNING id",
+                )
+                .and_then(|result| {
+                    second.execute(&thread_root, "COMMIT")?;
+                    Ok(result.rows)
+                });
+            done_tx.send(result).unwrap();
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&waiter_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "non-key predicate writer did not wait for the primary key lock"
+            );
+            std::thread::yield_now();
+        }
+
+        first.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap(),
+            vec![vec![Scalar::Long(1)]]
+        );
+        assert_eq!(
+            open_table(&root, "non_key_lock_rows").unwrap().columns[1],
+            vec![Scalar::Long(3)]
         );
         fs::remove_dir_all(root).unwrap();
     }
