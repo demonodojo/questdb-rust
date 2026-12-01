@@ -6001,14 +6001,31 @@ impl Session {
             }
         }
         let serializable_before_rows = if is_transactional_write(sql) {
-            serializable_write_candidates(sql)
-                .into_iter()
-                .filter_map(|table| {
-                    let name = table.to_string_lossy().into_owned();
+            let mut rows_by_table = HashMap::new();
+            for table_name in serializable_write_candidates(sql) {
+                let name = table_name.to_string_lossy().into_owned();
+                if serializable_row_state(&root, &name).is_none()
+                    && !self
+                        .transaction_row_ids
+                        .keys()
+                        .any(|table| table.to_string_lossy() == name)
+                {
+                    if let Ok(table) = open_table(&root, &name) {
+                        let rows = table_rows(&table);
+                        if let Some(ids) =
+                            transaction_row_identity_ids(&root, data_dir, &name, &rows)
+                        {
+                            self.transaction_row_ids.insert(OsString::from(&name), ids);
+                        }
+                    }
+                }
+                if let Some(rows) =
                     serializable_transaction_row_state(&root, &name, &self.transaction_row_ids)
-                        .map(|rows| (table, rows))
-                })
-                .collect::<HashMap<OsString, SerializableRowState>>()
+                {
+                    rows_by_table.insert(table_name, rows);
+                }
+            }
+            rows_by_table
         } else {
             HashMap::new()
         };
@@ -6059,11 +6076,12 @@ impl Session {
                     if is_transactional_write(sql) {
                         for (table, before) in &serializable_before_rows {
                             let name = table.to_string_lossy();
-                            if let Some(after) = serializable_transaction_row_state(
+                            let after_state = serializable_transaction_row_state(
                                 &root,
                                 &name,
                                 &self.transaction_row_ids,
-                            ) {
+                            );
+                            if let Some(after) = after_state {
                                 match serializable_changed_access_keys(&root, &name, before, &after)
                                 {
                                     Some(changed) if !changed.is_empty() => {
@@ -17499,6 +17517,11 @@ mod tests {
         .unwrap();
         execute(&root, "INSERT INTO ssi_heap_range_guard VALUES (1, true)").unwrap();
 
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_range VALUES (12, 'delete target')",
+        )
+        .unwrap();
         for (score, should_abort) in [(12, true), (20, false)] {
             execute(
                 &root,
@@ -17548,6 +17571,11 @@ mod tests {
         for (score, should_abort) in [(12, true), (20, false)] {
             execute(
                 &root,
+                "INSERT INTO ssi_heap_range VALUES (30, 'update source')",
+            )
+            .unwrap();
+            execute(
+                &root,
                 "UPDATE ssi_heap_range_guard SET active = true WHERE id = 1",
             )
             .unwrap();
@@ -17586,6 +17614,52 @@ mod tests {
             reader.execute(&root, "COMMIT").unwrap();
             let outcome = updater.execute(&root, "COMMIT");
             assert_eq!(outcome.is_err(), should_abort, "updated score {score}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+
+        for (score, should_abort) in [(12, true), (20, false)] {
+            execute(
+                &root,
+                "UPDATE ssi_heap_range_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut deleter = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            deleter
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT payload FROM ssi_heap_range WHERE score >= 10 AND score < 15",
+                )
+                .unwrap();
+            deleter
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_heap_range_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_heap_range_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            deleter
+                .execute(
+                    &root,
+                    &format!("DELETE FROM ssi_heap_range WHERE score = {score}"),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = deleter.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "deleted score {score}");
             if should_abort {
                 assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
             }
