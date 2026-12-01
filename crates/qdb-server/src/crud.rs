@@ -63,22 +63,31 @@ fn acquire_row_write_locks(
         return Ok(false);
     }
     let owner = owner.to_path_buf();
-    let deadline = (!timeout.is_zero())
-        .then(|| Instant::now().checked_add(timeout))
-        .flatten();
+    let mut keys = keys.iter().cloned().collect::<Vec<_>>();
+    keys.sort();
     let mut waited = false;
     let mut locks = ROW_WRITE_LOCKS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    loop {
-        let blockers = keys
-            .iter()
-            .filter_map(|key| locks.owners.get(key))
-            .filter(|current| *current != &owner)
-            .cloned()
-            .collect::<HashSet<_>>();
-        if !blockers.is_empty() {
+    for key in keys {
+        // PostgreSQL applies lock_timeout independently to each lock acquisition.
+        // Acquiring this set sequentially gives each row the same bounded wait.
+        let deadline = (!timeout.is_zero())
+            .then(|| Instant::now().checked_add(timeout))
+            .flatten();
+        loop {
+            let blocker = locks
+                .owners
+                .get(&key)
+                .filter(|current| *current != &owner)
+                .cloned();
+            let Some(blocker) = blocker else {
+                locks.owners.insert(key.clone(), owner.clone());
+                locks.waits_for.remove(&owner);
+                break;
+            };
             waited = true;
+            let blockers = HashSet::from([blocker]);
             locks.waits_for.insert(owner.clone(), blockers.clone());
             if blockers.iter().any(|blocker| {
                 row_lock_wait_reaches(blocker, &owner, &locks.waits_for, &mut HashSet::new())
@@ -102,20 +111,17 @@ fn acquire_row_write_locks(
                     .wait_timeout(locks, remaining)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 locks = next_locks;
-                if timed_out.timed_out() {
-                    let still_blocked = keys.iter().any(|key| {
-                        locks
-                            .owners
-                            .get(key)
-                            .is_some_and(|current| current != &owner)
-                    });
-                    if still_blocked {
-                        locks.waits_for.remove(&owner);
-                        return Err(Error::with_sqlstate(
-                            "55P03",
-                            "canceling statement due to lock timeout",
-                        ));
-                    }
+                if timed_out.timed_out()
+                    && locks
+                        .owners
+                        .get(&key)
+                        .is_some_and(|current| current != &owner)
+                {
+                    locks.waits_for.remove(&owner);
+                    return Err(Error::with_sqlstate(
+                        "55P03",
+                        "canceling statement due to lock timeout",
+                    ));
                 }
             } else {
                 locks = ROW_WRITE_LOCKS_CHANGED
@@ -123,14 +129,10 @@ fn acquire_row_write_locks(
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
             locks.waits_for.remove(&owner);
-            continue;
         }
-        locks.waits_for.remove(&owner);
-        for key in keys {
-            locks.owners.insert(key.clone(), owner.clone());
-        }
-        return Ok(waited);
     }
+    locks.waits_for.remove(&owner);
+    Ok(waited)
 }
 
 fn restore_row_write_locks(owner: &Path, keep: &HashSet<RowWriteLockKey>) {
@@ -8231,7 +8233,7 @@ struct CascadeChange {
     after: Option<Vec<Scalar>>,
 }
 
-#[derive(Clone, Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum CascadeValueKey {
     UniqueIndex(String),
     UniqueIntegerRange {
@@ -13429,6 +13431,118 @@ mod tests {
             .unwrap();
         assert_eq!(sqlstate.as_deref(), Some("23505"));
         assert_eq!(status, b'E');
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lock_timeout_is_applied_per_row_lock_acquisition() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE per_lock_timeout_rows (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO per_lock_timeout_rows VALUES (1, 0), (2, 0)",
+        )
+        .unwrap();
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        let mut waiter = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        waiter.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE per_lock_timeout_rows SET value = 10 WHERE id = 1",
+            )
+            .unwrap();
+        second
+            .execute(
+                &root,
+                "UPDATE per_lock_timeout_rows SET value = 20 WHERE id = 2",
+            )
+            .unwrap();
+        waiter
+            .execute(&root, "SET LOCAL lock_timeout = '10s'")
+            .unwrap();
+
+        let first_owner = first.transaction_root.as_ref().unwrap().clone();
+        let second_owner = second.transaction_root.as_ref().unwrap().clone();
+        let waiter_owner = waiter.transaction_root.as_ref().unwrap().clone();
+        let thread_root = root.clone();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = waiter
+                .execute(
+                    &thread_root,
+                    "UPDATE per_lock_timeout_rows SET value = 99 WHERE id IN (1, 2) RETURNING id",
+                )
+                .and_then(|result| {
+                    waiter.execute(&thread_root, "COMMIT")?;
+                    Ok(result.rows.len())
+                });
+            result_tx.send(result).unwrap();
+        });
+
+        let wait_for_any_blocker = |excluded: Option<&PathBuf>| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let blocker = ROW_WRITE_LOCKS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .waits_for
+                    .get(&waiter_owner)
+                    .and_then(|blockers| {
+                        blockers
+                            .iter()
+                            .find(|blocker| excluded != Some(*blocker))
+                            .cloned()
+                    });
+                if let Some(blocker) = blocker {
+                    return blocker;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "writer did not wait for a new row lock blocker"
+                );
+                std::thread::yield_now();
+            }
+        };
+
+        let first_blocker = wait_for_any_blocker(None);
+        std::thread::sleep(Duration::from_millis(5_200));
+        if first_blocker == first_owner {
+            first.execute(&root, "COMMIT").unwrap();
+        } else {
+            assert_eq!(first_blocker, second_owner);
+            second.execute(&root, "COMMIT").unwrap();
+        }
+        let second_blocker = wait_for_any_blocker(Some(&first_blocker));
+        std::thread::sleep(Duration::from_millis(5_200));
+        if second_blocker == first_owner {
+            first.execute(&root, "COMMIT").unwrap();
+        } else {
+            assert_eq!(second_blocker, second_owner);
+            second.execute(&root, "COMMIT").unwrap();
+        }
+
+        assert_eq!(
+            result_rx
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .unwrap(),
+            2
+        );
+        worker.join().unwrap();
+        let table = open_table(&root, "per_lock_timeout_rows").unwrap();
+        assert_eq!(table.columns[1], vec![Scalar::Long(99), Scalar::Long(99)]);
         fs::remove_dir_all(root).unwrap();
     }
 
