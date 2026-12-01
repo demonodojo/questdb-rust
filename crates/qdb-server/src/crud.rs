@@ -1218,6 +1218,18 @@ fn show_transaction_setting(sql: &str) -> Option<&'static str> {
         ("show transaction_isolation", "transaction_isolation"),
         ("show transaction_read_only", "transaction_read_only"),
         ("show transaction_deferrable", "transaction_deferrable"),
+        (
+            "show default_transaction_isolation",
+            "default_transaction_isolation",
+        ),
+        (
+            "show default_transaction_read_only",
+            "default_transaction_read_only",
+        ),
+        (
+            "show default_transaction_deferrable",
+            "default_transaction_deferrable",
+        ),
     ]
     .into_iter()
     .find_map(|(command, setting_name)| {
@@ -1244,13 +1256,14 @@ fn format_lock_timeout(timeout: Duration) -> String {
 }
 
 struct CurrentSettingProjection {
+    setting: String,
     alias: String,
     has_from: bool,
     has_missing_ok: bool,
     call_end: usize,
 }
 
-fn current_setting_lock_timeout_projection(sql: &str) -> Option<CurrentSettingProjection> {
+fn current_setting_projection(sql: &str) -> Option<CurrentSettingProjection> {
     let normalized = sql.trim().trim_end_matches(';').trim();
     let select = normalized.get(..6)?;
     if !select.eq_ignore_ascii_case("select") {
@@ -1265,15 +1278,26 @@ fn current_setting_lock_timeout_projection(sql: &str) -> Option<CurrentSettingPr
         .chars()
         .filter(|character| !character.is_ascii_whitespace())
         .collect::<String>();
-    let accepted = [
-        "current_setting('lock_timeout')",
-        "pg_catalog.current_setting('lock_timeout')",
-        "current_setting('lock_timeout',true)",
-        "current_setting('lock_timeout',false)",
-        "pg_catalog.current_setting('lock_timeout',true)",
-        "pg_catalog.current_setting('lock_timeout',false)",
+    let (_function, arguments) = ["current_setting(", "pg_catalog.current_setting("]
+        .into_iter()
+        .find_map(|function| call.strip_prefix(function).map(|args| (function, args)))?;
+    let arguments = arguments.strip_suffix(')')?;
+    let mut args = arguments.split(',');
+    let setting = args.next()?.trim_matches('\'').to_owned();
+    let supported = [
+        "lock_timeout",
+        "transaction_isolation",
+        "transaction_read_only",
+        "transaction_deferrable",
+        "default_transaction_isolation",
+        "default_transaction_read_only",
+        "default_transaction_deferrable",
     ];
-    if !accepted.contains(&call.as_str()) {
+    let missing_ok = args.next().map(str::trim);
+    if args.next().is_some()
+        || missing_ok.is_some_and(|value| !matches!(value, "true" | "false"))
+        || !supported.contains(&setting.as_str())
+    {
         return None;
     }
     let mut suffix = expression[close + 1..].trim();
@@ -1300,30 +1324,37 @@ fn current_setting_lock_timeout_projection(sql: &str) -> Option<CurrentSettingPr
         return None;
     }
     Some(CurrentSettingProjection {
+        setting,
         alias,
         has_from,
-        has_missing_ok: call.contains(','),
+        has_missing_ok: missing_ok.is_some(),
         call_end: expression_offset + close + 1,
     })
 }
 
-fn normalize_current_setting_missing_ok(sql: &str) -> Option<String> {
-    let projection = current_setting_lock_timeout_projection(sql)?;
-    if !projection.has_missing_ok {
-        return None;
-    }
+fn normalize_current_setting(sql: &str) -> Option<String> {
+    let projection = current_setting_projection(sql)?;
     let trimmed = sql.trim();
-    let close = projection.call_end.checked_sub(1)?;
-    let comma = trimmed.get(..close)?.rfind(',')?;
-    Some(format!("{}{}", &trimmed[..comma], &trimmed[close..]))
+    let mut normalized = trimmed.to_owned();
+    if projection.has_missing_ok {
+        let close = projection.call_end.checked_sub(1)?;
+        let comma = normalized.get(..close)?.rfind(',')?;
+        normalized.replace_range(comma..close, "");
+    }
+    let lower = normalized.to_ascii_lowercase();
+    if let Some(start) = lower.find("pg_catalog.current_setting(") {
+        let end = start + "pg_catalog.current_setting".len();
+        normalized.replace_range(start..end, "current_setting");
+    }
+    (normalized != trimmed).then_some(normalized)
 }
 
-fn apply_lock_timeout_setting(result: &mut QueryResult, timeout: Duration) {
+fn apply_current_setting_value(result: &mut QueryResult, value: &str) {
     if result.columns.is_empty() {
         return;
     }
     let column = 0;
-    let value = Scalar::Text(format_lock_timeout(timeout));
+    let value = Scalar::Text(value.to_owned());
     for row in &mut result.rows {
         if let Some(cell) = row.get_mut(column) {
             *cell = value.clone();
@@ -1335,19 +1366,23 @@ fn execute_session_query(
     data_dir: &Path,
     sql: &str,
     timeout: Duration,
+    current_setting_value: Option<String>,
 ) -> Result<QueryResult, Error> {
-    if let Some(projection) = current_setting_lock_timeout_projection(sql) {
+    if let Some(projection) = current_setting_projection(sql) {
         if !projection.has_from {
+            let value = current_setting_value.unwrap_or_else(|| format_lock_timeout(timeout));
             return Ok(QueryResult {
                 columns: vec![projection.alias],
                 column_types: vec![qdb_types::TAG_STRING],
                 timestamp_index: -1,
-                rows: vec![vec![Scalar::Text(format_lock_timeout(timeout))]],
+                rows: vec![vec![Scalar::Text(value)]],
             });
         }
-        let normalized = normalize_current_setting_missing_ok(sql);
+        let normalized = normalize_current_setting(sql);
         let mut result = execute(data_dir, normalized.as_deref().unwrap_or(sql))?;
-        apply_lock_timeout_setting(&mut result, timeout);
+        if let Some(value) = current_setting_value {
+            apply_current_setting_value(&mut result, &value);
+        }
         return Ok(result);
     }
     execute(data_dir, sql)
@@ -3451,6 +3486,36 @@ impl Session {
         self.lock_timeout_local.unwrap_or(self.lock_timeout)
     }
 
+    fn current_setting_value(&self, setting: &str) -> Option<String> {
+        let defaults = self.default_transaction;
+        let (isolation, read_only, deferrable) = if self.transaction_root.is_some() {
+            (self.isolation, self.read_only, self.deferrable)
+        } else {
+            (defaults.isolation, defaults.read_only, defaults.deferrable)
+        };
+        match setting {
+            "lock_timeout" => Some(format_lock_timeout(self.effective_lock_timeout())),
+            "transaction_isolation" => Some(transaction_isolation_name(isolation).to_owned()),
+            "transaction_read_only" => Some(if read_only { "on" } else { "off" }.to_owned()),
+            "transaction_deferrable" => Some(if deferrable { "on" } else { "off" }.to_owned()),
+            "default_transaction_isolation" => {
+                Some(transaction_isolation_name(defaults.isolation).to_owned())
+            }
+            "default_transaction_read_only" => {
+                Some(if defaults.read_only { "on" } else { "off" }.to_owned())
+            }
+            "default_transaction_deferrable" => {
+                Some(if defaults.deferrable { "on" } else { "off" }.to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    fn current_setting_value_for_sql(&self, sql: &str) -> Option<String> {
+        current_setting_projection(sql)
+            .and_then(|projection| self.current_setting_value(&projection.setting))
+    }
+
     pub fn new() -> Self {
         Self {
             transaction_root: None,
@@ -3921,19 +3986,25 @@ impl Session {
                         "current transaction is aborted; issue ROLLBACK",
                     ));
                 }
+                let defaults = self.default_transaction;
                 let (isolation, read_only, deferrable) = if self.transaction_root.is_some() {
                     (self.isolation, self.read_only, self.deferrable)
                 } else {
-                    (
-                        self.default_transaction.isolation,
-                        self.default_transaction.read_only,
-                        self.default_transaction.deferrable,
-                    )
+                    (defaults.isolation, defaults.read_only, defaults.deferrable)
                 };
                 let value = match setting {
                     "transaction_isolation" => transaction_isolation_name(isolation).to_owned(),
                     "transaction_read_only" => if read_only { "on" } else { "off" }.to_owned(),
                     "transaction_deferrable" => if deferrable { "on" } else { "off" }.to_owned(),
+                    "default_transaction_isolation" => {
+                        transaction_isolation_name(defaults.isolation).to_owned()
+                    }
+                    "default_transaction_read_only" => {
+                        if defaults.read_only { "on" } else { "off" }.to_owned()
+                    }
+                    "default_transaction_deferrable" => {
+                        if defaults.deferrable { "on" } else { "off" }.to_owned()
+                    }
                     _ => unreachable!(),
                 };
                 return Ok(QueryResult {
@@ -3943,8 +4014,8 @@ impl Session {
                     rows: vec![vec![Scalar::Text(value)]],
                 });
             }
-            if current_setting_lock_timeout_projection(statements[0])
-                .is_some_and(|projection| !projection.has_from)
+            if let Some(projection) =
+                current_setting_projection(statements[0]).filter(|projection| !projection.has_from)
             {
                 if self.failed {
                     return Err(Error::with_sqlstate(
@@ -3959,6 +4030,7 @@ impl Session {
                     data_dir,
                     statements[0],
                     self.effective_lock_timeout(),
+                    self.current_setting_value(&projection.setting),
                 );
             }
         }
@@ -3997,7 +4069,7 @@ impl Session {
                 return Ok(empty_result());
             }
             if is_transaction_control(statements[0]) {
-                return execute_session_query(data_dir, sql, self.effective_lock_timeout());
+                return execute_session_query(data_dir, sql, self.effective_lock_timeout(), None);
             }
             if !is_transactional_write(statements[0]) {
                 if self.default_transaction.isolation == TransactionIsolation::Serializable
@@ -4020,8 +4092,12 @@ impl Session {
                     self.active_transaction_registered = true;
                     self.active_transaction_database = Some(database_key.clone());
                     drop(active_transactions);
-                    let result =
-                        execute_session_query(data_dir, sql, self.effective_lock_timeout());
+                    let result = execute_session_query(
+                        data_dir,
+                        sql,
+                        self.effective_lock_timeout(),
+                        self.current_setting_value_for_sql(sql),
+                    );
                     let mut active_transactions = ACTIVE_TRANSACTIONS
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -4032,7 +4108,12 @@ impl Session {
                     ACTIVE_TRANSACTIONS_CHANGED.notify_all();
                     return result;
                 }
-                return execute_session_query(data_dir, sql, self.effective_lock_timeout());
+                return execute_session_query(
+                    data_dir,
+                    sql,
+                    self.effective_lock_timeout(),
+                    self.current_setting_value_for_sql(sql),
+                );
             }
             if self.default_transaction.read_only {
                 return Err(Error::with_sqlstate(
@@ -4830,16 +4911,18 @@ impl Session {
                 }
             }
         }
-        let normalized_current_setting = normalize_current_setting_missing_ok(sql);
+        let normalized_current_setting = normalize_current_setting(sql);
         let execution_sql = execution_sql
             .as_deref()
             .or(normalized_current_setting.as_deref())
             .unwrap_or(sql);
         match execute_unlocked_at(&root, execution_sql, self.transaction_timestamp_micros) {
             Ok(mut result) => {
-                if let Some(projection) = current_setting_lock_timeout_projection(sql) {
+                if let Some(projection) = current_setting_projection(sql) {
                     if projection.has_from {
-                        apply_lock_timeout_setting(&mut result, self.effective_lock_timeout());
+                        if let Some(value) = self.current_setting_value(&projection.setting) {
+                            apply_current_setting_value(&mut result, &value);
+                        }
                     }
                 }
                 self.transaction_started = true;
@@ -14433,6 +14516,26 @@ mod tests {
         );
         assert_eq!(
             reader
+                .execute(
+                    &root,
+                    "SELECT current_setting('transaction_isolation', true)",
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("repeatable read".to_owned())]]
+        );
+        assert_eq!(
+            reader
+                .execute(
+                    &root,
+                    "SELECT pg_catalog.current_setting('transaction_read_only', false) FROM mode_rows",
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("on".to_owned())]]
+        );
+        assert_eq!(
+            reader
                 .execute(&root, "SELECT count(*) FROM mode_rows")
                 .unwrap()
                 .rows,
@@ -14484,6 +14587,23 @@ mod tests {
         assert_eq!(
             session_defaults
                 .execute(&root, "SHOW transaction_deferrable")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("on".to_owned())]]
+        );
+        assert_eq!(
+            session_defaults
+                .execute(
+                    &root,
+                    "SELECT current_setting('default_transaction_isolation', true)",
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("serializable".to_owned())]]
+        );
+        assert_eq!(
+            session_defaults
+                .execute(&root, "SHOW default_transaction_read_only")
                 .unwrap()
                 .rows,
             vec![vec![Scalar::Text("on".to_owned())]]

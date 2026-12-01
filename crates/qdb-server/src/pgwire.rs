@@ -1376,6 +1376,19 @@ mod tests {
             .expect("current_setting with FROM should return one DataRow");
         assert_eq!(&row[6..], b"20ms");
 
+        let mut transaction_setting = Vec::new();
+        put_cstr(
+            &mut transaction_setting,
+            "SELECT pg_catalog.current_setting('default_transaction_isolation', true)",
+        );
+        send_message(&mut client, b'Q', &transaction_setting).unwrap();
+        let messages = read_until_ready(&mut client);
+        let row = messages
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("current_setting should expose the session transaction default");
+        assert_eq!(&row[6..], b"read committed");
+
         client.shutdown(std::net::Shutdown::Both).unwrap();
         server.join().unwrap();
     }
