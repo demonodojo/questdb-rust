@@ -25,11 +25,13 @@ type RowWriteLockKey = (PathBuf, String, SerializableRowKey);
 struct RowWriteLockState {
     owners: HashMap<RowWriteLockKey, PathBuf>,
     waits_for: HashMap<PathBuf, HashSet<PathBuf>>,
+    waiting_on: HashMap<PathBuf, RowWriteLockKey>,
 }
 static ROW_WRITE_LOCKS: LazyLock<Mutex<RowWriteLockState>> = LazyLock::new(|| {
     Mutex::new(RowWriteLockState {
         owners: HashMap::new(),
         waits_for: HashMap::new(),
+        waiting_on: HashMap::new(),
     })
 });
 static ROW_WRITE_LOCKS_CHANGED: Condvar = Condvar::new();
@@ -84,15 +86,18 @@ fn acquire_row_write_locks(
             let Some(blocker) = blocker else {
                 locks.owners.insert(key.clone(), owner.clone());
                 locks.waits_for.remove(&owner);
+                locks.waiting_on.remove(&owner);
                 break;
             };
             waited = true;
             let blockers = HashSet::from([blocker]);
             locks.waits_for.insert(owner.clone(), blockers.clone());
+            locks.waiting_on.insert(owner.clone(), key.clone());
             if blockers.iter().any(|blocker| {
                 row_lock_wait_reaches(blocker, &owner, &locks.waits_for, &mut HashSet::new())
             }) {
                 locks.waits_for.remove(&owner);
+                locks.waiting_on.remove(&owner);
                 return Err(Error::with_sqlstate(
                     "40P01",
                     "deadlock detected while waiting for a row update",
@@ -102,6 +107,7 @@ fn acquire_row_write_locks(
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     locks.waits_for.remove(&owner);
+                    locks.waiting_on.remove(&owner);
                     return Err(Error::with_sqlstate(
                         "55P03",
                         "canceling statement due to lock timeout",
@@ -118,6 +124,7 @@ fn acquire_row_write_locks(
                         .is_some_and(|current| current != &owner)
                 {
                     locks.waits_for.remove(&owner);
+                    locks.waiting_on.remove(&owner);
                     return Err(Error::with_sqlstate(
                         "55P03",
                         "canceling statement due to lock timeout",
@@ -129,9 +136,11 @@ fn acquire_row_write_locks(
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
             locks.waits_for.remove(&owner);
+            locks.waiting_on.remove(&owner);
         }
     }
     locks.waits_for.remove(&owner);
+    locks.waiting_on.remove(&owner);
     Ok(waited)
 }
 
@@ -139,10 +148,36 @@ fn restore_row_write_locks(owner: &Path, keep: &HashSet<RowWriteLockKey>) {
     let mut locks = ROW_WRITE_LOCKS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks
+    let released_keys = locks
         .owners
-        .retain(|key, current| current != owner || keep.contains(key));
+        .iter()
+        .filter_map(|(key, current)| {
+            (current == owner && !keep.contains(key)).then_some(key.clone())
+        })
+        .collect::<Vec<_>>();
+    for key in released_keys {
+        locks.owners.remove(&key);
+        let mut waiters = locks
+            .waiting_on
+            .iter()
+            .filter_map(|(waiter, waiting_key)| {
+                (waiter != owner && waiting_key == &key).then_some(waiter.clone())
+            })
+            .collect::<Vec<_>>();
+        waiters.sort();
+        if let Some(waiter) = waiters.first() {
+            // Transfer to an existing waiter before waking new contenders. This
+            // keeps a released key from being reused ahead of a row waiter.
+            locks.owners.insert(key.clone(), waiter.clone());
+            for other in waiters.iter().skip(1) {
+                locks
+                    .waits_for
+                    .insert(other.clone(), HashSet::from([waiter.clone()]));
+            }
+        }
+    }
     locks.waits_for.remove(owner);
+    locks.waiting_on.remove(owner);
     ROW_WRITE_LOCKS_CHANGED.notify_all();
 }
 
@@ -13516,6 +13551,76 @@ mod tests {
         worker.join().unwrap();
         let table = open_table(&root, "per_lock_timeout_rows").unwrap();
         assert_eq!(table.columns[1], vec![Scalar::Long(99), Scalar::Long(99)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn released_row_lock_is_handed_to_an_existing_waiter() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = data_dir();
+        fs::create_dir_all(&root).unwrap();
+        let owner = root.join("owner");
+        let waiter = root.join("waiter");
+        let contender = root.join("contender");
+        let key = (
+            root.clone(),
+            "lock_handoff_rows".to_owned(),
+            vec![CascadeValueKey::Long(1)],
+        );
+        let keys = HashSet::from([key.clone()]);
+        assert!(!acquire_row_write_locks(&owner, &keys, Duration::ZERO).unwrap());
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let waiter_for_thread = waiter.clone();
+        let waiter_keys = keys.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result =
+                acquire_row_write_locks(&waiter_for_thread, &waiter_keys, Duration::from_secs(5));
+            acquired_tx.send(result).unwrap();
+            release_rx.recv().unwrap();
+            release_row_write_locks(&waiter_for_thread);
+        });
+        started_rx.recv().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waiting_on
+                .get(&waiter)
+                .is_some_and(|waiting_key| waiting_key == &key);
+            if is_waiting {
+                break;
+            }
+            assert!(Instant::now() < deadline, "row waiter was not registered");
+            std::thread::yield_now();
+        }
+
+        release_row_write_locks(&owner);
+        assert!(acquired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap());
+        assert_eq!(
+            ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .owners
+                .get(&key),
+            Some(&waiter)
+        );
+        let error =
+            acquire_row_write_locks(&contender, &keys, Duration::from_millis(20)).unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("55P03"));
+
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
