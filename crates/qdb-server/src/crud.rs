@@ -17953,7 +17953,15 @@ mod tests {
         )
         .unwrap();
 
-        for (tenant, score, should_abort) in [(1, 12, true), (1, 20, false), (2, 12, false)] {
+        for (tenant, score, should_abort) in [
+            (1, 12, true),
+            (1, 20, false),
+            (1, 10, true),
+            (1, 15, false),
+            (4, 22, false),
+            (2, 12, true),
+            (3, 22, true),
+        ] {
             execute(
                 &root,
                 "UPDATE ssi_heap_composite_range_guard SET active = true WHERE id = 1",
@@ -17970,7 +17978,7 @@ mod tests {
             reader
                 .execute(
                     &root,
-                    "SELECT payload FROM ssi_heap_composite_range WHERE tenant = 1 AND score >= 10 AND score < 15",
+                    "SELECT payload FROM ssi_heap_composite_range WHERE (tenant IN (1, 2) AND score >= 10 AND score < 15) OR (tenant = 3 AND score BETWEEN 20 AND 25)",
                 )
                 .unwrap();
             writer
@@ -18000,6 +18008,116 @@ mod tests {
                 should_abort,
                 "tenant={tenant}, score={score}"
             );
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+
+        for score in [12, 20] {
+            execute(
+                &root,
+                &format!(
+                    "INSERT INTO ssi_heap_composite_range VALUES (1, {score}, 'delete target')"
+                ),
+            )
+            .unwrap();
+        }
+        for (score, should_abort) in [(12, true), (20, false)] {
+            execute(
+                &root,
+                "UPDATE ssi_heap_composite_range_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut deleter = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            deleter
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT payload FROM ssi_heap_composite_range WHERE (tenant IN (1, 2) AND score >= 10 AND score < 15) OR (tenant = 3 AND score BETWEEN 20 AND 25)",
+                )
+                .unwrap();
+            deleter
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_heap_composite_range_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_heap_composite_range_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            deleter
+                .execute(
+                    &root,
+                    &format!(
+                        "DELETE FROM ssi_heap_composite_range WHERE tenant = 1 AND score = {score} AND payload = 'delete target'"
+                    ),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = deleter.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "deleted score {score}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+
+        for (payload, score, should_abort) in [("move-in", 12, true), ("move-out", 20, false)] {
+            execute(
+                &root,
+                &format!("INSERT INTO ssi_heap_composite_range VALUES (1, 30, '{payload}')"),
+            )
+            .unwrap();
+            execute(
+                &root,
+                "UPDATE ssi_heap_composite_range_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut updater = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            updater
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT payload FROM ssi_heap_composite_range WHERE (tenant IN (1, 2) AND score >= 10 AND score < 15) OR (tenant = 3 AND score BETWEEN 20 AND 25)",
+                )
+                .unwrap();
+            updater
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_heap_composite_range_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_heap_composite_range_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            updater
+                .execute(
+                    &root,
+                    &format!(
+                        "UPDATE ssi_heap_composite_range SET score = {score} WHERE tenant = 1 AND score = 30 AND payload = '{payload}'"
+                    ),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = updater.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "updated score {score}");
             if should_abort {
                 assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
             }
