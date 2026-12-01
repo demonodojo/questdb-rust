@@ -2550,6 +2550,7 @@ fn row_write_lock_targets(snapshot_dir: &Path, database_dir: &Path, sql: &str) -
     row_write_lock_targets_at(snapshot_dir, database_dir, sql, None)
 }
 
+#[cfg(test)]
 fn row_write_lock_targets_at(
     snapshot_dir: &Path,
     database_dir: &Path,
@@ -2811,6 +2812,7 @@ fn committed_row_target_changed(
     snapshot_dir: &Path,
     data_dir: &Path,
     targets: &RowWriteTargets,
+    transaction_row_ids: &HashMap<OsString, Vec<u64>>,
 ) -> Result<bool, Error> {
     for (table_name, table_targets) in &targets.tables {
         let snapshot = open_table(snapshot_dir, table_name)?;
@@ -2824,6 +2826,48 @@ fn committed_row_target_changed(
                 .any(|(before, after)| before.name != after.name || before.tag != after.tag)
         {
             return Ok(true);
+        }
+        if !table_targets.row_ids.is_empty() {
+            let Some(snapshot_ids) = transaction_row_ids
+                .iter()
+                .find_map(|(name, ids)| (name.to_string_lossy() == *table_name).then_some(ids))
+            else {
+                return Ok(true);
+            };
+            let snapshot_rows = table_rows(&snapshot);
+            let committed_rows = table_rows(&committed);
+            if snapshot_ids.len() != snapshot_rows.len() {
+                return Ok(true);
+            }
+            let Some(committed_ids) =
+                transaction_row_identity_ids(data_dir, data_dir, table_name, &committed_rows)
+            else {
+                return Ok(true);
+            };
+            if committed_ids.len() != committed_rows.len() {
+                return Ok(true);
+            }
+            for row_id in &table_targets.row_ids {
+                let Some(snapshot_index) = snapshot_ids
+                    .iter()
+                    .position(|candidate| candidate == row_id)
+                else {
+                    return Ok(true);
+                };
+                let Some(committed_index) = committed_ids
+                    .iter()
+                    .position(|candidate| candidate == row_id)
+                else {
+                    return Ok(true);
+                };
+                if !rows_equal(
+                    &snapshot_rows[snapshot_index],
+                    &committed_rows[committed_index],
+                ) {
+                    return Ok(true);
+                }
+            }
+            continue;
         }
         let identity_indexes = table_targets
             .identity_columns
@@ -5569,8 +5613,13 @@ impl Session {
                 }
             }
         } else if is_transactional_write(sql) && parse_mutation(sql).is_ok() {
-            let targets =
-                row_write_lock_targets_at(&root, data_dir, sql, self.transaction_timestamp_micros);
+            let targets = row_write_lock_targets_at_with_ids(
+                &root,
+                data_dir,
+                sql,
+                self.transaction_timestamp_micros,
+                Some(&self.transaction_row_ids),
+            );
             if !targets.locks.is_empty() {
                 let waited = match acquire_row_write_locks(
                     &root,
@@ -5599,7 +5648,12 @@ impl Session {
                             return Err(error);
                         }
                     };
-                    match committed_row_target_changed(&root, data_dir, &targets) {
+                    match committed_row_target_changed(
+                        &root,
+                        data_dir,
+                        &targets,
+                        &self.transaction_row_ids,
+                    ) {
                         Ok(true) => {
                             self.failed = true;
                             return Err(Error::with_sqlstate(
@@ -15178,6 +15232,105 @@ mod tests {
         assert_eq!(
             open_table(&root, "unkeyed_savepoint_rows").unwrap().columns[0],
             vec![Scalar::Long(2)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeatable_read_waits_and_merges_or_rejects_unkeyed_row_writes() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE unkeyed_repeatable_rows (value bigint)").unwrap();
+        execute(&root, "INSERT INTO unkeyed_repeatable_rows VALUES (0), (1)").unwrap();
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first
+            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        second
+            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE unkeyed_repeatable_rows SET value = 10 WHERE value = 0",
+            )
+            .unwrap();
+        second
+            .execute(
+                &root,
+                "UPDATE unkeyed_repeatable_rows SET value = 11 WHERE value = 1",
+            )
+            .unwrap();
+        first.execute(&root, "COMMIT").unwrap();
+        second.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "unkeyed_repeatable_rows")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(10), Scalar::Long(11)]
+        );
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first
+            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        second
+            .execute(&root, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE unkeyed_repeatable_rows SET value = 20 WHERE value = 10",
+            )
+            .unwrap();
+        let waiter_owner = second.transaction_root.as_ref().unwrap().clone();
+        let thread_root = root.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = second.execute(
+                &thread_root,
+                "UPDATE unkeyed_repeatable_rows SET value = 21 WHERE value = 10",
+            );
+            let outcome = match result {
+                Ok(_) => (None, second.status()),
+                Err(error) => {
+                    let sqlstate = error.sqlstate;
+                    let status = second.status();
+                    second.execute(&thread_root, "ROLLBACK").unwrap();
+                    (sqlstate, status)
+                }
+            };
+            done_tx.send(outcome).unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&waiter_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "unkeyed REPEATABLE READ writer did not wait for row identity"
+            );
+            std::thread::yield_now();
+        }
+        first.execute(&root, "COMMIT").unwrap();
+        let (sqlstate, status) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(sqlstate.as_deref(), Some("40001"));
+        assert_eq!(status, b'E');
+        assert_eq!(
+            open_table(&root, "unkeyed_repeatable_rows")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(20), Scalar::Long(11)]
         );
         fs::remove_dir_all(root).unwrap();
     }
