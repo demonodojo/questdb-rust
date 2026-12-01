@@ -371,6 +371,16 @@ fn serializable_row_keys_conflict(
         return true;
     }
     if read_key.len() == 1 {
+        if let CascadeValueKey::PredicateCompositePoint(constraints) = &read_key[0] {
+            if let [CascadeValueKey::PredicateRow(values)] = write_key.as_slice() {
+                return constraints.iter().all(|(column, expected)| {
+                    values
+                        .iter()
+                        .find(|(candidate, _)| candidate == column)
+                        .is_some_and(|(_, value)| value == expected)
+                });
+            }
+        }
         if let CascadeValueKey::PredicateIntegerRange {
             column,
             lower,
@@ -2242,6 +2252,90 @@ fn serializable_filter_column_points(filter: &Filter) -> Option<HashSet<Serializ
     (!result.is_empty()).then_some(result)
 }
 
+fn serializable_filter_composite_points(filter: &Filter) -> Option<HashSet<SerializableRowKey>> {
+    type Point = Vec<(String, CascadeValueKey)>;
+
+    fn collect(filter: &Filter) -> Option<Vec<Point>> {
+        match filter {
+            Filter::Compare {
+                column,
+                op: CmpOp::Eq,
+                literal,
+            } => {
+                let column = column.rsplit('.').next()?.to_ascii_lowercase();
+                if literal.is_null() {
+                    Some(Vec::new())
+                } else {
+                    Some(vec![vec![(column, CascadeValueKey::from(literal))]])
+                }
+            }
+            Filter::InList {
+                column,
+                items,
+                negated: false,
+                ..
+            } => {
+                let column = column.rsplit('.').next()?.to_ascii_lowercase();
+                Some(
+                    items
+                        .iter()
+                        .filter(|value| !value.is_null())
+                        .map(|value| vec![(column.clone(), CascadeValueKey::from(value))])
+                        .collect(),
+                )
+            }
+            Filter::And(left, right) => {
+                let left = collect(left)?;
+                let right = collect(right)?;
+                if left.len().saturating_mul(right.len()) > 4096 {
+                    return None;
+                }
+                let mut combined = Vec::new();
+                for left_point in &left {
+                    for right_point in &right {
+                        let mut point = left_point.clone();
+                        let mut consistent = true;
+                        for (column, value) in right_point {
+                            if let Some((_, existing)) =
+                                point.iter().find(|(candidate, _)| candidate == column)
+                            {
+                                if existing != value {
+                                    consistent = false;
+                                    break;
+                                }
+                            } else {
+                                point.push((column.clone(), value.clone()));
+                            }
+                        }
+                        if consistent {
+                            point.sort_by(|left, right| left.0.cmp(&right.0));
+                            combined.push(point);
+                        }
+                    }
+                }
+                Some(combined)
+            }
+            Filter::Or(left, right) => {
+                let mut points = collect(left)?;
+                points.extend(collect(right)?);
+                (points.len() <= 4096).then_some(points)
+            }
+            _ => None,
+        }
+    }
+
+    let points = collect(filter)?;
+    let mut result = HashSet::new();
+    for mut point in points {
+        point.sort_by(|left, right| left.0.cmp(&right.0));
+        point.dedup();
+        if point.len() > 1 {
+            result.insert(vec![CascadeValueKey::PredicateCompositePoint(point)]);
+        }
+    }
+    (!result.is_empty()).then_some(result)
+}
+
 fn serializable_filter_column_ranges(
     filter: &Filter,
     table: &qdb_storage::Table,
@@ -2358,10 +2452,23 @@ fn serializable_changed_access_keys(
             }
         }
     }
-    for (column_index, column) in table.meta.columns.iter().enumerate() {
-        for key in &changed_row_keys {
-            for row in [before.get(key), after.get(key)].into_iter().flatten() {
-                if let Some(value) = row.get(column_index).filter(|value| !value.is_null()) {
+    for key in &changed_row_keys {
+        for row in [before.get(key), after.get(key)].into_iter().flatten() {
+            let signature = table
+                .meta
+                .columns
+                .iter()
+                .zip(row)
+                .map(|(column, value)| {
+                    (
+                        column.name.to_ascii_lowercase(),
+                        CascadeValueKey::from(value),
+                    )
+                })
+                .collect();
+            changed.insert(vec![CascadeValueKey::PredicateRow(signature)]);
+            for (column, value) in table.meta.columns.iter().zip(row) {
+                if !value.is_null() {
                     changed.insert(vec![
                         CascadeValueKey::PredicateColumn(column.name.to_ascii_lowercase()),
                         CascadeValueKey::from(value),
@@ -2452,6 +2559,7 @@ fn serializable_read_targets(
                 };
                 primary_key_points
                     .or_else(|| serializable_filter_unique_points(filter, &table, &options))
+                    .or_else(|| serializable_filter_composite_points(filter))
                     .or_else(|| serializable_filter_column_points(filter))
                     .or_else(|| serializable_filter_column_ranges(filter, &table))
             })
@@ -2540,6 +2648,7 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
         let points = query.filter.as_ref().and_then(|filter| {
             if primary_key_columns.is_empty() {
                 serializable_filter_unique_points(filter, &table, &options)
+                    .or_else(|| serializable_filter_composite_points(filter))
                     .or_else(|| serializable_filter_column_points(filter))
                     .or_else(|| serializable_filter_column_ranges(filter, &table))
             } else {
@@ -9189,6 +9298,8 @@ struct CascadeChange {
 enum CascadeValueKey {
     TransactionRowId(u64),
     PredicateColumn(String),
+    PredicateCompositePoint(Vec<(String, CascadeValueKey)>),
+    PredicateRow(Vec<(String, CascadeValueKey)>),
     PredicateIntegerRange {
         column: String,
         lower: Option<(i128, bool)>,
@@ -17660,6 +17771,78 @@ mod tests {
             reader.execute(&root, "COMMIT").unwrap();
             let outcome = deleter.execute(&root, "COMMIT");
             assert_eq!(outcome.is_err(), should_abort, "deleted score {score}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_composite_points_track_heap_rows_without_false_column_conflicts() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_composite (tenant bigint, score bigint, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_composite_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_composite VALUES (1, 10, 'match')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_composite_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (tenant, score, should_abort) in [(1, 11, false), (1, 10, true), (2, 20, true)] {
+            execute(
+                &root,
+                "UPDATE ssi_heap_composite_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT payload FROM ssi_heap_composite WHERE (tenant = 1 AND score = 10) OR (tenant = 2 AND score = 20)",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_heap_composite_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_heap_composite_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!("INSERT INTO ssi_heap_composite VALUES ({tenant}, {score}, 'new')"),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "composite score {score}");
             if should_abort {
                 assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
             }
