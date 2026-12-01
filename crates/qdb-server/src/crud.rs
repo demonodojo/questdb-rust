@@ -17544,6 +17544,52 @@ mod tests {
                 assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
             }
         }
+
+        for (score, should_abort) in [(12, true), (20, false)] {
+            execute(
+                &root,
+                "UPDATE ssi_heap_range_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut updater = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            updater
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT payload FROM ssi_heap_range WHERE score >= 10 AND score < 15",
+                )
+                .unwrap();
+            updater
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_heap_range_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_heap_range_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            updater
+                .execute(
+                    &root,
+                    &format!("UPDATE ssi_heap_range SET score = {score} WHERE score = 30"),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = updater.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "updated score {score}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
