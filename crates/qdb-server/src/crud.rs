@@ -2445,6 +2445,8 @@ struct RowWriteTableTargets {
     identity_columns: Vec<String>,
     rows: HashMap<SerializableRowKey, Vec<Scalar>>,
     row_ids: HashSet<u64>,
+    row_id_values: HashMap<u64, Vec<Scalar>>,
+    uses_transaction_row_ids: bool,
 }
 
 #[derive(Default)]
@@ -2500,7 +2502,7 @@ fn row_write_target_predicate(targets: &RowWriteTableTargets) -> Option<String> 
     Some(format!("({})", alternatives.join(" OR ")))
 }
 
-fn refresh_unkeyed_row_write_targets(
+fn refresh_row_write_targets(
     snapshot_dir: &Path,
     targets: &mut RowWriteTargets,
     transaction_row_ids: &HashMap<OsString, Vec<u64>>,
@@ -2514,21 +2516,66 @@ fn refresh_unkeyed_row_write_targets(
             .find_map(|(name, ids)| (name.to_string_lossy() == *table_name).then_some(ids))
             .ok_or_else(|| Error::with_sqlstate("40001", "row identity history was lost"))?;
         let table = open_table(snapshot_dir, table_name)?;
-        if ids.len() != table.row_count()
-            || table.meta.columns.len() != table_targets.identity_columns.len()
-        {
+        if ids.len() != table.row_count() {
             return Err(Error::with_sqlstate(
                 "40001",
                 "row identity history no longer matches the native table",
             ));
         }
         let rows = table_rows(&table);
+        let identity_indexes = table_targets
+            .identity_columns
+            .iter()
+            .map(|column| {
+                table
+                    .column_index(column)
+                    .ok_or_else(|| Error::with_sqlstate("40001", "row identity column disappeared"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut identity_changed = false;
+        for row_id in &table_targets.row_ids {
+            let Some(row_index) = ids.iter().position(|candidate| candidate == row_id) else {
+                identity_changed = true;
+                continue;
+            };
+            let Some(expected) = table_targets.row_id_values.get(row_id) else {
+                return Err(Error::with_sqlstate(
+                    "40001",
+                    "row identity values were lost",
+                ));
+            };
+            let current = identity_indexes
+                .iter()
+                .map(|index| rows[row_index][*index].clone())
+                .collect::<Vec<_>>();
+            if !rows_equal(expected, &current) {
+                identity_changed = true;
+            }
+        }
+        if !identity_changed {
+            continue;
+        }
+        let current_identity_indexes = if table_targets.uses_transaction_row_ids {
+            table_targets.identity_columns = table
+                .meta
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect();
+            (0..table.meta.columns.len()).collect::<Vec<_>>()
+        } else {
+            identity_indexes
+        };
         let mut refreshed = HashMap::new();
+        let mut refreshed_identity_values = HashMap::new();
         for row_id in &table_targets.row_ids {
             let Some(row_index) = ids.iter().position(|candidate| candidate == row_id) else {
                 continue;
             };
-            let row = rows[row_index].clone();
+            let row = current_identity_indexes
+                .iter()
+                .map(|index| rows[row_index][*index].clone())
+                .collect::<Vec<_>>();
             if row
                 .iter()
                 .any(|value| sql_literal_for_row_lock(value).is_none())
@@ -2538,9 +2585,11 @@ fn refresh_unkeyed_row_write_targets(
                     "row identity cannot be rendered after a concurrent update",
                 ));
             }
+            refreshed_identity_values.insert(*row_id, row.clone());
             refreshed.insert(vec![CascadeValueKey::TransactionRowId(*row_id)], row);
         }
         table_targets.rows = refreshed;
+        table_targets.row_id_values = refreshed_identity_values;
     }
     Ok(())
 }
@@ -2679,6 +2728,8 @@ fn row_write_lock_targets_at_with_ids(
                 .collect(),
             rows: HashMap::new(),
             row_ids: HashSet::new(),
+            row_id_values: HashMap::new(),
+            uses_transaction_row_ids,
         };
         let mut table_locks = HashSet::new();
         let source_rows = table_rows(&table);
@@ -2743,19 +2794,28 @@ fn row_write_lock_targets_at_with_ids(
                 table_targets.rows.clear();
                 break;
             }
+            let transaction_row_id = transaction_row_ids.and_then(|row_ids| {
+                row_ids.iter().find_map(|(name, ids)| {
+                    (name.to_string_lossy() == mutation.table_name)
+                        .then(|| ids.get(source_row_index).copied())
+                        .flatten()
+                })
+            });
+            if uses_transaction_row_ids && transaction_row_id.is_none() {
+                table_targets.rows.clear();
+                table_targets.row_ids.clear();
+                break;
+            }
+            if let Some(row_id) = transaction_row_id {
+                table_targets.row_ids.insert(row_id);
+                table_targets.row_id_values.insert(row_id, values.clone());
+            }
             let key = if uses_transaction_row_ids {
-                let Some(row_id) = transaction_row_ids.and_then(|row_ids| {
-                    row_ids.iter().find_map(|(name, ids)| {
-                        (name.to_string_lossy() == mutation.table_name)
-                            .then(|| ids.get(source_row_index).copied())
-                            .flatten()
-                    })
-                }) else {
+                let Some(row_id) = transaction_row_id else {
                     table_targets.rows.clear();
                     table_targets.row_ids.clear();
                     break;
                 };
-                table_targets.row_ids.insert(row_id);
                 vec![CascadeValueKey::TransactionRowId(row_id)]
             } else {
                 values.iter().map(CascadeValueKey::from).collect::<Vec<_>>()
@@ -3466,27 +3526,74 @@ fn merge_concurrent_rows(
             .map(|index| CascadeValueKey::from(&row[*index]))
             .collect::<SerializableRowKey>()
     };
+    let row_ids_by_key = if let Some(staged_ids) = staged_row_ids.as_deref() {
+        if staged_ids.len() != staged_order.len() {
+            return Ok(ConcurrentRowMerge::Conflict);
+        }
+        let Some(committed_ids) =
+            transaction_row_identity_ids(data_dir, data_dir, table_name, &committed_order)
+        else {
+            return Ok(ConcurrentRowMerge::Conflict);
+        };
+        if committed_ids.len() != committed_order.len() {
+            return Ok(ConcurrentRowMerge::Conflict);
+        }
+        let id_by_key = |rows: &[Vec<Scalar>], ids: &[u64]| {
+            rows.iter()
+                .zip(ids)
+                .map(|(row, id)| (row_key(row), *id))
+                .collect::<HashMap<_, _>>()
+        };
+        Some((
+            id_by_key(&staged_order, staged_ids),
+            id_by_key(&committed_order, &committed_ids),
+        ))
+    } else {
+        None
+    };
     let staged_order = staged_order
         .into_iter()
         .map(|row| (row_key(&row), row))
         .collect::<Vec<_>>();
     let mut merged = Vec::with_capacity(committed.row_count() + staged.row_count());
+    let mut merged_ids = Vec::with_capacity(merged.capacity());
     for row in committed_order {
         let key = row_key(&row);
         if changed_keys.contains(&key) {
             if let Some(updated) = staged_rows.get(&key) {
+                if let Some((staged_id_by_key, _)) = &row_ids_by_key {
+                    let Some(id) = staged_id_by_key.get(&key) else {
+                        return Ok(ConcurrentRowMerge::Conflict);
+                    };
+                    merged_ids.push(*id);
+                }
                 merged.push(updated.clone());
             }
         } else {
+            if let Some((_, committed_id_by_key)) = &row_ids_by_key {
+                let Some(id) = committed_id_by_key.get(&key) else {
+                    return Ok(ConcurrentRowMerge::Conflict);
+                };
+                merged_ids.push(*id);
+            }
             merged.push(row);
         }
     }
     for (key, row) in staged_order {
         if changed_keys.contains(&key) && !base_rows.contains_key(&key) {
+            if let Some((staged_id_by_key, _)) = &row_ids_by_key {
+                let Some(id) = staged_id_by_key.get(&key) else {
+                    return Ok(ConcurrentRowMerge::Conflict);
+                };
+                merged_ids.push(*id);
+            }
             merged.push(row);
         }
     }
     replace_table_rows(transaction_root, table_name, &merged)?;
+    if let Some(staged_ids) = staged_row_ids {
+        *staged_ids = merged_ids;
+    }
     Ok(ConcurrentRowMerge::Merged)
 }
 
@@ -4010,15 +4117,18 @@ fn merge_read_committed_snapshot(
             continue;
         }
         let table_name = name.to_string_lossy();
-        if let Some(snapshot) = transaction_row_snapshot(data_dir, data_dir, &table_name) {
-            match &snapshot {
-                TransactionRowSnapshot::Ordered { ids: Some(ids), .. } => {
-                    transaction_row_ids.insert(name.clone(), ids.clone());
-                }
-                _ => {
-                    transaction_row_ids.remove(&name);
-                }
+        if let Ok(table) = open_table(data_dir, &table_name) {
+            let rows = table_rows(&table);
+            if let Some(ids) = transaction_row_identity_ids(data_dir, data_dir, &table_name, &rows)
+            {
+                transaction_row_ids.insert(name.clone(), ids);
+            } else {
+                transaction_row_ids.remove(&name);
             }
+        } else {
+            transaction_row_ids.remove(&name);
+        }
+        if let Some(snapshot) = transaction_row_snapshot(data_dir, data_dir, &table_name) {
             base_row_states.insert(name, snapshot);
         }
     }
@@ -5502,13 +5612,22 @@ impl Session {
         }
         if is_transactional_write(sql) {
             for table in serializable_write_candidates(sql) {
-                let name = table.to_string_lossy();
-                if !self.transaction_base_row_states.contains_key(&table) {
-                    if let Some(snapshot) = transaction_row_snapshot(&root, data_dir, &name) {
-                        if let TransactionRowSnapshot::Ordered { ids: Some(ids), .. } = &snapshot {
-                            self.transaction_row_ids.insert(table.clone(), ids.clone());
+                let name = table.to_string_lossy().into_owned();
+                if !self.transaction_row_ids.contains_key(&table) {
+                    if let Ok(native_table) = open_table(&root, &name) {
+                        let rows = table_rows(&native_table);
+                        if let Some(ids) =
+                            transaction_row_identity_ids(&root, data_dir, &name, &rows)
+                        {
+                            self.transaction_row_ids.insert(table.clone(), ids);
                         }
-                        self.transaction_base_row_states.insert(table, snapshot);
+                    }
+                }
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.transaction_base_row_states.entry(table)
+                {
+                    if let Some(snapshot) = transaction_row_snapshot(&root, data_dir, &name) {
+                        entry.insert(snapshot);
                     }
                 }
             }
@@ -5594,11 +5713,9 @@ impl Session {
                     lock_keys.extend(additional_locks);
                 }
                 if !targets.locks.is_empty() {
-                    if let Err(error) = refresh_unkeyed_row_write_targets(
-                        &root,
-                        &mut targets,
-                        &self.transaction_row_ids,
-                    ) {
+                    if let Err(error) =
+                        refresh_row_write_targets(&root, &mut targets, &self.transaction_row_ids)
+                    {
                         self.failed = true;
                         return Err(error);
                     }
@@ -15133,6 +15250,149 @@ mod tests {
             open_table(&root, "non_key_lock_rows").unwrap().columns[1],
             vec![Scalar::Long(3)]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_waiter_follows_row_when_primary_key_changes_and_is_reused() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE changing_identity_rows (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO changing_identity_rows VALUES (1, 10)").unwrap();
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE changing_identity_rows SET id = 2 WHERE id = 1",
+            )
+            .unwrap();
+        first
+            .execute(&root, "INSERT INTO changing_identity_rows VALUES (1, 10)")
+            .unwrap();
+
+        let waiter_owner = second.transaction_root.as_ref().unwrap().clone();
+        let thread_root = root.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = second
+                .execute(
+                    &thread_root,
+                    "UPDATE changing_identity_rows SET value = 11 WHERE value = 10 RETURNING id",
+                )
+                .and_then(|result| {
+                    second.execute(&thread_root, "COMMIT")?;
+                    Ok(result.rows)
+                });
+            done_tx.send(result).unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&waiter_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiter did not acquire the original primary-key row target"
+            );
+            std::thread::yield_now();
+        }
+
+        first.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap(),
+            vec![vec![Scalar::Long(2)]]
+        );
+        let rows = open_table(&root, "changing_identity_rows").unwrap();
+        assert_eq!(rows.columns[0], vec![Scalar::Long(2), Scalar::Long(1)]);
+        assert_eq!(rows.columns[1], vec![Scalar::Long(11), Scalar::Long(10)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_waiter_follows_row_when_unique_key_changes_and_is_reused() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE changing_unique_rows (email text UNIQUE, value bigint)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO changing_unique_rows VALUES ('old', 10)").unwrap();
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE changing_unique_rows SET email = 'new' WHERE email = 'old'",
+            )
+            .unwrap();
+        first
+            .execute(&root, "INSERT INTO changing_unique_rows VALUES ('old', 10)")
+            .unwrap();
+
+        let waiter_owner = second.transaction_root.as_ref().unwrap().clone();
+        let thread_root = root.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = second
+                .execute(
+                    &thread_root,
+                    "UPDATE changing_unique_rows SET value = 11 WHERE value = 10 RETURNING email",
+                )
+                .and_then(|result| {
+                    second.execute(&thread_root, "COMMIT")?;
+                    Ok(result.rows)
+                });
+            done_tx.send(result).unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&waiter_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiter did not acquire the original unique-key row target"
+            );
+            std::thread::yield_now();
+        }
+
+        first.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap(),
+            vec![vec![Scalar::Text("new".to_owned())]]
+        );
+        let rows = open_table(&root, "changing_unique_rows").unwrap();
+        assert_eq!(
+            rows.columns[0],
+            vec![Scalar::Text("new".into()), Scalar::Text("old".into())]
+        );
+        assert_eq!(rows.columns[1], vec![Scalar::Long(11), Scalar::Long(10)]);
         fs::remove_dir_all(root).unwrap();
     }
 

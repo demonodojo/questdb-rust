@@ -2702,3 +2702,10 @@ Los IDs son volátiles y no se escriben en disco. El caché compara también las
 REPEATABLE READ usa los IDs efímeros para bloquear filas en tablas `PARTITION BY NONE` sin PK/UNIQUE. Tras esperar compara la versión conservada con la confirmada y devuelve `40001` si cambió o desapareció la misma fila, manteniendo el snapshot; los cambios disjuntos se pueden combinar al commit. `repeatable_read_waits_and_merges_or_rejects_unkeyed_row_writes` prueba ambos caminos.
 
 La identidad depende del caché acotado y de historial disponible en este proceso; no se extiende a SSI preciso sobre tablas sin clave ni al remapeo de una PK/UNIQUE que cambia durante la espera. Próxima unidad: seguir la misma fila cuando cambia su PK/UNIQUE, conservando el lock y reevaluando el predicado por ID. Verificación focalizada: `cargo test -p qdb-server repeatable_read_waits_and_merges_or_rejects_unkeyed_row_writes`. `tools/check.sh` pasó: 116 tests de servidor + 2 HTTP + 2 fixture CLI, 422 SQL, 19 storage, 3 types y Clippy; `cargo fmt --all` y `git diff --check` pasaron.
+
+
+## 2026-12-01 — READ COMMITTED remapea filas tras cambios de clave
+
+El registro efímero también se mantiene para tablas con PK o UNIQUE y sirve de identidad auxiliar al esperar locks. Tras refrescar, si cambió el valor de la clave elegida para bloquear, el waiter reconstruye el target usando la clave actual de la misma fila por ID; las filas borradas se descartan y no se confunden con INSERT que reutiliza la clave anterior. `read_committed_waiter_follows_row_when_primary_key_changes_and_is_reused` cubre PK y reutilización del valor antiguo; `read_committed_waiter_follows_row_when_unique_key_changes_and_is_reused` cubre UNIQUE secundaria.
+
+El remapeo usa IDs solo cuando la versión de tabla está en el caché validado y acotado; de lo contrario se conserva el comportamiento conservador. `tools/check.sh` pasó: 118 tests de servidor + 2 HTTP + 2 fixture CLI, 422 SQL, 19 storage, 3 types y Clippy; `cargo fmt --all` y `git diff --check` pasaron. Próxima unidad: completar SSI para tablas sin PK, incluyendo rangos y phantoms bajo SERIALIZABLE.
