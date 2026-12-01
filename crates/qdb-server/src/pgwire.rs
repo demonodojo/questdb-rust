@@ -325,6 +325,10 @@ fn send_command_complete(
         "SET".to_string()
     } else if upper.starts_with("SET CONSTRAINTS") {
         "SET CONSTRAINTS".to_string()
+    } else if upper.starts_with("SET ") {
+        "SET".to_string()
+    } else if upper.starts_with("RESET ") {
+        "RESET".to_string()
     } else {
         "OK".to_string()
     };
@@ -1376,6 +1380,17 @@ mod tests {
             .expect("current_setting with FROM should return one DataRow");
         assert_eq!(&row[6..], b"20ms");
 
+        let mut set_default_isolation = Vec::new();
+        put_cstr(
+            &mut set_default_isolation,
+            "SET default_transaction_isolation = 'repeatable read'",
+        );
+        send_message(&mut client, b'Q', &set_default_isolation).unwrap();
+        let messages = read_until_ready(&mut client);
+        assert!(messages
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("SET")));
+
         let mut transaction_setting = Vec::new();
         put_cstr(
             &mut transaction_setting,
@@ -1387,7 +1402,7 @@ mod tests {
             .iter()
             .find_map(|(kind, body)| (*kind == b'D').then_some(body))
             .expect("current_setting should expose the session transaction default");
-        assert_eq!(&row[6..], b"read committed");
+        assert_eq!(&row[6..], b"repeatable read");
 
         client.shutdown(std::net::Shutdown::Both).unwrap();
         server.join().unwrap();

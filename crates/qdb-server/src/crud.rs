@@ -998,6 +998,26 @@ struct TransactionOptions {
     deferrable: Option<bool>,
 }
 
+#[derive(Clone, Copy)]
+enum DefaultTransactionParameter {
+    Isolation,
+    ReadOnly,
+    Deferrable,
+}
+
+#[derive(Clone, Copy)]
+enum DefaultTransactionValue {
+    Default,
+    Isolation(TransactionIsolation),
+    Boolean(bool),
+}
+
+struct ParsedDefaultTransactionSetting {
+    parameter: DefaultTransactionParameter,
+    value: DefaultTransactionValue,
+    local: bool,
+}
+
 pub struct SimpleQueryMessageResult {
     pub completed: Vec<(String, QueryResult)>,
     pub error: Option<Error>,
@@ -1205,6 +1225,79 @@ fn parse_lock_timeout_setting(sql: &str) -> Option<Result<(Duration, bool), Erro
     )
 }
 
+fn parse_default_transaction_setting(
+    sql: &str,
+) -> Option<Result<ParsedDefaultTransactionSetting, Error>> {
+    let normalized = sql.trim().trim_end_matches(';').trim();
+    let lower = normalized.to_ascii_lowercase();
+    let (parameter_name, value, local) = if let Some(name) = lower.strip_prefix("reset ") {
+        (name.trim(), "default", false)
+    } else {
+        let setting = lower.strip_prefix("set ")?;
+        let (setting, local) = if let Some(setting) = setting.strip_prefix("local ") {
+            (setting, true)
+        } else if let Some(setting) = setting.strip_prefix("session ") {
+            (setting, false)
+        } else {
+            (setting, false)
+        };
+        let (name, value) = setting
+            .split_once('=')
+            .or_else(|| setting.split_once(" to "))?;
+        (name.trim(), value.trim(), local)
+    };
+    let parameter = match parameter_name {
+        "default_transaction_isolation" => DefaultTransactionParameter::Isolation,
+        "default_transaction_read_only" => DefaultTransactionParameter::ReadOnly,
+        "default_transaction_deferrable" => DefaultTransactionParameter::Deferrable,
+        _ => return None,
+    };
+    let value = value.trim();
+    let value = value
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''))
+        .unwrap_or(value)
+        .trim();
+    let value = if value.eq_ignore_ascii_case("default") {
+        Ok(DefaultTransactionValue::Default)
+    } else {
+        let lower = value.to_ascii_lowercase();
+        match parameter {
+            DefaultTransactionParameter::Isolation => match lower.as_str() {
+                "read uncommitted" | "read committed" => Ok(DefaultTransactionValue::Isolation(
+                    TransactionIsolation::ReadCommitted,
+                )),
+                "repeatable read" => Ok(DefaultTransactionValue::Isolation(
+                    TransactionIsolation::RepeatableRead,
+                )),
+                "serializable" => Ok(DefaultTransactionValue::Isolation(
+                    TransactionIsolation::Serializable,
+                )),
+                _ => Err(()),
+            },
+            DefaultTransactionParameter::ReadOnly | DefaultTransactionParameter::Deferrable => {
+                let parsed = match lower.as_str() {
+                    "on" | "true" | "yes" | "1" => Some(true),
+                    "off" | "false" | "no" | "0" => Some(false),
+                    _ => None,
+                };
+                parsed.map(DefaultTransactionValue::Boolean).ok_or(())
+            }
+        }
+    }
+    .map_err(|()| {
+        Error::with_sqlstate(
+            "22023",
+            format!("invalid value for parameter \"{parameter_name}\""),
+        )
+    });
+    Some(value.map(|value| ParsedDefaultTransactionSetting {
+        parameter,
+        value,
+        local,
+    }))
+}
+
 fn is_show_lock_timeout(sql: &str) -> bool {
     sql.trim()
         .trim_end_matches(';')
@@ -1245,6 +1338,36 @@ fn transaction_isolation_name(isolation: TransactionIsolation) -> &'static str {
         TransactionIsolation::RepeatableRead => "repeatable read",
         TransactionIsolation::Serializable => "serializable",
     }
+}
+
+fn apply_default_transaction_value(
+    mut defaults: TransactionDefaults,
+    parameter: DefaultTransactionParameter,
+    value: DefaultTransactionValue,
+    reset_to: TransactionDefaults,
+) -> TransactionDefaults {
+    match (parameter, value) {
+        (DefaultTransactionParameter::Isolation, DefaultTransactionValue::Isolation(value)) => {
+            defaults.isolation = value;
+        }
+        (DefaultTransactionParameter::Isolation, DefaultTransactionValue::Default) => {
+            defaults.isolation = reset_to.isolation;
+        }
+        (DefaultTransactionParameter::ReadOnly, DefaultTransactionValue::Boolean(value)) => {
+            defaults.read_only = value;
+        }
+        (DefaultTransactionParameter::ReadOnly, DefaultTransactionValue::Default) => {
+            defaults.read_only = reset_to.read_only;
+        }
+        (DefaultTransactionParameter::Deferrable, DefaultTransactionValue::Boolean(value)) => {
+            defaults.deferrable = value;
+        }
+        (DefaultTransactionParameter::Deferrable, DefaultTransactionValue::Default) => {
+            defaults.deferrable = reset_to.deferrable;
+        }
+        _ => unreachable!("parameter parser validates setting value types"),
+    }
+    defaults
 }
 
 fn format_lock_timeout(timeout: Duration) -> String {
@@ -3459,6 +3582,7 @@ pub struct Session {
     transaction_lock_timeout_base: Option<Duration>,
     default_transaction: TransactionDefaults,
     pending_default_transaction: Option<TransactionDefaults>,
+    local_default_transaction: Option<TransactionDefaults>,
     transaction_started: bool,
     dirty: bool,
     failed: bool,
@@ -3470,6 +3594,7 @@ struct Savepoint {
     dirty: bool,
     base_entries: HashMap<OsString, u64>,
     pending_default_transaction: Option<TransactionDefaults>,
+    local_default_transaction: Option<TransactionDefaults>,
     serializable_reads: HashSet<OsString>,
     serializable_read_rows: SerializableRowSets,
     serializable_reads_all: bool,
@@ -3487,7 +3612,7 @@ impl Session {
     }
 
     fn current_setting_value(&self, setting: &str) -> Option<String> {
-        let defaults = self.default_transaction;
+        let defaults = self.effective_default_transaction();
         let (isolation, read_only, deferrable) = if self.transaction_root.is_some() {
             (self.isolation, self.read_only, self.deferrable)
         } else {
@@ -3514,6 +3639,12 @@ impl Session {
     fn current_setting_value_for_sql(&self, sql: &str) -> Option<String> {
         current_setting_projection(sql)
             .and_then(|projection| self.current_setting_value(&projection.setting))
+    }
+
+    fn effective_default_transaction(&self) -> TransactionDefaults {
+        self.local_default_transaction
+            .or(self.pending_default_transaction)
+            .unwrap_or(self.default_transaction)
     }
 
     pub fn new() -> Self {
@@ -3546,6 +3677,7 @@ impl Session {
                 deferrable: false,
             },
             pending_default_transaction: None,
+            local_default_transaction: None,
             transaction_started: false,
             dirty: false,
             failed: false,
@@ -3909,6 +4041,7 @@ impl Session {
             self.row_write_locks.clear();
             self.transaction_timestamp_micros = Some(transaction_timestamp_micros);
             self.pending_default_transaction = None;
+            self.local_default_transaction = None;
             self.transaction_started = false;
             self.dirty = false;
             self.failed = false;
@@ -3961,6 +4094,56 @@ impl Session {
                     }
                 }
             }
+            if let Some(parsed) = parse_default_transaction_setting(statements[0]) {
+                if self.failed {
+                    return Err(Error::with_sqlstate(
+                        "25P02",
+                        "current transaction is aborted; issue ROLLBACK",
+                    ));
+                }
+                let parsed = match parsed {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        if self.transaction_root.is_some() {
+                            self.failed = true;
+                        }
+                        return Err(error);
+                    }
+                };
+                if self.transaction_root.is_none() && parsed.local {
+                    return Ok(empty_result());
+                }
+                let session_defaults = self
+                    .pending_default_transaction
+                    .unwrap_or(self.default_transaction);
+                if parsed.local {
+                    let current = self.local_default_transaction.unwrap_or(session_defaults);
+                    self.local_default_transaction = Some(apply_default_transaction_value(
+                        current,
+                        parsed.parameter,
+                        parsed.value,
+                        session_defaults,
+                    ));
+                } else {
+                    let reset_defaults = TransactionDefaults {
+                        isolation: TransactionIsolation::ReadCommitted,
+                        read_only: false,
+                        deferrable: false,
+                    };
+                    let updated = apply_default_transaction_value(
+                        session_defaults,
+                        parsed.parameter,
+                        parsed.value,
+                        reset_defaults,
+                    );
+                    if self.transaction_root.is_some() {
+                        self.pending_default_transaction = Some(updated);
+                    } else {
+                        self.default_transaction = updated;
+                    }
+                }
+                return Ok(empty_result());
+            }
             if is_show_lock_timeout(statements[0]) {
                 if self.failed {
                     return Err(Error::with_sqlstate(
@@ -3986,7 +4169,7 @@ impl Session {
                         "current transaction is aborted; issue ROLLBACK",
                     ));
                 }
-                let defaults = self.default_transaction;
+                let defaults = self.effective_default_transaction();
                 let (isolation, read_only, deferrable) = if self.transaction_root.is_some() {
                     (self.isolation, self.read_only, self.deferrable)
                 } else {
@@ -4163,6 +4346,7 @@ impl Session {
                 if let Some(defaults) = self.pending_default_transaction.take() {
                     self.default_transaction = defaults;
                 }
+                self.local_default_transaction = None;
                 self.transaction_lock_timeout_base = Some(self.lock_timeout);
                 self.lock_timeout_local = None;
                 self.discard_transaction()?;
@@ -4366,12 +4550,14 @@ impl Session {
                 if let Some(defaults) = self.pending_default_transaction.take() {
                     self.default_transaction = defaults;
                 }
+                self.local_default_transaction = None;
             } else {
                 if let Some(timeout) = self.transaction_lock_timeout_base.take() {
                     self.lock_timeout = timeout;
                 }
                 self.lock_timeout_local = None;
                 self.pending_default_transaction = None;
+                self.local_default_transaction = None;
             }
             return result.map(|()| empty_result());
         }
@@ -4541,6 +4727,8 @@ impl Session {
                     }
                     self.pending_default_transaction =
                         self.savepoints[index].pending_default_transaction;
+                    self.local_default_transaction =
+                        self.savepoints[index].local_default_transaction;
                     self.lock_timeout = self.savepoints[index].lock_timeout;
                     self.lock_timeout_local = self.savepoints[index].lock_timeout_local;
                     let refresh = if !saved_dirty
@@ -4602,6 +4790,7 @@ impl Session {
                         dirty: self.dirty,
                         base_entries: self.base_entries.as_ref().unwrap().clone(),
                         pending_default_transaction: self.pending_default_transaction,
+                        local_default_transaction: self.local_default_transaction,
                         serializable_reads: self.serializable_reads.clone(),
                         serializable_read_rows: self.serializable_read_rows.clone(),
                         serializable_reads_all: self.serializable_reads_all,
@@ -5149,6 +5338,7 @@ impl Session {
         self.safe_snapshot_acquired = false;
         self.transaction_started = false;
         self.pending_default_transaction = None;
+        self.local_default_transaction = None;
         self.failed = false;
         self.savepoints.clear();
         cleanup.map(|_| ())
@@ -14657,6 +14847,130 @@ mod tests {
             .unwrap();
         serializable.execute(&root, "COMMIT").unwrap();
         assert_eq!(open_table(&root, "mode_rows").unwrap().row_count(), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn default_transaction_settings_follow_set_local_savepoint_and_rollback_scope() {
+        let root = data_dir();
+        let mut session = Session::new();
+
+        session
+            .execute(&root, "SET default_transaction_isolation = 'serializable'")
+            .unwrap();
+        assert_eq!(
+            session
+                .execute(&root, "SHOW default_transaction_isolation")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("serializable".to_owned())]]
+        );
+
+        session.execute(&root, "BEGIN").unwrap();
+        assert!(matches!(
+            session.isolation,
+            TransactionIsolation::Serializable
+        ));
+        session
+            .execute(&root, "SET default_transaction_read_only = on")
+            .unwrap();
+        assert_eq!(
+            session
+                .execute(&root, "SHOW default_transaction_read_only")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("on".to_owned())]]
+        );
+        session.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            session
+                .execute(&root, "SHOW default_transaction_read_only")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("off".to_owned())]]
+        );
+
+        session.execute(&root, "BEGIN").unwrap();
+        session.execute(&root, "SAVEPOINT before_defaults").unwrap();
+        session
+            .execute(
+                &root,
+                "SET default_transaction_isolation TO 'repeatable read'",
+            )
+            .unwrap();
+        session
+            .execute(&root, "SET LOCAL default_transaction_read_only = true")
+            .unwrap();
+        session
+            .execute(&root, "SET LOCAL default_transaction_deferrable = on")
+            .unwrap();
+        assert_eq!(
+            session
+                .execute(&root, "SHOW default_transaction_read_only")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("on".to_owned())]]
+        );
+        session
+            .execute(&root, "ROLLBACK TO SAVEPOINT before_defaults")
+            .unwrap();
+        assert_eq!(
+            session
+                .execute(&root, "SHOW default_transaction_isolation")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("serializable".to_owned())]]
+        );
+        assert_eq!(
+            session
+                .execute(&root, "SHOW default_transaction_read_only")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("off".to_owned())]]
+        );
+        session
+            .execute(
+                &root,
+                "SET default_transaction_isolation = 'repeatable read'",
+            )
+            .unwrap();
+        session.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            session
+                .execute(&root, "SHOW default_transaction_isolation")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("repeatable read".to_owned())]]
+        );
+        session.execute(&root, "BEGIN").unwrap();
+        assert!(matches!(
+            session.isolation,
+            TransactionIsolation::RepeatableRead
+        ));
+        session
+            .execute(&root, "SET default_transaction_read_only = on")
+            .unwrap();
+        session
+            .execute(&root, "SET LOCAL default_transaction_read_only = off")
+            .unwrap();
+        session.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            session
+                .execute(&root, "SHOW default_transaction_read_only")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("on".to_owned())]]
+        );
+        session
+            .execute(&root, "RESET default_transaction_isolation")
+            .unwrap();
+        assert_eq!(
+            session
+                .execute(&root, "SHOW default_transaction_isolation")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Text("read committed".to_owned())]]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
