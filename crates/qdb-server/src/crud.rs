@@ -425,6 +425,24 @@ fn serializable_row_keys_conflict(
                 });
             }
         }
+        if let CascadeValueKey::PredicateMultiColumnTextRange(ranges) = &read_key[0] {
+            if let [CascadeValueKey::PredicateRow(values)] = write_key.as_slice() {
+                return ranges.iter().all(|(column, (lower, upper))| {
+                    let Some(CascadeValueKey::Text(value)) = values
+                        .iter()
+                        .find(|(candidate, _)| candidate == column)
+                        .map(|(_, value)| value)
+                    else {
+                        return false;
+                    };
+                    lower.as_ref().is_none_or(|(bound, inclusive)| {
+                        value > bound || (*inclusive && value == bound)
+                    }) && upper.as_ref().is_none_or(|(bound, inclusive)| {
+                        value < bound || (*inclusive && value == bound)
+                    })
+                });
+            }
+        }
         if let CascadeValueKey::PredicateIntegerRange {
             column,
             lower,
@@ -2574,6 +2592,83 @@ fn serializable_filter_column_ranges(
     (!result.is_empty()).then_some(result)
 }
 
+fn serializable_filter_multi_column_text_ranges(
+    filter: &Filter,
+    table: &qdb_storage::Table,
+) -> Option<HashSet<SerializableRowKey>> {
+    fn dnf(filter: &Filter) -> Option<Vec<Vec<Filter>>> {
+        match filter {
+            Filter::And(left, right) => {
+                let left = dnf(left)?;
+                let right = dnf(right)?;
+                let count = left.len().checked_mul(right.len())?;
+                if count > 4096 {
+                    return None;
+                }
+                Some(
+                    left.iter()
+                        .flat_map(|left| {
+                            right.iter().map(|right| {
+                                left.iter().chain(right).cloned().collect::<Vec<Filter>>()
+                            })
+                        })
+                        .collect(),
+                )
+            }
+            Filter::Or(left, right) => {
+                let mut branches = dnf(left)?;
+                branches.extend(dnf(right)?);
+                (branches.len() <= 4096).then_some(branches)
+            }
+            _ => Some(vec![vec![filter.clone()]]),
+        }
+    }
+
+    let mut result = HashSet::new();
+    for branch in dnf(filter)? {
+        let branch = branch
+            .into_iter()
+            .reduce(|left, right| Filter::And(Box::new(left), Box::new(right)))?;
+        let mut dimensions = Vec::new();
+        for column in &table.meta.columns {
+            if !matches!(column.tag, TAG_STRING | TAG_SYMBOL | TAG_VARCHAR) {
+                continue;
+            }
+            let Some(ranges) = serializable_filter_text_ranges(&branch, &column.name) else {
+                continue;
+            };
+            dimensions.push((column.name.to_ascii_lowercase(), ranges));
+        }
+        if dimensions.len() < 2 {
+            return None;
+        }
+        let mut combinations = vec![Vec::new()];
+        for (column, ranges) in dimensions {
+            let count = combinations.len().checked_mul(ranges.len())?;
+            if count > 4096 {
+                return None;
+            }
+            let mut expanded = Vec::with_capacity(count);
+            for prefix in combinations {
+                for (lower, upper) in &ranges {
+                    let mut values = prefix.clone();
+                    values.push((column.clone(), (lower.clone(), upper.clone())));
+                    expanded.push(values);
+                }
+            }
+            combinations = expanded;
+        }
+        result.extend(combinations.into_iter().map(|mut ranges| {
+            ranges.sort_by(|left, right| left.0.cmp(&right.0));
+            vec![CascadeValueKey::PredicateMultiColumnTextRange(ranges)]
+        }));
+        if result.len() > 4096 {
+            return None;
+        }
+    }
+    (!result.is_empty()).then_some(result)
+}
+
 fn serializable_filter_text_ranges(
     filter: &Filter,
     column: &str,
@@ -3174,6 +3269,7 @@ fn serializable_read_targets(
                 primary_key_points
                     .or_else(|| serializable_filter_unique_points(filter, &table, &options))
                     .or_else(|| serializable_filter_multi_column_integer_ranges(filter, &table))
+                    .or_else(|| serializable_filter_multi_column_text_ranges(filter, &table))
                     .or_else(|| serializable_filter_composite_column_ranges(filter, &table))
                     .or_else(|| serializable_filter_composite_points(filter))
                     .or_else(|| serializable_filter_column_points(filter))
@@ -3265,6 +3361,7 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
             if primary_key_columns.is_empty() {
                 serializable_filter_unique_points(filter, &table, &options)
                     .or_else(|| serializable_filter_multi_column_integer_ranges(filter, &table))
+                    .or_else(|| serializable_filter_multi_column_text_ranges(filter, &table))
                     .or_else(|| serializable_filter_composite_column_ranges(filter, &table))
                     .or_else(|| serializable_filter_composite_points(filter))
                     .or_else(|| serializable_filter_column_points(filter))
@@ -9924,6 +10021,7 @@ enum CascadeValueKey {
         upper: Option<(i128, bool)>,
     },
     PredicateMultiColumnIntegerRange(Vec<PredicateIntegerBounds>),
+    PredicateMultiColumnTextRange(Vec<(String, PredicateTextRangeBounds)>),
     PredicateRow(Vec<(String, CascadeValueKey)>),
     PredicateIntegerRange {
         column: String,
@@ -19082,13 +19180,31 @@ mod tests {
         )
         .unwrap();
 
-        for (predicate, value, should_abort) in [
-            ("name LIKE 'al%'", "alice", true),
-            ("name LIKE 'al%'", "bob", false),
-            ("name LIKE 'alice'", "alice", true),
-            ("name LIKE 'alice'", "bob", false),
-            ("name >= 'm' AND name < 't'", "nora", true),
-            ("name >= 'm' AND name < 't'", "zeta", false),
+        for (predicate, value, payload, should_abort) in [
+            ("name LIKE 'al%'", "alice", "new", true),
+            ("name LIKE 'al%'", "bob", "new", false),
+            ("name LIKE 'alice'", "alice", "new", true),
+            ("name LIKE 'alice'", "bob", "new", false),
+            ("name >= 'm' AND name < 't'", "nora", "new", true),
+            ("name >= 'm' AND name < 't'", "zeta", "new", false),
+            (
+                "name >= 'm' AND name < 't' AND payload >= 'a' AND payload < 'z'",
+                "nora",
+                "new",
+                true,
+            ),
+            (
+                "name >= 'm' AND name < 't' AND payload >= 'a' AND payload < 'z'",
+                "nora",
+                "zz",
+                false,
+            ),
+            (
+                "name >= 'm' AND name < 't' AND payload >= 'a' AND payload < 'z'",
+                "zeta",
+                "new",
+                false,
+            ),
         ] {
             execute(
                 &root,
@@ -19124,7 +19240,7 @@ mod tests {
             writer
                 .execute(
                     &root,
-                    &format!("INSERT INTO ssi_heap_text_prefix VALUES ('{value}', 'new')"),
+                    &format!("INSERT INTO ssi_heap_text_prefix VALUES ('{value}', '{payload}')"),
                 )
                 .unwrap();
             reader.execute(&root, "COMMIT").unwrap();
