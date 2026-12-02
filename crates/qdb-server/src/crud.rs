@@ -2390,42 +2390,84 @@ fn serializable_filter_composite_column_ranges(
     filter: &Filter,
     table: &qdb_storage::Table,
 ) -> Option<HashSet<SerializableRowKey>> {
-    let columns = table
-        .meta
-        .columns
-        .iter()
-        .map(|column| (column.name.clone(), column.tag))
-        .collect::<Vec<_>>();
-    let ranges = serializable_filter_composite_integer_ranges(filter, &columns)?;
+    fn equality_columns(filter: &Filter, columns: &mut HashSet<String>) {
+        match filter {
+            Filter::Compare {
+                column,
+                op: CmpOp::Eq,
+                ..
+            }
+            | Filter::InList {
+                column,
+                negated: false,
+                ..
+            } => {
+                if let Some(name) = column.rsplit('.').next() {
+                    columns.insert(name.to_ascii_lowercase());
+                }
+            }
+            Filter::And(left, right) | Filter::Or(left, right) => {
+                equality_columns(left, columns);
+                equality_columns(right, columns);
+            }
+            _ => {}
+        }
+    }
+
+    let mut equalities = HashSet::new();
+    equality_columns(filter, &mut equalities);
     let mut result = HashSet::new();
-    for mut key in ranges {
-        if key.len() != 1 {
+    for range_column in &table.meta.columns {
+        if !matches!(range_column.tag, TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG) {
             continue;
         }
-        let CascadeValueKey::CompositePrefixRange {
-            prefix,
-            lower,
-            upper,
-            ..
-        } = key.pop()?
-        else {
+        let mut columns = table
+            .meta
+            .columns
+            .iter()
+            .filter(|column| {
+                column.name.eq_ignore_ascii_case(&range_column.name)
+                    || equalities.contains(&column.name.to_ascii_lowercase())
+            })
+            .filter(|column| !column.name.eq_ignore_ascii_case(&range_column.name))
+            .map(|column| (column.name.clone(), column.tag))
+            .collect::<Vec<_>>();
+        if columns.is_empty() {
+            continue;
+        }
+        columns.push((range_column.name.clone(), range_column.tag));
+        let Some(ranges) = serializable_filter_composite_integer_ranges(filter, &columns) else {
             continue;
         };
-        if prefix.is_empty() || prefix.len() >= columns.len() {
-            continue;
+        for mut key in ranges {
+            if key.len() != 1 {
+                continue;
+            }
+            let CascadeValueKey::CompositePrefixRange {
+                prefix,
+                lower,
+                upper,
+                ..
+            } = key.pop()?
+            else {
+                continue;
+            };
+            if prefix.is_empty() || prefix.len() >= columns.len() {
+                continue;
+            }
+            let range_index = prefix.len();
+            let prefix = columns[..prefix.len()]
+                .iter()
+                .zip(prefix)
+                .map(|((column, _), value)| (column.to_ascii_lowercase(), value))
+                .collect();
+            result.insert(vec![CascadeValueKey::PredicateCompositeIntegerRange {
+                prefix,
+                column: columns[range_index].0.to_ascii_lowercase(),
+                lower,
+                upper,
+            }]);
         }
-        let range_index = prefix.len();
-        let prefix = columns[..prefix.len()]
-            .iter()
-            .zip(prefix)
-            .map(|((column, _), value)| (column.to_ascii_lowercase(), value))
-            .collect();
-        result.insert(vec![CascadeValueKey::PredicateCompositeIntegerRange {
-            prefix,
-            column: columns[range_index].0.to_ascii_lowercase(),
-            lower,
-            upper,
-        }]);
     }
     (!result.is_empty()).then_some(result)
 }
@@ -17934,7 +17976,7 @@ mod tests {
         let root = data_dir();
         execute(
             &root,
-            "CREATE TABLE ssi_heap_composite_range (tenant bigint, score bigint, payload text)",
+            "CREATE TABLE ssi_heap_composite_range (score bigint, tenant bigint, payload text)",
         )
         .unwrap();
         execute(
@@ -17944,7 +17986,7 @@ mod tests {
         .unwrap();
         execute(
             &root,
-            "INSERT INTO ssi_heap_composite_range VALUES (1, 5, 'low'), (1, 30, 'high'), (2, 12, 'other tenant')",
+            "INSERT INTO ssi_heap_composite_range VALUES (5, 1, 'low'), (30, 1, 'high'), (12, 2, 'other tenant')",
         )
         .unwrap();
         execute(
@@ -17997,7 +18039,7 @@ mod tests {
                 .execute(
                     &root,
                     &format!(
-                        "INSERT INTO ssi_heap_composite_range VALUES ({tenant}, {score}, 'new')"
+                        "INSERT INTO ssi_heap_composite_range VALUES ({score}, {tenant}, 'new')"
                     ),
                 )
                 .unwrap();
@@ -18017,7 +18059,7 @@ mod tests {
             execute(
                 &root,
                 &format!(
-                    "INSERT INTO ssi_heap_composite_range VALUES (1, {score}, 'delete target')"
+                    "INSERT INTO ssi_heap_composite_range VALUES ({score}, 1, 'delete target')"
                 ),
             )
             .unwrap();
@@ -18073,7 +18115,7 @@ mod tests {
         for (payload, score, should_abort) in [("move-in", 12, true), ("move-out", 20, false)] {
             execute(
                 &root,
-                &format!("INSERT INTO ssi_heap_composite_range VALUES (1, 30, '{payload}')"),
+                &format!("INSERT INTO ssi_heap_composite_range VALUES (30, 1, '{payload}')"),
             )
             .unwrap();
             execute(
