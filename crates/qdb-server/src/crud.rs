@@ -1,13 +1,13 @@
 //! Initial PostgreSQL DDL/INSERT path over QuestDB-native table files.
 
-use qdb_sql::{execute as execute_sql, parse_query, CmpOp, Filter, QueryResult};
+use qdb_sql::{execute as execute_sql, parse_query, CmpOp, ConcatArg, Filter, QueryResult};
 use qdb_storage::{
     append_fixed_row, create_table, drop_table, open_table, replace_table_rows,
     replace_table_schema, ColumnDefinition, ColumnMeta, Table,
 };
 use qdb_types::{
     Error, Scalar, TAG_BYTE, TAG_CHAR, TAG_DATE, TAG_DOUBLE, TAG_FLOAT, TAG_INT, TAG_LONG,
-    TAG_SHORT, TAG_TIMESTAMP,
+    TAG_SHORT, TAG_STRING, TAG_SYMBOL, TAG_TIMESTAMP, TAG_VARCHAR,
 };
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -472,6 +472,16 @@ fn serializable_row_keys_conflict(
                     lower.map(|(bound, inclusive)| (f64::from_bits(bound), inclusive)),
                     upper.map(|(bound, inclusive)| (f64::from_bits(bound), inclusive)),
                 );
+            }
+        }
+        if let CascadeValueKey::PredicateTextPrefix { column, prefix } = &read_key[0] {
+            if let [CascadeValueKey::PredicateRow(values)] = write_key.as_slice() {
+                return values
+                    .iter()
+                    .find(|(candidate, _)| candidate == column)
+                    .is_some_and(|(_, value)| {
+                        matches!(value, CascadeValueKey::Text(value) if value.starts_with(prefix))
+                    });
             }
         }
         if let CascadeValueKey::UniqueIntegerRange {
@@ -2492,8 +2502,41 @@ fn serializable_filter_column_ranges(
                 }
             }
         }
+        if matches!(column.tag, TAG_STRING | TAG_SYMBOL | TAG_VARCHAR) {
+            if let Some(prefix) = serializable_filter_text_prefix(filter, &column.name) {
+                result.insert(vec![CascadeValueKey::PredicateTextPrefix {
+                    column: column.name.to_ascii_lowercase(),
+                    prefix,
+                }]);
+            }
+        }
     }
     (!result.is_empty()).then_some(result)
+}
+
+fn serializable_filter_text_prefix(filter: &Filter, column: &str) -> Option<String> {
+    match filter {
+        Filter::Like {
+            column: candidate,
+            pattern: ConcatArg::Literal(Scalar::Text(pattern)),
+            case_insensitive: false,
+            negated: false,
+        } if candidate
+            .rsplit('.')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(column)) =>
+        {
+            let prefix = pattern.strip_suffix('%')?;
+            if prefix
+                .chars()
+                .any(|character| matches!(character, '%' | '_' | '\\'))
+            {
+                return None;
+            }
+            Some(prefix.to_owned())
+        }
+        _ => None,
+    }
 }
 
 fn serializable_filter_real_ranges(
@@ -9746,6 +9789,10 @@ enum CascadeValueKey {
         column: String,
         lower: Option<(u64, bool)>,
         upper: Option<(u64, bool)>,
+    },
+    PredicateTextPrefix {
+        column: String,
+        prefix: String,
     },
     UniqueIndex(String),
     UniqueIntegerRange {
@@ -18854,6 +18901,78 @@ mod tests {
             reader.execute(&root, "COMMIT").unwrap();
             let outcome = writer.execute(&root, "COMMIT");
             assert_eq!(outcome.is_err(), should_abort, "{column}: {values}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_text_prefix_tracks_unindexed_like_phantoms() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_text_prefix (name text, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_text_prefix_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_text_prefix VALUES ('origin', 'old')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_text_prefix_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (value, should_abort) in [("alice", true), ("bob", false)] {
+            execute(
+                &root,
+                "UPDATE ssi_heap_text_prefix_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT payload FROM ssi_heap_text_prefix WHERE name LIKE 'al%'",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_heap_text_prefix_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_heap_text_prefix_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!("INSERT INTO ssi_heap_text_prefix VALUES ('{value}', 'new')"),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{value}");
             if should_abort {
                 assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
             }

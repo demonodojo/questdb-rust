@@ -2729,3 +2729,10 @@ Se añadieron rangos enteros de una columna sin índice (incluidos límites excl
 SERIALIZABLE registra rangos de DATE y TIMESTAMP en columnas sin índice usando los mismos parseadores de literales y las unidades del ejecutor (milisegundos para DATE, microsegundos para TIMESTAMP). `serializable_temporal_ranges_track_unindexed_date_and_timestamp_phantoms` verifica phantoms dentro/fuera de los intervalos y confirmación de transacciones. La prueba también encontró que `sql_cmp` intentaba convertir textos ISO-8601 a número antes de llegar al comparador temporal; ahora los tags DATE/TIMESTAMP usan sus parseadores temporales propios.
 
 Los rangos de texto y los predicados no reconocidos siguen en fallback conservador por tabla. No se declara paridad SSI completa. Verificación focalizada: `cargo test -p qdb-server serializable_temporal_ranges_track_unindexed_date_and_timestamp_phantoms` y `cargo test -p qdb-sql where_temporal_cast_comparisons_match_questdb`. `tools/check.sh` pasó: 127 tests de servidor + 2 HTTP + 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; `cargo fmt --all` y `git diff --check` pasaron. Próxima unidad: predicados de texto SSI no indexados.
+
+
+## 2026-12-02 — prefijos LIKE en SSI sobre heap sin índices
+
+SERIALIZABLE registra `LIKE 'literal%'` cuando el patrón tiene solo un `%` final, sin `_`, `%` internos ni backslash, en columnas STRING, SYMBOL y VARCHAR. La escritura compara valores anteriores y nuevos por prefijo; `serializable_text_prefix_tracks_unindexed_like_phantoms` verifica el phantom que coincide y una inserción fuera del prefijo en un ciclo que confirma o aborta según corresponde. Los LIKE con comodines adicionales, patrones dinámicos y búsquedas case-insensitive conservan el fallback amplio por tabla.
+
+`cargo test -p qdb-server serializable_text_prefix_tracks_unindexed_like_phantoms` y `tools/check.sh` pasaron: 128 tests de servidor + 2 HTTP + 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; `cargo fmt --all` y `git diff --check` pasaron. Próxima unidad: ampliar cobertura de predicados de texto solo cuando se pueda mantener una comparación segura respecto a la semántica SQL.

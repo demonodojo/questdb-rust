@@ -137,4 +137,6 @@ mod exec;
 mod parse;
 
 pub use exec::{execute, render_tsv, QueryResult};
-pub use parse::{date_from_literal, parse_query, timestamp_from_literal, CmpOp, Filter, Query};
+pub use parse::{
+    date_from_literal, parse_query, timestamp_from_literal, CmpOp, ConcatArg, Filter, Query,
+};
