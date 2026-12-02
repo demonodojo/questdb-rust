@@ -2756,3 +2756,8 @@ Las conjunciones/DNF con rangos en dos o más columnas de texto STRING, SYMBOL o
 ## 2026-12-02 — rangos mixtos texto + entero en SSI de heap
 
 Las ramas DNF que combinan rangos textuales con rangos numéricos, DATE/TIMESTAMP o reales finitos se pueden guardar ahora como una sola firma compuesta tipada. La escritura se considera phantom solo si su fila satisface todos los componentes reconocidos. `serializable_mixed_text_integer_ranges_track_heap_phantoms` verifica coincidencia de ambos rangos, y que quedar fuera del intervalo entero o del textual evita el aborto. Las combinaciones texto+real usan la misma ruta tipada, pero quedan pendientes pruebas específicas; los casos no reconocidos conservan el fallback. `cargo test -p qdb-server serializable_mixed_text_integer_ranges_track_heap_phantoms` y `tools/check.sh` pasaron: 129 tests de servidor + 2 HTTP + 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; formato y diff-check pasaron.
+
+
+## 2026-12-02 — rangos mixtos texto + reales en SSI de heap
+
+La firma compuesta tipada cubre ahora también ciclos SSI que combinan texto, FLOAT y DOUBLE. `serializable_mixed_text_real_ranges_track_heap_phantoms` verifica un phantom coincidente y que quedar fuera del intervalo textual, FLOAT o DOUBLE permite confirmar. Los valores FLOAT se comparan tras la conversión a precisión de 32 bits que usa su comparador; los límites no finitos siguen sin convertirse en rangos precisos. `cargo test -p qdb-server serializable_mixed_text_real_ranges_track_heap_phantoms` y `tools/check.sh` pasaron: 130 tests de servidor + 2 HTTP + 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; formato y diff-check pasaron.

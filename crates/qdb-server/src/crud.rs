@@ -19508,6 +19508,87 @@ mod tests {
     }
 
     #[test]
+    fn serializable_mixed_text_real_ranges_track_heap_phantoms() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_mixed_real_range (name text, score_float float, score_double double, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_mixed_real_range_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_mixed_real_range VALUES ('origin', 0.0, 0.0, 'old')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_mixed_real_range_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (name, float_score, double_score, should_abort) in [
+            ("nora", "15.5", "15.5", true),
+            ("nora", "25.0", "15.5", false),
+            ("nora", "15.5", "25.0", false),
+            ("zeta", "15.5", "15.5", false),
+        ] {
+            execute(
+                &root,
+                "UPDATE ssi_heap_mixed_real_range_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT payload FROM ssi_heap_mixed_real_range WHERE name >= 'm' AND name < 't' AND score_float >= 10.0 AND score_float < 20.0 AND score_double >= 10.0 AND score_double < 20.0",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_heap_mixed_real_range_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_heap_mixed_real_range_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!("INSERT INTO ssi_heap_mixed_real_range VALUES ('{name}', {float_score}, {double_score}, 'new')"),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(
+                outcome.is_err(),
+                should_abort,
+                "{name}/{float_score}/{double_score}"
+            );
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn serializable_unique_secondary_ranges_detect_only_matching_phantoms() {
         fn run_range_cycle(
             root: &Path,
