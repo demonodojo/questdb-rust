@@ -26019,7 +26019,13 @@ fn sql_cmp(left: &Scalar, tag: i32, op: CmpOp, literal: &Scalar) -> Result<bool,
             CmpOp::LtEq | CmpOp::GtEq => left.is_null(),
         });
     }
-    if is_numeric_tag(tag) && matches!(literal, Scalar::Text(_) | Scalar::Char(_)) {
+    // DATE and TIMESTAMP have their own literal parsers below. Treating their
+    // text literals as arithmetic numbers rejects valid ISO-8601 values before
+    // the temporal comparison can coerce them.
+    if is_numeric_tag(tag)
+        && !matches!(tag, qdb_types::TAG_DATE | qdb_types::TAG_TIMESTAMP)
+        && matches!(literal, Scalar::Text(_) | Scalar::Char(_))
+    {
         let source_tag = match literal {
             Scalar::Text(text) if text.chars().count() == 1 => qdb_types::TAG_CHAR,
             _ => literal_tag(literal),

@@ -6,7 +6,8 @@ use qdb_storage::{
     replace_table_schema, ColumnDefinition, ColumnMeta, Table,
 };
 use qdb_types::{
-    Error, Scalar, TAG_BYTE, TAG_CHAR, TAG_DOUBLE, TAG_FLOAT, TAG_INT, TAG_LONG, TAG_SHORT,
+    Error, Scalar, TAG_BYTE, TAG_CHAR, TAG_DATE, TAG_DOUBLE, TAG_FLOAT, TAG_INT, TAG_LONG,
+    TAG_SHORT, TAG_TIMESTAMP,
 };
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -703,30 +704,48 @@ fn serializable_filter_composite_prefix_integer_ranges(
     if primary_keys.len() < 2
         || !matches!(
             primary_keys.last()?.1,
-            TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG
+            TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG | TAG_DATE | TAG_TIMESTAMP
         )
     {
         return None;
     }
 
-    fn key(value: &Scalar, tag: i32) -> CascadeValueKey {
+    fn key(value: &Scalar, tag: i32) -> Option<CascadeValueKey> {
         match (tag, value) {
-            (TAG_BYTE, Scalar::Int(value)) => CascadeValueKey::Byte(*value as i8),
-            (TAG_SHORT, Scalar::Int(value)) => CascadeValueKey::Short(*value as i16),
-            (TAG_CHAR, Scalar::Int(value)) => CascadeValueKey::Char(*value as u16),
-            (TAG_INT, Scalar::Long(value)) => CascadeValueKey::Int(*value as i32),
-            (TAG_LONG, Scalar::Int(value)) => CascadeValueKey::Long(i64::from(*value)),
-            _ => CascadeValueKey::from(value),
+            (TAG_BYTE, Scalar::Int(value)) => Some(CascadeValueKey::Byte(*value as i8)),
+            (TAG_SHORT, Scalar::Int(value)) => Some(CascadeValueKey::Short(*value as i16)),
+            (TAG_CHAR, Scalar::Int(value)) => Some(CascadeValueKey::Char(*value as u16)),
+            (TAG_INT, Scalar::Long(value)) => Some(CascadeValueKey::Int(*value as i32)),
+            (TAG_LONG, Scalar::Int(value)) => Some(CascadeValueKey::Long(i64::from(*value))),
+            (TAG_DATE, _) => qdb_sql::date_from_literal(value)
+                .ok()
+                .flatten()
+                .map(CascadeValueKey::Date),
+            (TAG_TIMESTAMP, _) => qdb_sql::timestamp_from_literal(value)
+                .ok()
+                .flatten()
+                .map(CascadeValueKey::Timestamp),
+            _ => Some(CascadeValueKey::from(value)),
         }
     }
 
-    fn number(value: &Scalar) -> Option<i128> {
-        match value {
-            Scalar::Byte(value) => Some(i128::from(*value)),
-            Scalar::Short(value) => Some(i128::from(*value)),
-            Scalar::Int(value) => Some(i128::from(*value)),
-            Scalar::Long(value) => Some(i128::from(*value)),
-            _ => None,
+    fn number(value: &Scalar, tag: i32) -> Option<i128> {
+        match tag {
+            TAG_DATE => qdb_sql::date_from_literal(value)
+                .ok()
+                .flatten()
+                .map(i128::from),
+            TAG_TIMESTAMP => qdb_sql::timestamp_from_literal(value)
+                .ok()
+                .flatten()
+                .map(i128::from),
+            _ => match value {
+                Scalar::Byte(value) => Some(i128::from(*value)),
+                Scalar::Short(value) => Some(i128::from(*value)),
+                Scalar::Int(value) => Some(i128::from(*value)),
+                Scalar::Long(value) => Some(i128::from(*value)),
+                _ => None,
+            },
         }
     }
 
@@ -756,7 +775,7 @@ fn serializable_filter_composite_prefix_integer_ranges(
         }
     }
 
-    fn collect_ranges(filter: &Filter, column: &str) -> Option<Vec<Range>> {
+    fn collect_ranges(filter: &Filter, column: &str, tag: i32) -> Option<Vec<Range>> {
         match filter {
             Filter::Compare {
                 column: filter_column,
@@ -767,7 +786,7 @@ fn serializable_filter_composite_prefix_integer_ranges(
                 .next()
                 .is_some_and(|name| name.eq_ignore_ascii_case(column)) =>
             {
-                let value = number(literal)?;
+                let value = number(literal, tag)?;
                 Some(vec![match op {
                     CmpOp::Eq => (Some((value, true)), Some((value, true))),
                     CmpOp::Gt => (Some((value, false)), None),
@@ -788,12 +807,15 @@ fn serializable_filter_composite_prefix_integer_ranges(
                 .is_some_and(|name| name.eq_ignore_ascii_case(column)) =>
             {
                 Some(vec![(
-                    Some((number(low)?, true)),
-                    Some((number(high)?, true)),
+                    Some((number(low, tag)?, true)),
+                    Some((number(high, tag)?, true)),
                 )])
             }
             Filter::And(left, right) => {
-                match (collect_ranges(left, column), collect_ranges(right, column)) {
+                match (
+                    collect_ranges(left, column, tag),
+                    collect_ranges(right, column, tag),
+                ) {
                     (Some(left), Some(right)) => Some(
                         left.iter()
                             .flat_map(|left| {
@@ -806,8 +828,8 @@ fn serializable_filter_composite_prefix_integer_ranges(
                 }
             }
             Filter::Or(left, right) => {
-                let mut ranges = collect_ranges(left, column)?;
-                ranges.extend(collect_ranges(right, column)?);
+                let mut ranges = collect_ranges(left, column, tag)?;
+                ranges.extend(collect_ranges(right, column, tag)?);
                 Some(ranges)
             }
             _ => None,
@@ -845,16 +867,19 @@ fn serializable_filter_composite_prefix_integer_ranges(
                     op: CmpOp::Eq,
                     literal,
                 } if column_index(column) == Some(index) => {
-                    Some(HashSet::from([key(literal, *tag)]))
+                    Some(HashSet::from([key(literal, *tag)?]))
                 }
                 Filter::InList {
                     column,
                     items,
                     negated: false,
                     ..
-                } if column_index(column) == Some(index) => {
-                    Some(items.iter().map(|value| key(value, *tag)).collect())
-                }
+                } if column_index(column) == Some(index) => Some(
+                    items
+                        .iter()
+                        .map(|value| key(value, *tag))
+                        .collect::<Option<HashSet<_>>>()?,
+                ),
                 _ => None,
             };
             if let Some(candidates) = candidates {
@@ -876,7 +901,8 @@ fn serializable_filter_composite_prefix_integer_ranges(
     let mut has_range = false;
     for term in &terms {
         let column = primary_keys.get(last_index).map(|key| key.0.as_str())?;
-        if let Some(term_ranges) = collect_ranges(term, column) {
+        let tag = primary_keys.get(last_index)?.1;
+        if let Some(term_ranges) = collect_ranges(term, column, tag) {
             ranges = if !has_range {
                 has_range = true;
                 term_ranges
@@ -2135,16 +2161,29 @@ fn serializable_filter_integer_ranges(
     primary_key: &str,
     primary_key_tag: i32,
 ) -> Option<HashSet<SerializableRowKey>> {
-    if !matches!(primary_key_tag, TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG) {
+    if !matches!(
+        primary_key_tag,
+        TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG | TAG_DATE | TAG_TIMESTAMP
+    ) {
         return None;
     }
-    fn numeric(value: &Scalar) -> Option<i128> {
-        match value {
-            Scalar::Byte(value) => Some(i128::from(*value)),
-            Scalar::Short(value) => Some(i128::from(*value)),
-            Scalar::Int(value) => Some(i128::from(*value)),
-            Scalar::Long(value) => Some(i128::from(*value)),
-            _ => None,
+    fn numeric(value: &Scalar, tag: i32) -> Option<i128> {
+        match tag {
+            TAG_DATE => qdb_sql::date_from_literal(value)
+                .ok()
+                .flatten()
+                .map(i128::from),
+            TAG_TIMESTAMP => qdb_sql::timestamp_from_literal(value)
+                .ok()
+                .flatten()
+                .map(i128::from),
+            _ => match value {
+                Scalar::Byte(value) => Some(i128::from(*value)),
+                Scalar::Short(value) => Some(i128::from(*value)),
+                Scalar::Int(value) => Some(i128::from(*value)),
+                Scalar::Long(value) => Some(i128::from(*value)),
+                _ => None,
+            },
         }
     }
     type Range = (Option<(i128, bool)>, Option<(i128, bool)>);
@@ -2171,7 +2210,7 @@ fn serializable_filter_integer_ranges(
         };
         valid.then_some((lower, upper))
     }
-    fn collect(filter: &Filter, primary_key: &str) -> Option<Vec<Range>> {
+    fn collect(filter: &Filter, primary_key: &str, primary_key_tag: i32) -> Option<Vec<Range>> {
         let is_key = |column: &str| {
             column
                 .rsplit('.')
@@ -2184,7 +2223,7 @@ fn serializable_filter_integer_ranges(
                 op,
                 literal,
             } if is_key(column) => {
-                let bound = numeric(literal)?;
+                let bound = numeric(literal, primary_key_tag)?;
                 let range = match op {
                     CmpOp::Eq => (Some((bound, true)), Some((bound, true))),
                     CmpOp::Gt => (Some((bound, false)), None),
@@ -2201,11 +2240,14 @@ fn serializable_filter_integer_ranges(
                 high,
                 negated: false,
             } if is_key(column) => Some(vec![(
-                Some((numeric(low)?, true)),
-                Some((numeric(high)?, true)),
+                Some((numeric(low, primary_key_tag)?, true)),
+                Some((numeric(high, primary_key_tag)?, true)),
             )]),
             Filter::And(left, right) => {
-                match (collect(left, primary_key), collect(right, primary_key)) {
+                match (
+                    collect(left, primary_key, primary_key_tag),
+                    collect(right, primary_key, primary_key_tag),
+                ) {
                     (Some(left), Some(right)) => Some(
                         left.iter()
                             .flat_map(|left| {
@@ -2218,15 +2260,15 @@ fn serializable_filter_integer_ranges(
                 }
             }
             Filter::Or(left, right) => {
-                let mut ranges = collect(left, primary_key)?;
-                ranges.extend(collect(right, primary_key)?);
+                let mut ranges = collect(left, primary_key, primary_key_tag)?;
+                ranges.extend(collect(right, primary_key, primary_key_tag)?);
                 Some(ranges)
             }
             _ => None,
         }
     }
 
-    let ranges = collect(filter, primary_key)?;
+    let ranges = collect(filter, primary_key, primary_key_tag)?;
     Some(
         ranges
             .into_iter()
@@ -2596,7 +2638,10 @@ fn serializable_filter_composite_column_ranges(
     equality_columns(filter, &mut equalities);
     let mut result = HashSet::new();
     for range_column in &table.meta.columns {
-        if !matches!(range_column.tag, TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG) {
+        if !matches!(
+            range_column.tag,
+            TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG | TAG_DATE | TAG_TIMESTAMP
+        ) {
             continue;
         }
         let mut columns = table
@@ -2689,7 +2734,10 @@ fn serializable_filter_multi_column_integer_ranges(
             .reduce(|left, right| Filter::And(Box::new(left), Box::new(right)))?;
         let mut dimensions = Vec::new();
         for column in &table.meta.columns {
-            if !matches!(column.tag, TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG) {
+            if !matches!(
+                column.tag,
+                TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG | TAG_DATE | TAG_TIMESTAMP
+            ) {
                 continue;
             }
             let Some(keys) = serializable_filter_integer_ranges(&branch, &column.name, column.tag)
@@ -18708,6 +18756,104 @@ mod tests {
             reader.execute(&root, "COMMIT").unwrap();
             let outcome = writer.execute(&root, "COMMIT");
             assert_eq!(outcome.is_err(), should_abort, "{column}={real}/{double}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_temporal_ranges_track_unindexed_date_and_timestamp_phantoms() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_temporal_range (event_date date, event_ts timestamp, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_temporal_range_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_temporal_range VALUES ('2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', 'origin')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_temporal_range_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        let cases = [
+            (
+                "event_date",
+                "event_date >= '2020-01-02T00:00:00Z' AND event_date < '2020-01-04T00:00:00Z'",
+                "'2020-01-03T00:00:00Z', '2020-01-01T00:00:00Z'",
+                true,
+            ),
+            (
+                "event_date",
+                "event_date >= '2020-01-02T00:00:00Z' AND event_date < '2020-01-04T00:00:00Z'",
+                "'2020-01-04T00:00:00Z', '2020-01-01T00:00:00Z'",
+                false,
+            ),
+            (
+                "event_ts",
+                "event_ts >= '2020-01-02T00:00:00Z' AND event_ts < '2020-01-03T00:00:00Z'",
+                "'2020-01-02T00:00:00Z', '2020-01-02T12:00:00Z'",
+                true,
+            ),
+            (
+                "event_ts",
+                "event_ts >= '2020-01-02T00:00:00Z' AND event_ts < '2020-01-03T00:00:00Z'",
+                "'2020-01-03T00:00:00Z', '2020-01-03T00:00:00Z'",
+                false,
+            ),
+        ];
+        for (column, predicate, values, should_abort) in cases {
+            execute(
+                &root,
+                "UPDATE ssi_heap_temporal_range_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    &format!("SELECT payload FROM ssi_heap_temporal_range WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_heap_temporal_range_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_heap_temporal_range_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!("INSERT INTO ssi_heap_temporal_range VALUES ({values}, 'new')"),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{column}: {values}");
             if should_abort {
                 assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
             }
