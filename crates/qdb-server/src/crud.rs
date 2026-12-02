@@ -2353,6 +2353,23 @@ fn serializable_filter_column_points(filter: &Filter) -> Option<HashSet<Serializ
                 }
                 Some(())
             }
+            Filter::Like {
+                column,
+                pattern: ConcatArg::Literal(Scalar::Text(value)),
+                case_insensitive: false,
+                negated: false,
+            } if !value
+                .chars()
+                .any(|character| matches!(character, '%' | '_' | '\\')) =>
+            {
+                out.insert(vec![
+                    CascadeValueKey::PredicateColumn(
+                        column.rsplit('.').next()?.to_ascii_lowercase(),
+                    ),
+                    CascadeValueKey::Text(value.clone()),
+                ]);
+                Some(())
+            }
             Filter::InList {
                 column,
                 items,
@@ -2420,6 +2437,18 @@ fn serializable_filter_composite_points(filter: &Filter) -> Option<HashSet<Seria
                         .map(|value| vec![(column.clone(), CascadeValueKey::from(value))])
                         .collect(),
                 )
+            }
+            Filter::Like {
+                column,
+                pattern: ConcatArg::Literal(Scalar::Text(value)),
+                case_insensitive: false,
+                negated: false,
+            } if !value
+                .chars()
+                .any(|character| matches!(character, '%' | '_' | '\\')) =>
+            {
+                let column = column.rsplit('.').next()?.to_ascii_lowercase();
+                Some(vec![vec![(column, CascadeValueKey::Text(value.clone()))]])
             }
             Filter::And(left, right) => {
                 let left = collect(left)?;
@@ -18932,7 +18961,12 @@ mod tests {
         )
         .unwrap();
 
-        for (value, should_abort) in [("alice", true), ("bob", false)] {
+        for (predicate, value, should_abort) in [
+            ("name LIKE 'al%'", "alice", true),
+            ("name LIKE 'al%'", "bob", false),
+            ("name LIKE 'alice'", "alice", true),
+            ("name LIKE 'alice'", "bob", false),
+        ] {
             execute(
                 &root,
                 "UPDATE ssi_heap_text_prefix_guard SET active = true WHERE id = 1",
@@ -18949,7 +18983,7 @@ mod tests {
             reader
                 .execute(
                     &root,
-                    "SELECT payload FROM ssi_heap_text_prefix WHERE name LIKE 'al%'",
+                    &format!("SELECT payload FROM ssi_heap_text_prefix WHERE {predicate}"),
                 )
                 .unwrap();
             writer
