@@ -282,6 +282,7 @@ type SerializableRowKey = Vec<CascadeValueKey>;
 type SerializableRowSets = HashMap<OsString, HashSet<SerializableRowKey>>;
 type SerializableRowState = HashMap<SerializableRowKey, Vec<Scalar>>;
 type PredicateIntegerBounds = (String, Option<(i128, bool)>, Option<(i128, bool)>);
+type PredicateTextRangeBounds = (Option<(String, bool)>, Option<(String, bool)>);
 type RealRangeBounds = (Option<(f64, bool)>, Option<(f64, bool)>);
 
 struct SerializableTransaction {
@@ -482,6 +483,27 @@ fn serializable_row_keys_conflict(
                     .is_some_and(|(_, value)| {
                         matches!(value, CascadeValueKey::Text(value) if value.starts_with(prefix))
                     });
+            }
+        }
+        if let CascadeValueKey::PredicateTextRange {
+            column,
+            lower,
+            upper,
+        } = &read_key[0]
+        {
+            if let [CascadeValueKey::PredicateRow(values)] = write_key.as_slice() {
+                let Some(CascadeValueKey::Text(value)) = values
+                    .iter()
+                    .find(|(candidate, _)| candidate == column)
+                    .map(|(_, value)| value)
+                else {
+                    return false;
+                };
+                return lower.as_ref().is_none_or(|(bound, inclusive)| {
+                    value > bound || (*inclusive && value == bound)
+                }) && upper.as_ref().is_none_or(|(bound, inclusive)| {
+                    value < bound || (*inclusive && value == bound)
+                });
             }
         }
         if let CascadeValueKey::UniqueIntegerRange {
@@ -2532,6 +2554,15 @@ fn serializable_filter_column_ranges(
             }
         }
         if matches!(column.tag, TAG_STRING | TAG_SYMBOL | TAG_VARCHAR) {
+            if let Some(ranges) = serializable_filter_text_ranges(filter, &column.name) {
+                for (lower, upper) in ranges {
+                    result.insert(vec![CascadeValueKey::PredicateTextRange {
+                        column: column.name.to_ascii_lowercase(),
+                        lower,
+                        upper,
+                    }]);
+                }
+            }
             if let Some(prefix) = serializable_filter_text_prefix(filter, &column.name) {
                 result.insert(vec![CascadeValueKey::PredicateTextPrefix {
                     column: column.name.to_ascii_lowercase(),
@@ -2541,6 +2572,91 @@ fn serializable_filter_column_ranges(
         }
     }
     (!result.is_empty()).then_some(result)
+}
+
+fn serializable_filter_text_ranges(
+    filter: &Filter,
+    column: &str,
+) -> Option<Vec<PredicateTextRangeBounds>> {
+    type Range = PredicateTextRangeBounds;
+    fn intersect(left: Range, right: Range) -> Option<Range> {
+        let lower = match (left.0, right.0) {
+            (Some(a), Some(b)) if a.0 > b.0 => Some(a),
+            (Some(a), Some(b)) if b.0 > a.0 => Some(b),
+            (Some(a), Some(b)) => Some((a.0, a.1 && b.1)),
+            (Some(bound), None) | (None, Some(bound)) => Some(bound),
+            (None, None) => None,
+        };
+        let upper = match (left.1, right.1) {
+            (Some(a), Some(b)) if a.0 < b.0 => Some(a),
+            (Some(a), Some(b)) if b.0 < a.0 => Some(b),
+            (Some(a), Some(b)) => Some((a.0, a.1 && b.1)),
+            (Some(bound), None) | (None, Some(bound)) => Some(bound),
+            (None, None) => None,
+        };
+        let valid = match (&lower, &upper) {
+            (Some((low, low_inclusive)), Some((high, high_inclusive))) => {
+                low < high || (low == high && *low_inclusive && *high_inclusive)
+            }
+            _ => true,
+        };
+        valid.then_some((lower, upper))
+    }
+    fn collect(filter: &Filter, column: &str) -> Option<Vec<Range>> {
+        let is_column = |candidate: &str| {
+            candidate
+                .rsplit('.')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(column))
+        };
+        match filter {
+            Filter::Compare {
+                column: candidate,
+                op,
+                literal: Scalar::Text(value),
+            } if is_column(candidate) => {
+                let bound = value.clone();
+                let range = match op {
+                    CmpOp::Eq => (Some((bound.clone(), true)), Some((bound, true))),
+                    CmpOp::Gt => (Some((bound, false)), None),
+                    CmpOp::GtEq => (Some((bound, true)), None),
+                    CmpOp::Lt => (None, Some((bound, false))),
+                    CmpOp::LtEq => (None, Some((bound, true))),
+                    CmpOp::NotEq => return None,
+                };
+                Some(vec![range])
+            }
+            Filter::Between {
+                column: candidate,
+                low: Scalar::Text(low),
+                high: Scalar::Text(high),
+                negated: false,
+            } if is_column(candidate) => Some(vec![(
+                Some((low.clone(), true)),
+                Some((high.clone(), true)),
+            )]),
+            Filter::And(left, right) => match (collect(left, column), collect(right, column)) {
+                (Some(left), Some(right)) => Some(
+                    left.iter()
+                        .flat_map(|left| {
+                            right
+                                .iter()
+                                .filter_map(|right| intersect(left.clone(), right.clone()))
+                        })
+                        .collect(),
+                ),
+                (Some(ranges), None) | (None, Some(ranges)) => Some(ranges),
+                (None, None) => None,
+            },
+            Filter::Or(left, right) => {
+                let mut ranges = collect(left, column)?;
+                ranges.extend(collect(right, column)?);
+                Some(ranges)
+            }
+            _ => None,
+        }
+    }
+    collect(filter, column)
 }
 
 fn serializable_filter_text_prefix(filter: &Filter, column: &str) -> Option<String> {
@@ -9822,6 +9938,11 @@ enum CascadeValueKey {
     PredicateTextPrefix {
         column: String,
         prefix: String,
+    },
+    PredicateTextRange {
+        column: String,
+        lower: Option<(String, bool)>,
+        upper: Option<(String, bool)>,
     },
     UniqueIndex(String),
     UniqueIntegerRange {
@@ -18938,7 +19059,7 @@ mod tests {
     }
 
     #[test]
-    fn serializable_text_prefix_tracks_unindexed_like_phantoms() {
+    fn serializable_text_predicates_track_unindexed_phantoms() {
         let root = data_dir();
         execute(
             &root,
@@ -18966,6 +19087,8 @@ mod tests {
             ("name LIKE 'al%'", "bob", false),
             ("name LIKE 'alice'", "alice", true),
             ("name LIKE 'alice'", "bob", false),
+            ("name >= 'm' AND name < 't'", "nora", true),
+            ("name >= 'm' AND name < 't'", "zeta", false),
         ] {
             execute(
                 &root,
