@@ -5,7 +5,9 @@ use qdb_storage::{
     append_fixed_row, create_table, drop_table, open_table, replace_table_rows,
     replace_table_schema, ColumnDefinition, ColumnMeta, Table,
 };
-use qdb_types::{Error, Scalar, TAG_BYTE, TAG_CHAR, TAG_INT, TAG_LONG, TAG_SHORT};
+use qdb_types::{
+    Error, Scalar, TAG_BYTE, TAG_CHAR, TAG_DOUBLE, TAG_FLOAT, TAG_INT, TAG_LONG, TAG_SHORT,
+};
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
@@ -279,6 +281,7 @@ type SerializableRowKey = Vec<CascadeValueKey>;
 type SerializableRowSets = HashMap<OsString, HashSet<SerializableRowKey>>;
 type SerializableRowState = HashMap<SerializableRowKey, Vec<Scalar>>;
 type PredicateIntegerBounds = (String, Option<(i128, bool)>, Option<(i128, bool)>);
+type RealRangeBounds = (Option<(f64, bool)>, Option<(f64, bool)>);
 
 struct SerializableTransaction {
     id: u64,
@@ -448,6 +451,28 @@ fn serializable_row_keys_conflict(
                 });
             }
         }
+        if let CascadeValueKey::PredicateRealRange {
+            column,
+            lower,
+            upper,
+        } = &read_key[0]
+        {
+            if write_key.len() == 2
+                && matches!(write_key.first(), Some(CascadeValueKey::PredicateColumn(name)) if name == column)
+            {
+                let Some(value) = write_key.get(1).and_then(serializable_real_key) else {
+                    return false;
+                };
+                if value.is_nan() {
+                    return true;
+                }
+                return serializable_real_in_range(
+                    value,
+                    lower.map(|(bound, inclusive)| (f64::from_bits(bound), inclusive)),
+                    upper.map(|(bound, inclusive)| (f64::from_bits(bound), inclusive)),
+                );
+            }
+        }
         if let CascadeValueKey::UniqueIntegerRange {
             index_name,
             prefix,
@@ -532,6 +557,27 @@ fn serializable_integer_in_range(
     value: i128,
     lower: Option<(i128, bool)>,
     upper: Option<(i128, bool)>,
+) -> bool {
+    lower.is_none_or(|(bound, inclusive)| value > bound || (inclusive && value == bound))
+        && upper.is_none_or(|(bound, inclusive)| value < bound || (inclusive && value == bound))
+}
+
+fn serializable_real_key(value: &CascadeValueKey) -> Option<f64> {
+    match value {
+        CascadeValueKey::Byte(value) => Some(f64::from(*value)),
+        CascadeValueKey::Short(value) => Some(f64::from(*value)),
+        CascadeValueKey::Int(value) => Some(f64::from(*value)),
+        CascadeValueKey::Long(value) => Some(*value as f64),
+        CascadeValueKey::Float(value) => Some(f64::from(f32::from_bits(*value))),
+        CascadeValueKey::Double(value) => Some(f64::from_bits(*value)),
+        _ => None,
+    }
+}
+
+fn serializable_real_in_range(
+    value: f64,
+    lower: Option<(f64, bool)>,
+    upper: Option<(f64, bool)>,
 ) -> bool {
     lower.is_none_or(|(bound, inclusive)| value > bound || (inclusive && value == bound))
         && upper.is_none_or(|(bound, inclusive)| value < bound || (inclusive && value == bound))
@@ -2381,21 +2427,141 @@ fn serializable_filter_column_ranges(
 ) -> Option<HashSet<SerializableRowKey>> {
     let mut result = HashSet::new();
     for column in &table.meta.columns {
-        let Some(ranges) = serializable_filter_integer_ranges(filter, &column.name, column.tag)
-        else {
-            continue;
-        };
-        for key in ranges.into_iter().flatten() {
-            if let CascadeValueKey::IntegerRange { lower, upper } = key {
-                result.insert(vec![CascadeValueKey::PredicateIntegerRange {
-                    column: column.name.to_ascii_lowercase(),
-                    lower,
-                    upper,
-                }]);
+        if let Some(ranges) = serializable_filter_integer_ranges(filter, &column.name, column.tag) {
+            for key in ranges.into_iter().flatten() {
+                if let CascadeValueKey::IntegerRange { lower, upper } = key {
+                    result.insert(vec![CascadeValueKey::PredicateIntegerRange {
+                        column: column.name.to_ascii_lowercase(),
+                        lower,
+                        upper,
+                    }]);
+                }
+            }
+        }
+        if matches!(column.tag, TAG_FLOAT | TAG_DOUBLE) {
+            if let Some(ranges) = serializable_filter_real_ranges(filter, &column.name, column.tag)
+            {
+                for (lower, upper) in ranges {
+                    result.insert(vec![CascadeValueKey::PredicateRealRange {
+                        column: column.name.to_ascii_lowercase(),
+                        lower: lower.map(|(value, inclusive)| (value.to_bits(), inclusive)),
+                        upper: upper.map(|(value, inclusive)| (value.to_bits(), inclusive)),
+                    }]);
+                }
             }
         }
     }
     (!result.is_empty()).then_some(result)
+}
+
+fn serializable_filter_real_ranges(
+    filter: &Filter,
+    column: &str,
+    tag: i32,
+) -> Option<Vec<RealRangeBounds>> {
+    if !matches!(tag, TAG_FLOAT | TAG_DOUBLE) {
+        return None;
+    }
+    fn number(value: &Scalar, tag: i32) -> Option<f64> {
+        let value = match value {
+            Scalar::Byte(value) => f64::from(*value),
+            Scalar::Short(value) => f64::from(*value),
+            Scalar::Int(value) => f64::from(*value),
+            Scalar::Long(value) => *value as f64,
+            Scalar::Float(value) => f64::from(*value),
+            Scalar::Double(value) => *value,
+            _ => return None,
+        };
+        let value = if tag == TAG_FLOAT {
+            f64::from(value as f32)
+        } else {
+            value
+        };
+        value.is_finite().then_some(value)
+    }
+    fn intersect(left: RealRangeBounds, right: RealRangeBounds) -> Option<RealRangeBounds> {
+        let lower = match (left.0, right.0) {
+            (Some(a), Some(b)) if a.0 > b.0 => Some(a),
+            (Some(a), Some(b)) if b.0 > a.0 => Some(b),
+            (Some(a), Some(b)) => Some((a.0, a.1 && b.1)),
+            (Some(bound), None) | (None, Some(bound)) => Some(bound),
+            (None, None) => None,
+        };
+        let upper = match (left.1, right.1) {
+            (Some(a), Some(b)) if a.0 < b.0 => Some(a),
+            (Some(a), Some(b)) if b.0 < a.0 => Some(b),
+            (Some(a), Some(b)) => Some((a.0, a.1 && b.1)),
+            (Some(bound), None) | (None, Some(bound)) => Some(bound),
+            (None, None) => None,
+        };
+        match (lower, upper) {
+            (Some((low, low_inclusive)), Some((high, high_inclusive)))
+                if low > high || (low == high && !(low_inclusive && high_inclusive)) =>
+            {
+                None
+            }
+            _ => Some((lower, upper)),
+        }
+    }
+    fn collect(filter: &Filter, column: &str, tag: i32) -> Option<Vec<RealRangeBounds>> {
+        match filter {
+            Filter::Compare {
+                column: filter_column,
+                op,
+                literal,
+            } if filter_column
+                .rsplit('.')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(column)) =>
+            {
+                let bound = number(literal, tag)?;
+                let range = match op {
+                    CmpOp::Eq => (Some((bound, true)), Some((bound, true))),
+                    CmpOp::Gt => (Some((bound, false)), None),
+                    CmpOp::GtEq => (Some((bound, true)), None),
+                    CmpOp::Lt => (None, Some((bound, false))),
+                    CmpOp::LtEq => (None, Some((bound, true))),
+                    CmpOp::NotEq => return None,
+                };
+                Some(vec![range])
+            }
+            Filter::Between {
+                column: filter_column,
+                low,
+                high,
+                negated: false,
+            } if filter_column
+                .rsplit('.')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(column)) =>
+            {
+                Some(vec![(
+                    Some((number(low, tag)?, true)),
+                    Some((number(high, tag)?, true)),
+                )])
+            }
+            Filter::And(left, right) => {
+                match (collect(left, column, tag), collect(right, column, tag)) {
+                    (Some(left), Some(right)) => Some(
+                        left.iter()
+                            .flat_map(|left| {
+                                right.iter().filter_map(|right| intersect(*left, *right))
+                            })
+                            .collect(),
+                    ),
+                    (Some(ranges), None) | (None, Some(ranges)) => Some(ranges),
+                    (None, None) => None,
+                }
+            }
+            Filter::Or(left, right) => {
+                let mut ranges = collect(left, column, tag)?;
+                ranges.extend(collect(right, column, tag)?);
+                Some(ranges)
+            }
+            _ => None,
+        }
+    }
+    collect(filter, column, tag)
 }
 
 fn serializable_filter_composite_column_ranges(
@@ -9527,6 +9693,11 @@ enum CascadeValueKey {
         column: String,
         lower: Option<(i128, bool)>,
         upper: Option<(i128, bool)>,
+    },
+    PredicateRealRange {
+        column: String,
+        lower: Option<(u64, bool)>,
+        upper: Option<(u64, bool)>,
     },
     UniqueIndex(String),
     UniqueIntegerRange {
@@ -18454,6 +18625,89 @@ mod tests {
             reader.execute(&root, "COMMIT").unwrap();
             let outcome = deleter.execute(&root, "COMMIT");
             assert_eq!(outcome.is_err(), should_abort, "deleted a={a}, b={b}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_real_ranges_track_unindexed_float_phantoms() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_real_range (score_real float, score_double double, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_real_range_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_real_range VALUES (0.0, 0.0, 'origin')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_real_range_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (column, real, double, should_abort) in [
+            ("score_real", 2.0, 100.0, true),
+            ("score_real", 3.0, 100.0, false),
+            ("score_real", 1.5, 100.0, true),
+            ("score_real", 2.5, 100.0, false),
+            ("score_double", 100.0, 2.0, true),
+            ("score_double", 100.0, 3.0, false),
+        ] {
+            execute(
+                &root,
+                "UPDATE ssi_heap_real_range_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    &format!(
+                        "SELECT payload FROM ssi_heap_real_range WHERE {column} >= 1.5 AND {column} < 2.5"
+                    ),
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_heap_real_range_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_heap_real_range_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!(
+                        "INSERT INTO ssi_heap_real_range VALUES ({real:.1}, {double:.1}, 'new')"
+                    ),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{column}={real}/{double}");
             if should_abort {
                 assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
             }
