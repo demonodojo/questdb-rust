@@ -2,7 +2,10 @@ use crate::column::{read_column, read_symbol_map};
 use crate::meta::{parse_meta, ColumnMeta, TableMeta};
 use crate::txn::{parse_txn, PartitionRecord, TxnHeader};
 use qdb_platform::{FileSystem, StdFs};
-use qdb_types::{civil_from_unix_days, Error, Scalar, PARTITION_BY_DAY, PARTITION_BY_NONE};
+use qdb_types::{
+    partition_by_name, partition_dir_name, Error, Scalar, PARTITION_BY_DAY, PARTITION_BY_HOUR,
+    PARTITION_BY_MONTH, PARTITION_BY_NONE, PARTITION_BY_WEEK, PARTITION_BY_YEAR,
+};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -123,16 +126,24 @@ fn partition_slices(meta: &TableMeta, txn: &TxnHeader) -> Result<Vec<PartitionSl
                 .map_err(|_| Error::new("_txn: transient row count does not fit usize"))?,
         }]);
     }
-    if meta.partition_by != PARTITION_BY_DAY {
+    if !matches!(
+        meta.partition_by,
+        PARTITION_BY_DAY
+            | PARTITION_BY_MONTH
+            | PARTITION_BY_YEAR
+            | PARTITION_BY_HOUR
+            | PARTITION_BY_WEEK
+    ) {
         return Err(Error::new(format!(
-            "unsupported partition by {}",
-            meta.partition_by
+            "unsupported partition by {} ({})",
+            meta.partition_by,
+            partition_by_name(meta.partition_by)
         )));
     }
     if txn.partitions.is_empty() {
         if txn.fixed_row_count != 0 || txn.transient_row_count != 0 {
             return Err(Error::new(
-                "_txn: DAY table has rows but no partition records",
+                "_txn: partitioned table has rows but no partition records",
             ));
         }
         return Ok(Vec::new());
@@ -158,7 +169,7 @@ fn partition_slices(meta: &TableMeta, txn: &TxnHeader) -> Result<Vec<PartitionSl
             )));
         }
         slices.push(PartitionSlice {
-            dir: day_partition_dir(partition)?,
+            dir: partition_dir(meta, partition)?,
             rows: usize::try_from(rows)
                 .map_err(|_| Error::new("_txn: partition row count does not fit usize"))?,
         });
@@ -172,16 +183,19 @@ fn partition_slices(meta: &TableMeta, txn: &TxnHeader) -> Result<Vec<PartitionSl
     Ok(slices)
 }
 
-fn day_partition_dir(partition: &PartitionRecord) -> Result<String, Error> {
-    const MICROS_PER_DAY: i64 = 86_400 * 1_000_000;
-    let days = partition.timestamp.div_euclid(MICROS_PER_DAY);
-    let (year, month, day) = civil_from_unix_days(days);
-    let mut name = format!("{year:04}-{month:02}-{day:02}");
+fn partition_dir(meta: &TableMeta, partition: &PartitionRecord) -> Result<String, Error> {
+    let mut dir = partition_dir_name(meta.partition_by, partition.timestamp).ok_or_else(|| {
+        Error::new(format!(
+            "_txn: partition timestamp {} is outside the {} calendar",
+            partition.timestamp,
+            partition_by_name(meta.partition_by)
+        ))
+    })?;
     if partition.name_txn > -1 {
-        name.push('.');
-        name.push_str(&partition.name_txn.to_string());
+        dir.push('.');
+        dir.push_str(&partition.name_txn.to_string());
     }
-    Ok(name)
+    Ok(dir)
 }
 
 fn needs_aux(column: &ColumnMeta) -> bool {

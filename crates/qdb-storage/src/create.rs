@@ -1,7 +1,13 @@
-//! Creation of empty, non-WAL `PARTITION BY NONE` QuestDB 10.1.0 tables.
+//! Creation of empty, non-WAL QuestDB 10.1.0 tables.
+//!
+//! Supports `PARTITION BY NONE`, `HOUR`, `DAY`, `WEEK`, `MONTH` and `YEAR`. A partitioned
+//! table starts with no partition directory or partition record, matching QuestDB.
 
 use fs4::fs_std::FileExt;
-use qdb_types::{Error, PARTITION_BY_NONE};
+use qdb_types::{
+    Error, PARTITION_BY_DAY, PARTITION_BY_HOUR, PARTITION_BY_MONTH, PARTITION_BY_NONE,
+    PARTITION_BY_WEEK, PARTITION_BY_YEAR,
+};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -9,9 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const META_SIZE: usize = 4096;
 const TXN_SIZE: usize = 4096;
-const TXN_RECORD_SIZE: usize = 136;
+const TXN_RECORD_BASE: usize = 136;
+const PARTITION_RECORD_SIZE: usize = 32;
 const TXN_BASE_A: usize = 64;
-const TXN_BASE_B: usize = TXN_BASE_A + TXN_RECORD_SIZE;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnDefinition {
@@ -30,6 +36,21 @@ pub fn create_table(
     table_name: &str,
     columns: &[ColumnDefinition],
 ) -> Result<(), Error> {
+    create_table_with_layout(data_dir, table_name, columns, -1, PARTITION_BY_NONE)
+}
+
+/// Creates an empty, non-WAL table with an optional designated timestamp.
+///
+/// A designated timestamp column makes the table time-ordered and is reflected
+/// in `_meta`. Partitioned tables start without partitions; unpartitioned tables
+/// with a designated timestamp keep a zero-row placeholder partition record.
+pub fn create_table_with_layout(
+    data_dir: &Path,
+    table_name: &str,
+    columns: &[ColumnDefinition],
+    timestamp_index: i32,
+    partition_by: i32,
+) -> Result<(), Error> {
     validate_name(table_name, "table")?;
     validate_columns(columns)?;
     let db_dir = data_dir.join("db");
@@ -40,6 +61,34 @@ pub fn create_table(
     if destination.exists() {
         return Err(Error::new(format!("table `{table_name}` already exists")));
     }
+    if partition_by != PARTITION_BY_NONE && timestamp_index < 0 {
+        return Err(Error::new(
+            "partitioning is possible only on tables with designated timestamps",
+        ));
+    }
+    if !matches!(
+        partition_by,
+        PARTITION_BY_NONE
+            | PARTITION_BY_DAY
+            | PARTITION_BY_MONTH
+            | PARTITION_BY_YEAR
+            | PARTITION_BY_HOUR
+            | PARTITION_BY_WEEK
+    ) {
+        return Err(Error::new(format!(
+            "unsupported PARTITION BY unit {partition_by}"
+        )));
+    }
+    if timestamp_index != -1 {
+        let index = usize::try_from(timestamp_index)
+            .map_err(|_| Error::new("invalid designated timestamp index"))?;
+        let Some(column) = columns.get(index) else {
+            return Err(Error::new("designated timestamp column does not exist"));
+        };
+        if column.type_tag != qdb_types::TAG_TIMESTAMP {
+            return Err(Error::new("designated timestamp column must be TIMESTAMP"));
+        }
+    }
     let table_id = next_table_id(&db_dir)?;
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -48,14 +97,20 @@ pub fn create_table(
     let temporary = db_dir.join(format!(".qdb-rust-create-{}-{nonce}", std::process::id()));
     fs::create_dir(&temporary)
         .map_err(|error| Error::new(format!("cannot stage table directory: {error}")))?;
-    let result = write_table_files(&temporary, table_name, table_id, columns)
-        .and_then(|()| sync_directory(&temporary))
-        .and_then(|()| {
-            fs::rename(&temporary, &destination).map_err(|error| {
-                Error::new(format!("cannot publish table `{table_name}`: {error}"))
-            })
-        })
-        .and_then(|()| sync_directory(&db_dir));
+    let result = write_table_files(
+        &temporary,
+        table_name,
+        table_id,
+        columns,
+        timestamp_index,
+        partition_by,
+    )
+    .and_then(|()| sync_directory(&temporary))
+    .and_then(|()| {
+        fs::rename(&temporary, &destination)
+            .map_err(|error| Error::new(format!("cannot publish table `{table_name}`: {error}")))
+    })
+    .and_then(|()| sync_directory(&db_dir));
     if result.is_err() {
         let _ = fs::remove_dir_all(&temporary);
     }
@@ -101,6 +156,7 @@ fn validate_columns(columns: &[ColumnDefinition]) -> Result<(), Error> {
                 | qdb_types::TAG_FLOAT
                 | qdb_types::TAG_DOUBLE
                 | qdb_types::TAG_STRING
+                | qdb_types::TAG_LONG256
                 | qdb_types::TAG_VARCHAR
         ) {
             return Err(Error::new(format!(
@@ -146,9 +202,15 @@ fn write_table_files(
     table_name: &str,
     table_id: i32,
     columns: &[ColumnDefinition],
+    timestamp_index: i32,
+    partition_by: i32,
 ) -> Result<(), Error> {
-    write_synced(&dir.join("_meta"), &metadata(table_id, columns))?;
-    write_synced(&dir.join("_txn"), &transaction(0))?;
+    write_synced(
+        &dir.join("_meta"),
+        &metadata(table_id, columns, timestamp_index, partition_by),
+    )?;
+    let placeholder_partition = timestamp_index >= 0 && partition_by == PARTITION_BY_NONE;
+    write_synced(&dir.join("_txn"), &transaction(0, placeholder_partition))?;
     write_synced(&dir.join("_cv"), &vec![0; META_SIZE])?;
     write_synced(&dir.join("_todo_"), &[0; 40])?;
     let mut name = Vec::with_capacity(table_name.len() * 2 + 6);
@@ -159,25 +221,32 @@ fn write_table_files(
     }
     name.push(0); // QuestDB terminates the UTF-16 table name with one zero byte.
     write_synced(&dir.join("_name"), &name)?;
-    let partition = dir.join("default");
-    fs::create_dir(&partition)
-        .map_err(|error| Error::new(format!("cannot create default partition: {error}")))?;
-    for column in columns {
-        write_synced(&partition.join(format!("{}.d", column.name)), &[])?;
-        if column.type_tag == qdb_types::TAG_STRING {
-            write_synced(&partition.join(format!("{}.i", column.name)), &[0; 8])?;
-        } else if column.type_tag == qdb_types::TAG_VARCHAR {
-            write_synced(&partition.join(format!("{}.i", column.name)), &[])?;
+    if partition_by == PARTITION_BY_NONE {
+        let partition = dir.join("default");
+        fs::create_dir(&partition)
+            .map_err(|error| Error::new(format!("cannot create default partition: {error}")))?;
+        for column in columns {
+            write_synced(&partition.join(format!("{}.d", column.name)), &[])?;
+            if column.type_tag == qdb_types::TAG_STRING {
+                write_synced(&partition.join(format!("{}.i", column.name)), &[0; 8])?;
+            } else if column.type_tag == qdb_types::TAG_VARCHAR {
+                write_synced(&partition.join(format!("{}.i", column.name)), &[])?;
+            }
         }
     }
     Ok(())
 }
 
-fn metadata(table_id: i32, columns: &[ColumnDefinition]) -> Vec<u8> {
+fn metadata(
+    table_id: i32,
+    columns: &[ColumnDefinition],
+    timestamp_index: i32,
+    partition_by: i32,
+) -> Vec<u8> {
     let mut bytes = vec![0; META_SIZE];
     put_i32(&mut bytes, 0, columns.len() as i32);
-    put_i32(&mut bytes, 4, PARTITION_BY_NONE);
-    put_i32(&mut bytes, 8, -1); // No designated timestamp column.
+    put_i32(&mut bytes, 4, partition_by);
+    put_i32(&mut bytes, 8, timestamp_index);
     put_i32(&mut bytes, 12, qdb_types::METADATA_VERSION_10_1_0);
     put_i32(&mut bytes, 16, table_id);
     put_i32(&mut bytes, 20, 500_000); // QuestDB 10.1.0 default max uncommitted rows.
@@ -206,22 +275,29 @@ fn metadata(table_id: i32, columns: &[ColumnDefinition]) -> Vec<u8> {
     bytes
 }
 
-fn transaction(symbol_columns: usize) -> Vec<u8> {
+fn transaction(symbol_columns: usize, designated_timestamp: bool) -> Vec<u8> {
     let mut bytes = vec![0; TXN_SIZE];
     let symbols_size = (symbol_columns * 8) as i32;
+    let partitions_size = if designated_timestamp {
+        PARTITION_RECORD_SIZE as i32
+    } else {
+        0
+    };
+    let record_size = TXN_RECORD_BASE + symbol_columns * 8 + partitions_size as usize;
+    let base_b = TXN_BASE_A + record_size;
     put_i64(&mut bytes, 0, 0); // Active version A.
     put_i32(&mut bytes, 8, TXN_BASE_A as i32);
     put_i32(&mut bytes, 12, symbols_size);
-    put_i32(&mut bytes, 16, 0); // No partitions for PARTITION BY NONE.
-    put_i32(&mut bytes, 32, TXN_BASE_B as i32);
+    put_i32(&mut bytes, 16, partitions_size);
+    put_i32(&mut bytes, 32, base_b as i32);
     put_i32(&mut bytes, 36, symbols_size);
-    put_i32(&mut bytes, 40, 0);
-    write_txn_record(&mut bytes, TXN_BASE_A, symbol_columns);
-    write_txn_record(&mut bytes, TXN_BASE_B, symbol_columns);
+    put_i32(&mut bytes, 40, partitions_size);
+    write_txn_record(&mut bytes, TXN_BASE_A, symbol_columns, partitions_size);
+    write_txn_record(&mut bytes, base_b, symbol_columns, partitions_size);
     bytes
 }
 
-fn write_txn_record(bytes: &mut [u8], base: usize, symbol_columns: usize) {
+fn write_txn_record(bytes: &mut [u8], base: usize, symbol_columns: usize, partitions_size: i32) {
     put_i64(bytes, base, 0);
     put_i64(bytes, base + 8, 0);
     put_i64(bytes, base + 16, 0);
@@ -235,7 +311,7 @@ fn write_txn_record(bytes: &mut [u8], base: usize, symbol_columns: usize) {
         put_i32(bytes, base + 132 + index * 8, 0);
         put_i32(bytes, base + 136 + index * 8, 0);
     }
-    put_i32(bytes, base + 132 + symbol_columns * 8, 0); // Partition table size.
+    put_i32(bytes, base + 132 + symbol_columns * 8, partitions_size); // Partition table size.
     put_i64(bytes, base + 72, 0); // Sequence txn.
     let checksum = [i64::MAX, i64::MIN, 0_i64, 0, 0, 0]
         .into_iter()
@@ -251,6 +327,13 @@ fn write_txn_record(bytes: &mut [u8], base: usize, symbol_columns: usize) {
     put_i32(bytes, base + 88, 0); // Lag row count.
     put_i64(bytes, base + 92, i64::MAX);
     put_i64(bytes, base + 100, i64::MIN);
+    if partitions_size > 0 {
+        let at = base + 136 + symbol_columns * 8;
+        put_i64(bytes, at, 0); // Empty default partition timestamp.
+        put_i64(bytes, at + 8, 0); // Zero stored rows.
+        put_i64(bytes, at + 16, -1); // No name transaction.
+        put_i64(bytes, at + 24, 0); // Partition version.
+    }
 }
 
 fn put_i32(bytes: &mut [u8], offset: usize, value: i32) {
@@ -356,6 +439,156 @@ mod tests {
             written.columns[2],
             vec![qdb_types::Scalar::Timestamp(1_700_000_000_000_000)]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn creates_and_appends_day_partitioned_timestamps() {
+        let root = test_root();
+        let columns = vec![
+            ColumnDefinition {
+                name: "id".into(),
+                type_tag: qdb_types::TAG_INT,
+            },
+            ColumnDefinition {
+                name: "ts".into(),
+                type_tag: qdb_types::TAG_TIMESTAMP,
+            },
+        ];
+        create_table_with_layout(&root, "ticks", &columns, 1, PARTITION_BY_DAY).unwrap();
+        let empty = open_table(&root, "ticks").unwrap();
+        assert_eq!(empty.meta.partition_by, PARTITION_BY_DAY);
+        assert!(empty.txn.partitions.is_empty());
+        assert_eq!(empty.row_count(), 0);
+
+        let first_day = 1_577_934_245_000_000; // 2020-01-02T03:04:05Z
+        append_fixed_row(
+            &root,
+            "ticks",
+            &[
+                qdb_types::Scalar::Int(1),
+                qdb_types::Scalar::Timestamp(first_day),
+            ],
+        )
+        .unwrap();
+        append_fixed_row(
+            &root,
+            "ticks",
+            &[
+                qdb_types::Scalar::Int(2),
+                qdb_types::Scalar::Timestamp(first_day + 1_000_000),
+            ],
+        )
+        .unwrap();
+        let second_day = 1_577_923_200_000_000 + 86_400_000_000; // 2020-01-03T00:00:00Z
+        append_fixed_row(
+            &root,
+            "ticks",
+            &[
+                qdb_types::Scalar::Int(3),
+                qdb_types::Scalar::Timestamp(second_day),
+            ],
+        )
+        .unwrap();
+
+        let table = open_table(&root, "ticks").unwrap();
+        assert_eq!(table.txn.partitions.len(), 2);
+        assert_eq!(table.txn.fixed_row_count, 2);
+        assert_eq!(table.txn.transient_row_count, 1);
+        assert_eq!(table.row_count(), 3);
+        assert_eq!(
+            table.columns[0],
+            vec![
+                qdb_types::Scalar::Int(1),
+                qdb_types::Scalar::Int(2),
+                qdb_types::Scalar::Int(3)
+            ]
+        );
+        assert!(root.join("db/ticks/2020-01-02/ts.d").is_file());
+        assert!(root.join("db/ticks/2020-01-03/ts.d").is_file());
+
+        let out_of_order = append_fixed_row(
+            &root,
+            "ticks",
+            &[
+                qdb_types::Scalar::Int(4),
+                qdb_types::Scalar::Timestamp(first_day),
+            ],
+        );
+        assert!(out_of_order.is_err());
+        assert_eq!(open_table(&root, "ticks").unwrap().row_count(), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn creates_and_appends_long256_columns() {
+        let root = test_root();
+        let columns = vec![ColumnDefinition {
+            name: "hash".into(),
+            type_tag: qdb_types::TAG_LONG256,
+        }];
+        create_table(&root, "hashes", &columns).unwrap();
+        let words = [0x0102_0304_0506_0708_i64, -2, 3, i64::MAX];
+        append_fixed_row(&root, "hashes", &[qdb_types::Scalar::Long256(words)]).unwrap();
+        append_fixed_row(&root, "hashes", &[qdb_types::Scalar::Null]).unwrap();
+        let table = open_table(&root, "hashes").unwrap();
+        assert_eq!(table.row_count(), 2);
+        assert_eq!(
+            table.columns[0],
+            vec![qdb_types::Scalar::Long256(words), qdb_types::Scalar::Null]
+        );
+        let data = fs::read(root.join("db/hashes/default/hash.d")).unwrap();
+        assert!(data.len() >= 64);
+        assert_eq!(
+            &data[32..64],
+            &[i64::MIN; 4]
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn creates_and_appends_iso_week_partitions_across_year_boundary() {
+        let root = test_root();
+        let columns = vec![
+            ColumnDefinition {
+                name: "id".into(),
+                type_tag: qdb_types::TAG_INT,
+            },
+            ColumnDefinition {
+                name: "ts".into(),
+                type_tag: qdb_types::TAG_TIMESTAMP,
+            },
+        ];
+        create_table_with_layout(&root, "weekly", &columns, 1, PARTITION_BY_WEEK).unwrap();
+        let dec_31_2020 = 1_609_372_800_000_000; // Thursday, ISO week 2020-W53.
+        let jan_4_2021 = 1_609_718_400_000_000; // Monday, ISO week 2021-W01.
+        for (id, timestamp) in [
+            (1, dec_31_2020),
+            (2, dec_31_2020 + 86_400_000_000),
+            (3, jan_4_2021),
+        ] {
+            append_fixed_row(
+                &root,
+                "weekly",
+                &[
+                    qdb_types::Scalar::Int(id),
+                    qdb_types::Scalar::Timestamp(timestamp),
+                ],
+            )
+            .unwrap();
+        }
+
+        let table = open_table(&root, "weekly").unwrap();
+        assert_eq!(table.meta.partition_by, PARTITION_BY_WEEK);
+        assert_eq!(table.txn.partitions.len(), 2);
+        assert_eq!(table.txn.fixed_row_count, 2);
+        assert_eq!(table.txn.transient_row_count, 1);
+        assert_eq!(table.row_count(), 3);
+        assert!(root.join("db/weekly/2020-W53/ts.d").is_file());
+        assert!(root.join("db/weekly/2021-W01/ts.d").is_file());
         fs::remove_dir_all(root).unwrap();
     }
 }

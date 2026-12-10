@@ -2,7 +2,8 @@
 
 use crate::bytes::{i32_at, utf16_str_at};
 use qdb_types::{
-    type_name, type_tag, Error, METADATA_VERSION_10_1_0, PARTITION_BY_DAY, PARTITION_BY_NONE,
+    type_name, type_tag, Error, METADATA_VERSION_10_1_0, PARTITION_BY_DAY, PARTITION_BY_HOUR,
+    PARTITION_BY_MONTH, PARTITION_BY_NONE, PARTITION_BY_WEEK, PARTITION_BY_YEAR,
 };
 
 const META_OFFSET_COUNT: usize = 0;
@@ -44,9 +45,17 @@ pub fn parse_meta(bytes: &[u8]) -> Result<TableMeta, Error> {
     }
     let column_count = column_count as usize;
     let partition_by = i32_at(bytes, META_OFFSET_PARTITION_BY, "_meta partition by")?;
-    if partition_by != PARTITION_BY_NONE && partition_by != PARTITION_BY_DAY {
+    if !matches!(
+        partition_by,
+        PARTITION_BY_NONE
+            | PARTITION_BY_DAY
+            | PARTITION_BY_MONTH
+            | PARTITION_BY_YEAR
+            | PARTITION_BY_HOUR
+            | PARTITION_BY_WEEK
+    ) {
         return Err(Error::new(format!(
-            "unsupported partition by {partition_by}; this reader opens NONE ({PARTITION_BY_NONE}) and DAY ({PARTITION_BY_DAY})"
+            "unsupported partition by {partition_by}; this reader opens NONE, DAY, MONTH, YEAR, HOUR and WEEK"
         )));
     }
     let timestamp_index = i32_at(bytes, META_OFFSET_TIMESTAMP_INDEX, "_meta timestamp index")?;
@@ -168,6 +177,7 @@ fn supported_tag(tag: i32) -> bool {
             | qdb_types::TAG_DOUBLE
             | qdb_types::TAG_STRING
             | qdb_types::TAG_SYMBOL
+            | qdb_types::TAG_LONG256
             | qdb_types::TAG_VARCHAR
     )
 }

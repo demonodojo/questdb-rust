@@ -208,6 +208,7 @@ fn scalar_json(value: &Scalar) -> String {
         Scalar::Date(value) => json_string(&Scalar::Date(*value).to_string()),
         Scalar::Timestamp(value) => json_string(&Scalar::Timestamp(*value).to_string()),
         Scalar::Text(value) => json_string(value),
+        Scalar::Long256(words) => json_string(&qdb_types::format_long256(*words)),
     }
 }
 

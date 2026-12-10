@@ -63,6 +63,17 @@ pub fn read_column(
                 })
             })
         }
+        qdb_types::TAG_LONG256 => read_fixed(data, rows, 32, &meta.name, |b, at| {
+            let mut words = [0_i64; 4];
+            for (index, word) in words.iter_mut().enumerate() {
+                *word = i64_at(b, at + index * 8, "long256")?;
+            }
+            Ok(if words == [LONG_NULL; 4] {
+                Scalar::Null
+            } else {
+                Scalar::Long256(words)
+            })
+        }),
         qdb_types::TAG_LONG => read_i64_column(data, rows, &meta.name, Scalar::Long),
         qdb_types::TAG_DATE => read_i64_column(data, rows, &meta.name, Scalar::Date),
         qdb_types::TAG_TIMESTAMP => read_i64_column(data, rows, &meta.name, Scalar::Timestamp),

@@ -1,18 +1,19 @@
-//! First durable append slice for native, non-WAL `PARTITION BY NONE` tables.
+//! Durable append support for native, non-WAL QuestDB tables.
 //!
-//! This deliberately accepts only native, non-WAL `PARTITION BY NONE` tables. It can append
-//! fixed-width, STRING, VARCHAR, and SYMBOL values, including new SYMBOL map entries and their
-//! bitmap postings. Column and map bytes are synced before publishing a new `_txn` record in
-//! the inactive slot. A durable intent blocks Rust reads and writes after an interrupted,
-//! unpublished append; it does not repair partially changed QuestDB files for direct access by
-//! QuestDB itself. It does not implement QuestDB's writer lock, WAL, other indexes, or partitions.
+//! Appends fixed-width, STRING, VARCHAR, and SYMBOL values, including new SYMBOL map entries
+//! and bitmap postings, to NONE and ordered timestamp-partitioned tables. Column and map bytes
+//! are synced before publishing a new `_txn` record in the inactive slot. A durable intent
+//! blocks Rust reads and writes after an interrupted, unpublished append; it does not repair
+//! partially changed QuestDB files for direct access by QuestDB itself. WAL and other indexes
+//! remain unsupported.
 
 use crate::meta::ColumnMeta;
 use crate::table::locate_table;
+use crate::txn::PartitionRecord;
 use crate::{create_table, open_table, ColumnDefinition, Table};
 use fs4::fs_std::FileExt;
 use qdb_platform::StdFs;
-use qdb_types::{Error, Scalar, PARTITION_BY_NONE};
+use qdb_types::{partition_dir_name, partition_start, Error, Scalar, PARTITION_BY_NONE};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -349,8 +350,6 @@ fn append_fixed_row_with_hook(
     check_append_state(&table_dir, table.txn.txn)?;
     let table = open_table(data_dir, table_name)?;
     validate_table(&table, values)?;
-    let row = usize::try_from(table.txn.transient_row_count)
-        .map_err(|_| Error::new("_txn: transient row count does not fit usize"))?;
     let timestamp = if table.meta.timestamp_index >= 0 {
         let timestamp_index = usize::try_from(table.meta.timestamp_index)
             .map_err(|_| Error::new("invalid designated timestamp column"))?;
@@ -360,13 +359,20 @@ fn append_fixed_row_with_hook(
         };
         if timestamp < table.txn.max_timestamp {
             return Err(Error::new(
-                "cannot insert rows out of order to non-partitioned table",
+                if table.meta.partition_by == PARTITION_BY_NONE {
+                    "cannot insert rows out of order to non-partitioned table"
+                } else {
+                    "cannot insert rows out of order into an earlier partition; O3 is not implemented"
+                },
             ));
         }
         Some(timestamp)
     } else {
         None
     };
+    let (partition_dir, row, partitions, fixed_row_count, mut transient_row_count) =
+        plan_partition(&table, timestamp)?;
+    ensure_partition_dir(&table_dir, &partition_dir, &table.meta.columns)?;
 
     let encoded = table
         .meta
@@ -408,23 +414,140 @@ fn append_fixed_row_with_hook(
     }
     // Data reaches stable storage before the transaction record makes the new row visible.
     for ((column, value), bytes) in table.meta.columns.iter().zip(values).zip(&encoded) {
-        append_column_file(&table_dir, column, row, value, bytes)?;
+        append_column_file(&table_dir, &partition_dir, column, row, value, bytes)?;
     }
     after_stage(AppendStage::Columns)?;
 
-    let txn_path = table_dir.join("_txn");
-    let txn_bytes = fs::read(&txn_path)
-        .map_err(|error| Error::new(format!("cannot read {}: {error}", txn_path.display())))?;
-    publish_txn(
-        &txn_path,
-        &txn_bytes,
-        &table,
-        timestamp.unwrap_or(table.txn.max_timestamp),
-        &symbol_counts,
-    )?;
+    if table.meta.partition_by == PARTITION_BY_NONE {
+        let txn_path = table_dir.join("_txn");
+        let txn_bytes = fs::read(&txn_path)
+            .map_err(|error| Error::new(format!("cannot read {}: {error}", txn_path.display())))?;
+        publish_txn(
+            &txn_path,
+            &txn_bytes,
+            &table,
+            timestamp.unwrap_or(table.txn.max_timestamp),
+            &symbol_counts,
+        )?;
+    } else {
+        transient_row_count = transient_row_count
+            .checked_add(1)
+            .ok_or_else(|| Error::new("_txn transient row count overflow"))?;
+        publish_partitioned_txn(
+            &table_dir,
+            &table,
+            timestamp.ok_or_else(|| Error::new("partitioned append requires a timestamp"))?,
+            fixed_row_count,
+            transient_row_count,
+            &partitions,
+            &symbol_counts,
+        )?;
+    }
     after_stage(AppendStage::Transaction)?;
     remove_append_intent(&table_dir)?;
     Ok(())
+}
+
+/// Chooses the partition directory and partition-local row index for the next row.
+///
+/// Out-of-order rows are rejected upstream. A row that starts a new partition closes the
+/// previous partition (its transient count becomes its stored count) and starts an empty one.
+fn plan_partition(
+    table: &Table,
+    timestamp: Option<i64>,
+) -> Result<(String, usize, Vec<PartitionRecord>, i64, i64), Error> {
+    let mut partitions = table.txn.partitions.clone();
+    let mut fixed_row_count = table.txn.fixed_row_count;
+    let mut transient_row_count = table.txn.transient_row_count;
+    if table.meta.partition_by == PARTITION_BY_NONE {
+        let row = usize::try_from(transient_row_count)
+            .map_err(|_| Error::new("_txn: transient row count does not fit usize"))?;
+        return Ok((
+            "default".to_string(),
+            row,
+            partitions,
+            fixed_row_count,
+            transient_row_count,
+        ));
+    }
+    let timestamp = timestamp
+        .ok_or_else(|| Error::new("partitioned append requires a designated timestamp"))?;
+    let start = partition_start(table.meta.partition_by, timestamp)
+        .ok_or_else(|| Error::new("designated timestamp is outside the partition calendar"))?;
+    let dir = partition_dir_name(table.meta.partition_by, timestamp)
+        .ok_or_else(|| Error::new("designated timestamp is outside the partition calendar"))?;
+    match partitions.last() {
+        None => {
+            partitions.push(PartitionRecord {
+                timestamp: start,
+                stored_row_count: 0,
+                name_txn: -1,
+            });
+            Ok((dir, 0, partitions, fixed_row_count, transient_row_count))
+        }
+        Some(last) if last.timestamp == start => {
+            let row = usize::try_from(transient_row_count)
+                .map_err(|_| Error::new("_txn: transient row count does not fit usize"))?;
+            Ok((dir, row, partitions, fixed_row_count, transient_row_count))
+        }
+        Some(last) if start > last.timestamp => {
+            let stored = u64::try_from(transient_row_count)
+                .map_err(|_| Error::new("_txn: negative transient row count"))?;
+            partitions
+                .last_mut()
+                .ok_or_else(|| Error::new("_txn: partition list disappeared"))?
+                .stored_row_count = stored;
+            fixed_row_count = fixed_row_count
+                .checked_add(transient_row_count)
+                .ok_or_else(|| Error::new("_txn fixed row count overflow"))?;
+            transient_row_count = 0;
+            partitions.push(PartitionRecord {
+                timestamp: start,
+                stored_row_count: 0,
+                name_txn: -1,
+            });
+            Ok((dir, 0, partitions, fixed_row_count, transient_row_count))
+        }
+        Some(_) => Err(Error::new(
+            "cannot insert rows out of order into an earlier partition; O3 is not implemented",
+        )),
+    }
+}
+
+/// Creates a new partition directory with empty column files, matching `TableUtils`.
+fn ensure_partition_dir(
+    table_dir: &Path,
+    partition_dir: &str,
+    columns: &[ColumnMeta],
+) -> Result<(), Error> {
+    let dir = table_dir.join(partition_dir);
+    if dir.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir(&dir)
+        .map_err(|error| Error::new(format!("cannot create partition {partition_dir}: {error}")))?;
+    for column in columns {
+        write_synced(&dir.join(format!("{}.d", column.name)), &[])?;
+        if column.tag == qdb_types::TAG_STRING {
+            write_synced(&dir.join(format!("{}.i", column.name)), &[0; 8])?;
+        } else if column.tag == qdb_types::TAG_VARCHAR {
+            write_synced(&dir.join(format!("{}.i", column.name)), &[])?;
+        }
+    }
+    sync_directory(&dir)?;
+    sync_directory(table_dir)
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|error| Error::new(format!("cannot create {}: {error}", path.display())))?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| Error::new(format!("cannot persist {}: {error}", path.display())))
 }
 
 fn create_append_intent(table_dir: &Path, version: i64) -> Result<(), Error> {
@@ -482,24 +605,48 @@ fn sync_directory(path: &Path) -> Result<(), Error> {
 }
 
 fn validate_table(table: &Table, values: &[Scalar]) -> Result<(), Error> {
-    let valid_partition_layout = if table.meta.timestamp_index >= 0 {
-        matches!(
-            table.txn.partitions.as_slice(),
-            [partition] if partition.timestamp == 0
-                && partition.stored_row_count == 0
-                && partition.name_txn == -1
-        )
+    if table.meta.wal_enabled {
+        return Err(Error::new("append currently requires a non-WAL table"));
+    }
+    if table.meta.partition_by == PARTITION_BY_NONE {
+        let valid_partition_layout = if table.meta.timestamp_index >= 0 {
+            matches!(
+                table.txn.partitions.as_slice(),
+                [partition] if partition.timestamp == 0
+                    && partition.stored_row_count == 0
+                    && partition.name_txn == -1
+            )
+        } else {
+            table.txn.partitions.is_empty()
+        };
+        if table.txn.fixed_row_count != 0 || !valid_partition_layout {
+            return Err(Error::new(
+                "append currently requires a supported empty partition layout on a PARTITION BY NONE table",
+            ));
+        }
     } else {
-        table.txn.partitions.is_empty()
-    };
-    if table.meta.partition_by != PARTITION_BY_NONE
-        || table.meta.wal_enabled
-        || table.txn.fixed_row_count != 0
-        || !valid_partition_layout
-    {
-        return Err(Error::new(
-            "append currently requires a non-WAL PARTITION BY NONE table with a supported empty partition layout",
-        ));
+        if table.meta.timestamp_index < 0 {
+            return Err(Error::new(
+                "partitioned append requires a designated timestamp",
+            ));
+        }
+        if table.txn.fixed_row_count < 0 || table.txn.transient_row_count < 0 {
+            return Err(Error::new(
+                "_txn: negative row count on a partitioned table",
+            ));
+        }
+        let mut previous = None;
+        for partition in &table.txn.partitions {
+            if partition.name_txn != -1 {
+                return Err(Error::new(
+                    "append does not support renamed partition directories",
+                ));
+            }
+            if previous.is_some_and(|timestamp| partition.timestamp <= timestamp) {
+                return Err(Error::new("_txn: partition timestamps are not sorted"));
+            }
+            previous = Some(partition.timestamp);
+        }
     }
     if values.len() != table.meta.columns.len() {
         return Err(Error::new(format!(
@@ -521,6 +668,7 @@ fn validate_table(table: &Table, values: &[Scalar]) -> Result<(), Error> {
                 | qdb_types::TAG_TIMESTAMP
                 | qdb_types::TAG_SYMBOL
                 | qdb_types::TAG_STRING
+                | qdb_types::TAG_LONG256
                 | qdb_types::TAG_VARCHAR
                 | qdb_types::TAG_FLOAT
                 | qdb_types::TAG_DOUBLE
@@ -537,6 +685,7 @@ fn validate_table(table: &Table, values: &[Scalar]) -> Result<(), Error> {
 
 fn append_column_file(
     table_dir: &Path,
+    partition_dir: &str,
     column: &ColumnMeta,
     row: usize,
     value: &Scalar,
@@ -545,12 +694,14 @@ fn append_column_file(
     if column.name.contains(['/', '\\']) || column.name == "." || column.name == ".." {
         return Err(Error::new("invalid column name in metadata"));
     }
-    let path = table_dir.join("default").join(format!("{}.d", column.name));
+    let path = table_dir
+        .join(partition_dir)
+        .join(format!("{}.d", column.name));
     if column.tag == qdb_types::TAG_STRING {
-        return append_string_column(table_dir, column, row, bytes, &path);
+        return append_string_column(table_dir, partition_dir, column, row, bytes, &path);
     }
     if column.tag == qdb_types::TAG_VARCHAR {
-        return append_varchar_column(table_dir, column, row, value, &path);
+        return append_varchar_column(table_dir, partition_dir, column, row, value, &path);
     }
     let offset = row
         .checked_mul(bytes.len())
@@ -585,6 +736,7 @@ fn append_column_file(
 
 fn append_varchar_column(
     table_dir: &Path,
+    partition_dir: &str,
     column: &ColumnMeta,
     row: usize,
     value: &Scalar,
@@ -598,7 +750,9 @@ fn append_varchar_column(
     const MAX_LENGTH: usize = 1 << 28;
     const MAX_DATA_OFFSET: usize = 1 << 48;
 
-    let index_path = table_dir.join("default").join(format!("{}.i", column.name));
+    let index_path = table_dir
+        .join(partition_dir)
+        .join(format!("{}.i", column.name));
     let mut index = OpenOptions::new()
         .read(true)
         .write(true)
@@ -705,12 +859,15 @@ fn append_varchar_column(
 
 fn append_string_column(
     table_dir: &Path,
+    partition_dir: &str,
     column: &ColumnMeta,
     row: usize,
     bytes: &[u8],
     data_path: &Path,
 ) -> Result<(), Error> {
-    let index_path = table_dir.join("default").join(format!("{}.i", column.name));
+    let index_path = table_dir
+        .join(partition_dir)
+        .join(format!("{}.i", column.name));
     let mut index = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1340,6 +1497,121 @@ fn publish_txn(
         .map_err(|error| Error::new(format!("cannot publish {}: {error}", path.display())))
 }
 
+/// Publishes a partitioned-table append by atomically replacing `_txn`.
+///
+/// The new file holds both A/B records back to back. It is synced under a temporary
+/// name before the rename, so an interrupted append keeps the previous transaction.
+fn publish_partitioned_txn(
+    table_dir: &Path,
+    table: &Table,
+    timestamp: i64,
+    fixed_row_count: i64,
+    transient_row_count: i64,
+    partitions: &[PartitionRecord],
+    symbol_counts: &[i32],
+) -> Result<(), Error> {
+    let version = table
+        .txn
+        .txn
+        .checked_add(1)
+        .ok_or_else(|| Error::new("_txn transaction number overflow"))?;
+    let empty = table.txn.fixed_row_count == 0 && table.txn.transient_row_count == 0;
+    let min_timestamp = if empty {
+        timestamp
+    } else {
+        table.txn.min_timestamp
+    };
+    let bytes = encode_txn(
+        version,
+        transient_row_count,
+        fixed_row_count,
+        min_timestamp,
+        timestamp,
+        symbol_counts,
+        partitions,
+    );
+    let temporary = table_dir.join(".qdb-rust-txn.tmp");
+    write_synced(&temporary, &bytes)?;
+    fs::rename(&temporary, table_dir.join("_txn"))
+        .map_err(|error| Error::new(format!("cannot publish _txn: {error}")))?;
+    sync_directory(table_dir)
+}
+
+/// Encodes a complete `_txn` file whose A and B records carry the same committed state.
+fn encode_txn(
+    version: i64,
+    transient_row_count: i64,
+    fixed_row_count: i64,
+    min_timestamp: i64,
+    max_timestamp: i64,
+    symbol_counts: &[i32],
+    partitions: &[PartitionRecord],
+) -> Vec<u8> {
+    let symbol_size = symbol_counts.len() * 8;
+    let partition_size = partitions.len() * 32;
+    let record_size = TX_RECORD_FIXED_SIZE + symbol_size + partition_size;
+    let mut bytes = vec![0; (64 + 2 * record_size).max(4096)];
+    let record_a = 64;
+    let record_b = record_a + record_size;
+    bytes[0..8].copy_from_slice(&version.to_le_bytes());
+    bytes[8..12].copy_from_slice(&(record_a as i32).to_le_bytes());
+    bytes[12..16].copy_from_slice(&(symbol_size as i32).to_le_bytes());
+    bytes[16..20].copy_from_slice(&(partition_size as i32).to_le_bytes());
+    bytes[32..36].copy_from_slice(&(record_b as i32).to_le_bytes());
+    bytes[36..40].copy_from_slice(&(symbol_size as i32).to_le_bytes());
+    bytes[40..44].copy_from_slice(&(partition_size as i32).to_le_bytes());
+    for base in [record_a, record_b] {
+        put_i64(&mut bytes, base, version);
+        put_i64(&mut bytes, base + 8, transient_row_count);
+        put_i64(&mut bytes, base + 16, fixed_row_count);
+        put_i64(&mut bytes, base + 24, min_timestamp);
+        put_i64(&mut bytes, base + 32, max_timestamp);
+        put_i64(&mut bytes, base + 72, 0); // Sequence txn.
+        let checksum = [min_timestamp, max_timestamp, 0_i64, 0, 0, 0]
+            .into_iter()
+            .fold(0_i64, |value, item| {
+                value.wrapping_mul(31).wrapping_add(item)
+            });
+        put_i32(
+            &mut bytes,
+            base + 80,
+            (checksum ^ ((checksum as u64 >> 32) as i64)) as i32,
+        );
+        put_i64(&mut bytes, base + 92, i64::MAX);
+        put_i64(&mut bytes, base + 100, i64::MIN);
+        put_i32(
+            &mut bytes,
+            base + TX_OFFSET_MAP_WRITER_COUNT,
+            symbol_counts.len() as i32,
+        );
+        for (index, count) in symbol_counts.iter().copied().enumerate() {
+            put_i32(
+                &mut bytes,
+                base + TX_OFFSET_MAP_WRITER_COUNT + 4 + index * 8,
+                count,
+            );
+        }
+        let partition_size_at = base + TX_OFFSET_MAP_WRITER_COUNT + 4 + symbol_size;
+        put_i32(&mut bytes, partition_size_at, partition_size as i32);
+        for (index, partition) in partitions.iter().enumerate() {
+            let at = partition_size_at + 4 + index * 32;
+            put_i64(&mut bytes, at, partition.timestamp);
+            put_i64(&mut bytes, at + 8, partition.stored_row_count as i64);
+            put_i64(&mut bytes, at + 16, partition.name_txn);
+            put_i64(&mut bytes, at + 24, 0);
+        }
+    }
+    bytes
+}
+
+fn put_i32(bytes: &mut [u8], offset: usize, value: i32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_i64(bytes: &mut [u8], offset: usize, value: i64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
 fn encode_fixed_value(
     table: &Table,
     column: &ColumnMeta,
@@ -1383,6 +1655,17 @@ fn encode_fixed_value(
         }
         (TAG_STRING, Scalar::Text(value)) => encode_string(value)?,
         (TAG_STRING, Scalar::Null) => (-1_i32).to_le_bytes().to_vec(),
+        (TAG_LONG256, Scalar::Long256(words)) => {
+            let mut bytes = Vec::with_capacity(32);
+            for word in words {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes
+        }
+        (TAG_LONG256, Scalar::Null) => [LONG_NULL; 4]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect(),
         (TAG_VARCHAR, Scalar::Text(_) | Scalar::Null) => Vec::new(),
         (TAG_DATE, Scalar::Date(value)) => value.to_le_bytes().to_vec(),
         (TAG_TIMESTAMP, Scalar::Timestamp(value)) => value.to_le_bytes().to_vec(),

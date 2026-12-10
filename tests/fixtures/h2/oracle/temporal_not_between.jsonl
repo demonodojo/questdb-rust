@@ -1,0 +1,1 @@
+{"query":"SELECT id FROM days WHERE ts NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-03T00:00:00Z' ORDER BY ts","columns":[{"name":"id","type":"LONG"}],"timestamp":-1,"dataset":[[null]],"count":1}

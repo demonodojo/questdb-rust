@@ -7,25 +7,26 @@ use crate::parse::{
     CurrentUserExpr, DateAddExpr, DateDiffExpr, DateTruncExpr, DayExpr, DayOfWeekExpr,
     DayOfWeekSundayFirstExpr, DaysInMonthExpr, DegreesExpr, EqExpr, EquiJoin, ExpExpr, ExtractExpr,
     Filter, FilterOperand, FloorExpr, FormatTypeExpr, FromBase64Expr, GenerateSeries,
-    GeoDistanceExpr, GeoWithinExpr, GlobExpr, GreatestExpr, GroupedSelect, GroupedSelectItem,
-    HourExpr, IlikeExpr, InListExpr, IsEndOfMonthExpr, IsLeapYearExpr, JsonExtractExpr, LeastExpr,
-    LengthExpr, LikeExpr, LnExpr, LogExpr, LowerExpr, MakeGeohashExpr, Md5Expr, MicrosExpr,
-    MidExpr, MillisExpr, MinuteExpr, MonthExpr, NanosExpr, NegExpr, NestedTextCase, NetmaskExpr,
-    NotExpr, NullIfExpr, PadExpr, PgAgeExpr, PgGetExprExpr, PgGetPartKeyDefExpr, PgGetUserByIdExpr,
-    PgIsInRecoveryExpr, PgTableIsVisibleExpr, PiExpr, PowerExpr, Proj, ProjectionList, Query,
-    QuoteIdentExpr, RadiansExpr, RegexpReplaceExpr, ReplaceExpr, RoundDownExpr, RoundExpr,
-    RoundHalfEvenExpr, RoundUpExpr, SecondExpr, SelectList, SeriesStep, SessionUserExpr, Sha1Expr,
-    Sha256Expr, SideExpr, SignExpr, SinExpr, SizePrettyExpr, SparkParams, SplitPartExpr,
-    SpreadBpsExpr, SpreadExpr, SqrtExpr, StartsWithExpr, StrPosExpr, SubstrExpr, SwitchExpr,
-    TanExpr, TimestampCeilExpr, TimestampFloorExpr, TimestampSequenceExpr, ToCharExpr, ToDateExpr,
+    GeoDistanceExpr, GeoWithinExpr, GlobExpr, GreatestExpr, GroupByExpr, GroupedSelect,
+    GroupedSelectItem, HavingExpr, HavingOperand, HourExpr, IlikeExpr, InListExpr,
+    IsEndOfMonthExpr, IsLeapYearExpr, JsonExtractExpr, LeastExpr, LengthExpr, LikeExpr, LnExpr,
+    LogExpr, LowerExpr, MakeGeohashExpr, Md5Expr, MicrosExpr, MidExpr, MillisExpr, MinuteExpr,
+    MonthExpr, NanosExpr, NegExpr, NestedTextCase, NetmaskExpr, NotExpr, NullIfExpr, PadExpr,
+    PgAgeExpr, PgGetExprExpr, PgGetPartKeyDefExpr, PgGetUserByIdExpr, PgIsInRecoveryExpr,
+    PgTableIsVisibleExpr, PiExpr, PowerExpr, Proj, ProjectionList, Query, QuoteIdentExpr,
+    RadiansExpr, RegexpReplaceExpr, ReplaceExpr, RoundDownExpr, RoundExpr, RoundHalfEvenExpr,
+    RoundUpExpr, SecondExpr, SelectList, SeriesStep, SessionUserExpr, Sha1Expr, Sha256Expr,
+    SideExpr, SignExpr, SinExpr, SizePrettyExpr, SparkParams, SplitPartExpr, SpreadBpsExpr,
+    SpreadExpr, SqrtExpr, StartsWithExpr, StrPosExpr, SubstrExpr, SwitchExpr, TanExpr,
+    TimestampCeilExpr, TimestampFloorExpr, TimestampSequenceExpr, ToCharExpr, ToDateExpr,
     ToPgDateExpr, ToStrExpr, ToTimestampExpr, ToTimezoneExpr, ToUtcExpr, ToUuidExpr, TrimEnd,
     TrimExpr, TypeofExpr, UpperExpr, VersionExpr, WeekOfYearExpr, WithinBoxExpr, WithinRadiusExpr,
     WmidExpr, YearExpr,
 };
 use qdb_storage::{open_table, ColumnMeta, Table, TableMeta, TxnHeader};
 use qdb_types::{
-    format_f64, format_timestamp_micros, Error, Scalar, PARTITION_BY_NONE, TAG_DOUBLE, TAG_LONG,
-    TAG_TIMESTAMP,
+    format_date_millis, format_f32, format_f64, format_timestamp_micros, Error, Scalar,
+    PARTITION_BY_NONE, TAG_DOUBLE, TAG_LONG, TAG_TIMESTAMP,
 };
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -60,9 +61,1017 @@ impl ExpansionPositionMap {
     }
 }
 
+/// Detects a top-level `FROM (SELECT ...) alias` and rewrites the outer query
+/// to read from the alias. Returns the rewritten outer SQL, the inner SQL and
+/// the alias.
+fn split_derived_table(sql: &str) -> Result<Option<(String, String, String)>, Error> {
+    let lower = sql.to_ascii_lowercase();
+    let Some(from) = top_level_sql_keyword(&lower, b"from") else {
+        return Ok(None);
+    };
+    let mut open = from + b"from".len();
+    while sql
+        .as_bytes()
+        .get(open)
+        .is_some_and(|byte| byte.is_ascii_whitespace())
+    {
+        open += 1;
+    }
+    if sql.as_bytes().get(open) != Some(&b'(') {
+        return Ok(None);
+    }
+    let mut inner_start = open + 1;
+    while sql
+        .as_bytes()
+        .get(inner_start)
+        .is_some_and(|byte| byte.is_ascii_whitespace())
+    {
+        inner_start += 1;
+    }
+    if !lower[inner_start..].starts_with("select") {
+        return Ok(None);
+    }
+    let Some(close) = matching_sql_paren(sql, open) else {
+        return Err(Error::new("unterminated derived table"));
+    };
+    let inner_sql = sql[open + 1..close].to_string();
+    let mut at = close + 1;
+    while sql
+        .as_bytes()
+        .get(at)
+        .is_some_and(|byte| byte.is_ascii_whitespace())
+    {
+        at += 1;
+    }
+    let mut alias_at = at;
+    if lower[alias_at..].starts_with("as")
+        && sql
+            .as_bytes()
+            .get(alias_at + 2)
+            .is_none_or(|byte| byte.is_ascii_whitespace())
+    {
+        alias_at += 2;
+        while sql
+            .as_bytes()
+            .get(alias_at)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            alias_at += 1;
+        }
+    }
+    let alias_start = alias_at;
+    while sql
+        .as_bytes()
+        .get(alias_at)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    {
+        alias_at += 1;
+    }
+    let candidate = sql[alias_start..alias_at].to_ascii_lowercase();
+    let is_clause = [
+        "where", "group", "order", "limit", "join", "inner", "left", "right", "full", "cross", "on",
+    ]
+    .iter()
+    .any(|keyword| candidate == *keyword);
+    let (alias, rest_start) = if alias_at > alias_start && !is_clause {
+        (candidate, alias_at)
+    } else {
+        ("subquery".to_string(), at)
+    };
+    // Keep the alias as an explicit table alias so `x.id` references are
+    // stripped by the normal alias handling before column resolution.
+    let outer = format!(
+        "{}FROM {alias} AS {alias}{}",
+        &sql[..from],
+        &sql[rest_start..]
+    );
+    Ok(Some((outer, inner_sql, alias)))
+}
+
+fn materialized_table(result: QueryResult, name: &str) -> Table {
+    let mut columns = vec![Vec::with_capacity(result.rows.len()); result.columns.len()];
+    for row in result.rows {
+        for (index, value) in row.into_iter().enumerate() {
+            if let Some(column) = columns.get_mut(index) {
+                column.push(value);
+            }
+        }
+    }
+    let meta_columns = result
+        .columns
+        .iter()
+        .zip(&result.column_types)
+        .map(|(name, tag)| ColumnMeta {
+            name: name.clone(),
+            raw_type: *tag,
+            tag: *tag,
+            symbol_index: None,
+        })
+        .collect::<Vec<_>>();
+    let rows = columns.first().map(Vec::len).unwrap_or(0);
+    Table {
+        name: name.to_string(),
+        meta: TableMeta {
+            column_count: meta_columns.len(),
+            partition_by: PARTITION_BY_NONE,
+            timestamp_index: -1,
+            version: qdb_types::METADATA_VERSION_10_1_0,
+            table_id: 0,
+            wal_enabled: false,
+            columns: meta_columns,
+        },
+        txn: TxnHeader {
+            txn: 0,
+            transient_row_count: i64::try_from(rows).unwrap_or(i64::MAX),
+            fixed_row_count: 0,
+            min_timestamp: i64::MIN,
+            max_timestamp: i64::MIN,
+            symbol_counts: Vec::new(),
+            partitions: Vec::new(),
+        },
+        columns,
+        symbol_maps: Vec::new(),
+    }
+}
+
 pub fn execute(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
-    if let Some((expanded, label_override, position_map)) = expand_symbol_cursor(data_dir, sql)? {
-        let mut result = match execute(data_dir, &expanded) {
+    execute_with_cursor_options(data_dir, sql, false)
+}
+
+/// Evaluates a correlated `IN (subquery)` / `EXISTS (subquery)` predicate for
+/// one outer row: pushes the outer row, substitutes its literals into the
+/// subquery text, and runs the (now uncorrelated) subquery.
+fn correlated_subquery_matches(
+    data_dir: &Path,
+    table: &Table,
+    row: usize,
+    alias: Option<&str>,
+    subquery: &str,
+    numeric_in: bool,
+) -> Result<QueryResult, Error> {
+    let outer = CorrelatedRow {
+        table_name: table.name.clone(),
+        alias: alias.map(str::to_string),
+        table: std::rc::Rc::new(table.clone()),
+        row,
+    };
+    with_correlated_row(outer, || {
+        let substituted = substitute_correlated(subquery);
+        execute_with_cursor_options(data_dir, &substituted, numeric_in)
+    })
+}
+
+fn word_at(bytes: &[u8], pos: usize, word: &str) -> bool {
+    let end = pos + word.len();
+    bytes
+        .get(pos..end)
+        .is_some_and(|token| token.eq_ignore_ascii_case(word.as_bytes()))
+        && bytes
+            .get(end)
+            .is_none_or(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')))
+        && (pos == 0
+            || !(bytes[pos - 1].is_ascii_alphanumeric() || matches!(bytes[pos - 1], b'_' | b'$')))
+}
+
+fn skip_ascii_space(bytes: &[u8], mut pos: usize) -> usize {
+    while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        pos += 1;
+    }
+    pos
+}
+
+/// Execution context visible while a query runs: the data directory (for
+/// subquery evaluation from `row_matches`), the cursor-expansion mode, and
+/// the alias of the query's FROM table (for correlated references).
+#[derive(Clone)]
+struct ExecContext {
+    data_dir: std::path::PathBuf,
+    numeric_in: bool,
+    alias: Option<String>,
+}
+
+thread_local! {
+    static EXEC_CONTEXT: RefCell<Option<ExecContext>> = const { RefCell::new(None) };
+}
+
+/// One outer row visible to a correlated subquery: its table (for qualified
+/// lookups), the alias the outer query uses for it, and the row index.
+#[derive(Clone)]
+struct CorrelatedRow {
+    table_name: String,
+    alias: Option<String>,
+    table: std::rc::Rc<Table>,
+    row: usize,
+}
+
+fn current_exec_context() -> Option<ExecContext> {
+    EXEC_CONTEXT.with(|ctx| ctx.borrow().clone())
+}
+
+fn with_exec_context<F: FnOnce() -> Result<QueryResult, Error>>(
+    data_dir: &Path,
+    numeric_in: bool,
+    alias: Option<&str>,
+    body: F,
+) -> Result<QueryResult, Error> {
+    let previous = EXEC_CONTEXT.with(|ctx| {
+        let mut slot = ctx.borrow_mut();
+        let previous = slot.take();
+        *slot = Some(ExecContext {
+            data_dir: data_dir.to_path_buf(),
+            numeric_in,
+            alias: alias.map(str::to_string),
+        });
+        previous
+    });
+    let result = body();
+    EXEC_CONTEXT.with(|ctx| {
+        *ctx.borrow_mut() = previous;
+    });
+    result
+}
+
+thread_local! {
+    /// Correlated outer rows for the subquery currently being evaluated.
+    /// Stacked so a subquery nested inside another correlated subquery sees
+    /// the innermost outer row first.
+    static CORRELATED_ROWS: RefCell<Vec<CorrelatedRow>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Renders a scalar as a SQL literal that parses back to the same value, for
+/// substituting an outer-row reference inside a correlated subquery.
+fn scalar_sql_literal(value: &Scalar) -> String {
+    match value {
+        Scalar::Null => "NULL".to_string(),
+        Scalar::Boolean(true) => "true".to_string(),
+        Scalar::Boolean(false) => "false".to_string(),
+        Scalar::Byte(v) => format!("{v}"),
+        Scalar::Short(v) => format!("{v}"),
+        Scalar::Int(v) => format!("{v}"),
+        Scalar::Long(v) => format!("{v}"),
+        Scalar::Float(v) => format_f32(*v),
+        Scalar::Double(v) => format_f64(*v),
+        Scalar::Char(0) => "''".to_string(),
+        Scalar::Char(v) => match char::from_u32(u32::from(*v)) {
+            Some(c) => format!("'{}'", c.to_string().replace('\'', "''")),
+            None => "NULL".to_string(),
+        },
+        Scalar::Text(text) => format!("'{}'", text.replace('\'', "''")),
+        Scalar::Date(v) => format!("'{}'", format_date_millis(*v)),
+        Scalar::Timestamp(v) => format!("'{}'", format_timestamp_micros(*v)),
+        Scalar::Long256(words) => {
+            format!("'{}'", qdb_types::format_long256(*words))
+        }
+    }
+}
+
+/// The literal to substitute for `qualifier.column` when it names the outer
+/// row, or `None` when the reference belongs to the subquery itself.
+fn correlated_outer_literal(qualifier: &str, column: &str) -> Option<String> {
+    let borrowed = CORRELATED_ROWS.with(|rows| rows.borrow().clone());
+    {
+        let rows = &borrowed;
+        for outer in rows.iter().rev() {
+            let matches = qualifier.eq_ignore_ascii_case(&outer.table_name)
+                || outer
+                    .alias
+                    .as_ref()
+                    .is_some_and(|alias| alias.eq_ignore_ascii_case(qualifier));
+            if matches {
+                if let Some(index) = outer.table.column_index(column) {
+                    return outer.table.columns[index]
+                        .get(outer.row)
+                        .map(scalar_sql_literal);
+                }
+                return None;
+            }
+        }
+        None
+    }
+}
+
+/// Finds references to outer rows (`outer.col`) in `sql` outside string
+/// literals. Returns `(start, end, qualifier, column)` spans.
+fn correlated_references(sql: &str) -> Vec<(usize, usize, String, String)> {
+    let bytes = sql.as_bytes();
+    let mut found = Vec::new();
+    let mut in_string = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\'' {
+            if in_string && bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+                continue;
+            }
+            in_string = !in_string;
+            index += 1;
+            continue;
+        }
+        if in_string {
+            index += 1;
+            continue;
+        }
+        if !(byte.is_ascii_alphabetic() || byte == b'_') {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+        {
+            index += 1;
+        }
+        if bytes.get(index) != Some(&b'.') {
+            continue;
+        }
+        let qualifier = &sql[start..index];
+        let column_start = index + 1;
+        let mut column_end = column_start;
+        while column_end < bytes.len()
+            && (bytes[column_end].is_ascii_alphanumeric() || bytes[column_end] == b'_')
+        {
+            column_end += 1;
+        }
+        if column_end == column_start {
+            continue;
+        }
+        let column = &sql[column_start..column_end];
+        if correlated_outer_literal(qualifier, column).is_some() {
+            found.push((start, column_end, qualifier.to_string(), column.to_string()));
+        }
+        index = column_end;
+    }
+    found
+}
+
+/// Replaces every outer-row reference in `sql` with the current outer row's
+/// literal, leaving inner references untouched.
+fn substitute_correlated(sql: &str) -> String {
+    let local_qualifiers = subquery_from_qualifiers(sql);
+    let references = correlated_references(sql);
+    if references.is_empty() {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut copied = 0;
+    for (start, end, qualifier, column) in references {
+        if local_qualifiers
+            .iter()
+            .any(|local| local.eq_ignore_ascii_case(&qualifier))
+        {
+            continue;
+        }
+        out.push_str(&sql[copied..start]);
+        match correlated_outer_literal(&qualifier, &column) {
+            Some(literal) => out.push_str(&literal),
+            None => out.push_str(&sql[start..end]),
+        }
+        copied = end;
+    }
+    out.push_str(&sql[copied..]);
+    out
+}
+
+/// Pushes an outer row for the duration of `body`, so correlated references
+/// inside a subquery resolve against it.
+fn with_correlated_row<F: FnOnce() -> Result<QueryResult, Error>>(
+    outer: CorrelatedRow,
+    body: F,
+) -> Result<QueryResult, Error> {
+    CORRELATED_ROWS.with(|rows| rows.borrow_mut().push(outer));
+    let result = body();
+    CORRELATED_ROWS.with(|rows| {
+        rows.borrow_mut().pop();
+    });
+    result
+}
+
+fn normalize_distinct_on_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if let Some(dot) = trimmed.rfind('.') {
+        let prefix = &trimmed[..dot];
+        let suffix = &trimmed[dot + 1..];
+        if !prefix.is_empty()
+            && !suffix.is_empty()
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            && suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return suffix.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Rewrites `SELECT DISTINCT ON (keys) rest` into `SELECT keys, rest`,
+/// returning the number of leading key columns so the caller can deduplicate
+/// and then project them away.
+fn distinct_on_rewrite(sql: &str) -> Option<(usize, String)> {
+    let bytes = sql.as_bytes();
+    let mut i = skip_ascii_space(bytes, 0);
+    if !word_at(bytes, i, "select") {
+        return None;
+    }
+    i = skip_ascii_space(bytes, i + "select".len());
+    if !word_at(bytes, i, "distinct") {
+        return None;
+    }
+    i = skip_ascii_space(bytes, i + "distinct".len());
+    if !word_at(bytes, i, "on") {
+        return None;
+    }
+    i = skip_ascii_space(bytes, i + "on".len());
+    if bytes.get(i) != Some(&b'(') {
+        return None;
+    }
+    let open = i;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut j = open;
+    while j < bytes.len() {
+        let byte = bytes[j];
+        if in_string {
+            if byte == b'\'' {
+                in_string = false;
+            }
+            j += 1;
+            continue;
+        }
+        match byte {
+            b'\'' => in_string = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    if j >= bytes.len() || bytes.get(j) != Some(&b')') {
+        return None;
+    }
+    let close = j;
+    let keys = std::str::from_utf8(&bytes[open + 1..close]).ok()?.trim();
+    if keys.is_empty() {
+        return None;
+    }
+    let key_parts = split_top_level_commas(keys);
+    let key_count = key_parts.len();
+    let rewritten_keys = key_parts
+        .iter()
+        .map(|key| normalize_distinct_on_key(key.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let remainder = std::str::from_utf8(&bytes[close + 1..]).ok()?.trim_start();
+    let rewritten = format!("SELECT {}, {}", rewritten_keys, remainder);
+    Some((key_count, rewritten))
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if in_string {
+            if byte == b'\'' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'\'' => in_string = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(&input[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < input.len() {
+        parts.push(&input[start..]);
+    }
+    parts
+}
+
+/// Removes a leading `DISTINCT` from the select list. The caller deduplicates
+/// the projected rows. `DISTINCT ON (...)` is left for the parser to reject.
+fn strip_select_distinct(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let select = skip_ascii_space(bytes, 0);
+    if !word_at(bytes, select, "select") {
+        return None;
+    }
+    let distinct = skip_ascii_space(bytes, select + "select".len());
+    if !word_at(bytes, distinct, "distinct") {
+        return None;
+    }
+    let after = skip_ascii_space(bytes, distinct + "distinct".len());
+    if word_at(bytes, after, "on") {
+        return None;
+    }
+    Some(format!(
+        "{}{}",
+        &sql[..distinct],
+        &sql[distinct + "distinct".len()..]
+    ))
+}
+
+fn split_union(sql: &str) -> Option<(String, String, bool)> {
+    let bytes = sql.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\'' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\'' => {
+                in_string = true;
+                index += 1;
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && word_at(bytes, index, "union") {
+            let after = skip_ascii_space(bytes, index + "union".len());
+            let all = word_at(bytes, after, "all");
+            let right_start = if all {
+                skip_ascii_space(bytes, after + "all".len())
+            } else {
+                after
+            };
+            if right_start >= bytes.len() {
+                return None;
+            }
+            return Some((
+                sql[..index].trim().to_string(),
+                sql[right_start..].trim().to_string(),
+                all,
+            ));
+        }
+        index += 1;
+    }
+    None
+}
+
+fn matching_paren(sql: &str, open: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    for index in open..bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\'' {
+                if bytes.get(index + 1) == Some(&b'\'') {
+                    continue;
+                }
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'\'' => in_string = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_keyword<'a>(text: &'a str, keyword: &str) -> Vec<&'a str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\'' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\'' => in_string = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && word_at(bytes, index, keyword) {
+            parts.push(text[start..index].trim());
+            index += keyword.len();
+            start = index;
+            continue;
+        }
+        index += 1;
+    }
+    parts.push(text[start..].trim());
+    parts
+}
+
+fn qualified_ident(text: &str) -> Option<(&str, &str)> {
+    let (qualifier, column) = text.trim().split_once('.')?;
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    (valid(qualifier) && valid(column)).then_some((qualifier, column))
+}
+
+/// Rewrites `EXISTS (SELECT ...)` before parsing.
+///
+/// A correlated `EXISTS (SELECT ... FROM c WHERE c.x = outer.y)` becomes
+/// `outer.y IN (SELECT x FROM c)`, which the existing cursor expansion
+/// executes. A non-correlated `EXISTS` is evaluated once and replaced by the
+/// boolean constant.
+fn rewrite_exists(data_dir: &Path, sql: &str, numeric_in: bool) -> Result<Option<String>, Error> {
+    let bytes = sql.as_bytes();
+    let mut index = 0;
+    let mut in_string = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\'' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'\'' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if !word_at(bytes, index, "exists") {
+            index += 1;
+            continue;
+        }
+        let open = skip_ascii_space(bytes, index + "exists".len());
+        let Some(close) = matching_paren(sql, open) else {
+            index += 1;
+            continue;
+        };
+        let inner = sql[open + 1..close].trim();
+        if !inner.to_ascii_lowercase().starts_with("select") {
+            index += 1;
+            continue;
+        }
+        // Leave correlated EXISTS to per-row evaluation (which substitutes
+        // the outer row) unless the rewrite-to-IN below applies cleanly:
+        // that rewrite needs a single `inner.col = outer.col` equality and
+        // drops the projection only when it selects that inner column.
+        if exists_rewrite_applies(inner) {
+            let replacement = exists_replacement(data_dir, inner, numeric_in)?;
+            return Ok(Some(format!(
+                "{}{}{}",
+                &sql[..index],
+                replacement,
+                &sql[close + 1..]
+            )));
+        }
+        if subquery_has_unresolved_outer_refs(sql, open, close) {
+            index += 1;
+            continue;
+        }
+        let replacement = exists_replacement(data_dir, inner, numeric_in)?;
+        return Ok(Some(format!(
+            "{}{}{}",
+            &sql[..index],
+            replacement,
+            &sql[close + 1..]
+        )));
+    }
+    Ok(None)
+}
+
+/// True when `exists_replacement` can safely rewrite `EXISTS (SELECT ...)`
+/// to `outer IN (SELECT inner ...)`: the inner query selects the correlated
+/// inner column, and a single inner-to-outer equality in WHERE exists.
+fn exists_rewrite_applies(inner: &str) -> bool {
+    let lower = inner.to_ascii_lowercase();
+    let Some(where_at) = lower.find(" where ") else {
+        return false;
+    };
+    let Some(from_at) = lower.find(" from ") else {
+        return false;
+    };
+    let projected = inner["select".len()..from_at].trim().to_ascii_lowercase();
+    let from_end = where_at + " where ".len();
+    let where_sql = inner[from_end..].trim();
+    for condition in split_top_level_keyword(where_sql, "and") {
+        let Some((left, right)) = condition.split_once('=') else {
+            continue;
+        };
+        let (Some((_, left_column)), Some((_, right_column))) =
+            (qualified_ident(left), qualified_ident(right))
+        else {
+            continue;
+        };
+        for candidate in [left_column, right_column] {
+            let bare = projected
+                .rsplit('.')
+                .next()
+                .unwrap_or(projected.as_str())
+                .trim();
+            if candidate.eq_ignore_ascii_case(bare) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn exists_replacement(data_dir: &Path, inner: &str, numeric_in: bool) -> Result<String, Error> {
+    let lower = inner.to_ascii_lowercase();
+    let where_at = lower.find(" where ");
+    if let Some(where_at) = where_at {
+        let from_at = lower.find(" from ").unwrap_or(0);
+        let from_end = where_at + " where ".len();
+        let from_sql = inner[from_at + " from ".len()..where_at].trim();
+        let where_sql = inner[from_end..].trim();
+        let alias = from_sql
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_else(|| from_sql.split_whitespace().next().unwrap_or(""))
+            .to_string();
+        let conditions = split_top_level_keyword(where_sql, "and");
+        for (position, condition) in conditions.iter().enumerate() {
+            let Some((left, right)) = condition.split_once('=') else {
+                continue;
+            };
+            let (Some((left_qualifier, left_column)), Some((right_qualifier, right_column))) =
+                (qualified_ident(left), qualified_ident(right))
+            else {
+                continue;
+            };
+            let (inner_column, outer_column) = if left_qualifier.eq_ignore_ascii_case(&alias)
+                && !right_qualifier.eq_ignore_ascii_case(&alias)
+            {
+                (left_column, right.trim())
+            } else if right_qualifier.eq_ignore_ascii_case(&alias)
+                && !left_qualifier.eq_ignore_ascii_case(&alias)
+            {
+                (right_column, left.trim())
+            } else {
+                continue;
+            };
+            let remaining = conditions
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != position)
+                .map(|(_, condition)| *condition)
+                .collect::<Vec<_>>();
+            // Text inner columns are executable now: the IN-rewrite below is
+            // evaluated per outer row with the correlated reference replaced by
+            // that row's literal (see `row_matches` / `correlated_subquery_matches`).
+            let mut select = format!("SELECT {inner_column} FROM {from_sql}");
+            if !remaining.is_empty() {
+                select.push_str(" WHERE ");
+                select.push_str(&remaining.join(" AND "));
+            }
+            return Ok(format!("{outer_column} IN ({select})"));
+        }
+    }
+    // Non-correlated: evaluate the subquery once.
+    let inner = if lower.starts_with("select 1 from") {
+        format!("SELECT * FROM {}", &inner["select 1 from".len()..])
+    } else {
+        inner.to_string()
+    };
+    let result = execute_with_cursor_options(data_dir, &inner, numeric_in)?;
+    Ok(if result.rows.is_empty() {
+        "false".to_string()
+    } else {
+        "true".to_string()
+    })
+}
+
+/// Rewrites `count(DISTINCT x)` to the engine's `count_distinct(x)`.
+fn rewrite_count_distinct(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut output = String::with_capacity(sql.len());
+    let mut copied_until = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if !word_at(bytes, index, "count") {
+            index += 1;
+            continue;
+        }
+        let open = skip_ascii_space(bytes, index + "count".len());
+        if bytes.get(open) != Some(&b'(') {
+            index += 1;
+            continue;
+        }
+        let distinct = skip_ascii_space(bytes, open + 1);
+        if !word_at(bytes, distinct, "distinct") {
+            index += 1;
+            continue;
+        }
+        output.push_str(&sql[copied_until..index]);
+        output.push_str("count_distinct(");
+        copied_until = skip_ascii_space(bytes, distinct + "distinct".len());
+        index = copied_until;
+    }
+    output.push_str(&sql[copied_until..]);
+    output
+}
+
+/// Rewrites the PostgreSQL array-membership form `x = ANY(ARRAY[a, b])` to
+/// `x IN (a, b)`, which the engine already evaluates. Other uses of `ANY` and
+/// `ARRAY` are left for the parser to reject.
+fn rewrite_any_array(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut output = String::with_capacity(sql.len());
+    let mut copied_until = 0;
+    let mut index = 0;
+    let mut in_string = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\'' {
+                if bytes.get(index + 1) == Some(&b'\'') {
+                    index += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'\'' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if !word_at(bytes, index, "any") {
+            index += 1;
+            continue;
+        }
+        let mut op = index;
+        while op > 0 && bytes[op - 1].is_ascii_whitespace() {
+            op -= 1;
+        }
+        if op == 0 || bytes[op - 1] != b'=' {
+            index += 1;
+            continue;
+        }
+        let open = skip_ascii_space(bytes, index + "any".len());
+        if bytes.get(open) != Some(&b'(') {
+            index += 1;
+            continue;
+        }
+        let array = skip_ascii_space(bytes, open + 1);
+        if !word_at(bytes, array, "array") {
+            index += 1;
+            continue;
+        }
+        let bracket = skip_ascii_space(bytes, array + "array".len());
+        if bytes.get(bracket) != Some(&b'[') {
+            index += 1;
+            continue;
+        }
+        let Some(relative) = sql[bracket + 1..].find(']') else {
+            index += 1;
+            continue;
+        };
+        let close_bracket = bracket + 1 + relative;
+        let close = skip_ascii_space(bytes, close_bracket + 1);
+        if bytes.get(close) != Some(&b')') {
+            index += 1;
+            continue;
+        }
+        output.push_str(&sql[copied_until..op - 1]);
+        output.push_str(" IN (");
+        output.push_str(sql[bracket + 1..close_bracket].trim());
+        output.push(')');
+        copied_until = close + 1;
+        index = copied_until;
+    }
+    output.push_str(&sql[copied_until..]);
+    output
+}
+
+/// Like [`execute`], but expands numeric `IN (SELECT ...)` subqueries into
+/// literal value lists instead of mirroring QuestDB's CURSOR type error.
+/// The fixture engine keeps the upstream rejection so captured oracle results
+/// stay comparable; callers that want executable subqueries opt in here.
+pub fn execute_numeric_in_subqueries(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    execute_with_cursor_options(data_dir, sql, true)
+}
+
+fn execute_with_cursor_options(
+    data_dir: &Path,
+    sql: &str,
+    numeric_in: bool,
+) -> Result<QueryResult, Error> {
+    if let Some((key_count, rewritten)) = distinct_on_rewrite(sql) {
+        let mut result = execute_with_cursor_options(data_dir, &rewritten, numeric_in)?;
+        let mut seen: Vec<Vec<Scalar>> = Vec::new();
+        result.rows.retain(|row| {
+            let key: Vec<Scalar> = row.iter().take(key_count).cloned().collect();
+            if seen.contains(&key) {
+                false
+            } else {
+                seen.push(key);
+                true
+            }
+        });
+        result.columns = result.columns.split_off(key_count);
+        for row in &mut result.rows {
+            if row.len() >= key_count {
+                row.drain(0..key_count);
+            }
+        }
+        return Ok(result);
+    }
+    if let Some(inner) = strip_select_distinct(sql) {
+        let mut result = execute_with_cursor_options(data_dir, &inner, numeric_in)?;
+        let mut seen: Vec<Vec<Scalar>> = Vec::new();
+        result.rows.retain(|row| {
+            if seen.contains(row) {
+                false
+            } else {
+                seen.push(row.clone());
+                true
+            }
+        });
+        return Ok(result);
+    }
+    let rewritten = rewrite_count_distinct(sql);
+    if rewritten != sql {
+        return execute_with_cursor_options(data_dir, &rewritten, numeric_in);
+    }
+    let rewritten = rewrite_any_array(sql);
+    if rewritten != sql {
+        return execute_with_cursor_options(data_dir, &rewritten, numeric_in);
+    }
+    if let Some(rewritten) = rewrite_exists(data_dir, sql, numeric_in)? {
+        return execute_with_cursor_options(data_dir, &rewritten, numeric_in);
+    }
+    if let Some((left, right, all)) = split_union(sql) {
+        let left = execute_with_cursor_options(data_dir, &left, numeric_in)?;
+        let right = execute_with_cursor_options(data_dir, &right, numeric_in)?;
+        if left.columns.len() != right.columns.len() {
+            return Err(Error::new(
+                "each UNION query must have the same number of columns",
+            ));
+        }
+        let mut rows = left.rows;
+        rows.extend(right.rows);
+        if !all {
+            let mut seen: Vec<Vec<Scalar>> = Vec::new();
+            rows.retain(|row| {
+                if seen.contains(row) {
+                    false
+                } else {
+                    seen.push(row.clone());
+                    true
+                }
+            });
+        }
+        return Ok(QueryResult {
+            columns: left.columns,
+            column_types: left.column_types,
+            timestamp_index: -1,
+            rows,
+        });
+    }
+    if let Some((expanded, label_override, position_map)) =
+        expand_symbol_cursor(data_dir, sql, numeric_in)?
+    {
+        let mut result = match execute_with_cursor_options(data_dir, &expanded, numeric_in) {
             Ok(result) => result,
             Err(mut error) => {
                 position_map.restore(&mut error);
@@ -76,14 +1085,34 @@ pub fn execute(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         }
         return Ok(result);
     }
+    if let Some((outer_sql, inner_sql, alias)) = split_derived_table(sql)? {
+        let inner = execute_with_cursor_options(data_dir, inner_sql.trim(), numeric_in)?;
+        let table = materialized_table(inner, &alias);
+        let query = parse_query(&outer_sql)?;
+        if !query.join.is_empty() {
+            return Err(Error::new(
+                "unsupported: JOIN on a derived table is not implemented",
+            ));
+        }
+        return execute_on(&table, &query);
+    }
     let query = parse_query(sql)?;
+    // Correlated subqueries (IN / EXISTS) are evaluated per outer row from
+    // `row_matches`, which needs the data directory; publish it for the
+    // duration of this execution.
+    with_exec_context(data_dir, numeric_in, query.table_alias.as_deref(), || {
+        execute_parsed(data_dir, &query)
+    })
+}
+
+fn execute_parsed(data_dir: &Path, query: &Query) -> Result<QueryResult, Error> {
     if let Some(count) = query.long_sequence {
         let table = long_sequence_table(count)?;
-        return execute_on(&table, &query);
+        return execute_on(&table, query);
     }
     if let Some(series) = &query.generate_series {
         let table = generate_series_table(series)?;
-        return execute_on(&table, &query);
+        return execute_on(&table, query);
     }
     let table = open_table(data_dir, &query.table)?;
     if !query.join.is_empty() {
@@ -91,16 +1120,88 @@ pub fn execute(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         for join in &query.join {
             current = equi_join_table(&current, data_dir, join)?;
         }
-        let mut result = execute_on(&current, &query)?;
+        let mut result = execute_on(&current, query)?;
         result.columns = disambiguate_join_names(result.columns);
         return Ok(result);
     }
-    execute_on(&table, &query)
+    execute_on(&table, query)
+}
+
+fn subquery_from_qualifiers(inner_sql: &str) -> Vec<String> {
+    let inner_lower = inner_sql.to_ascii_lowercase();
+    let Some(from_at) = top_level_sql_keyword(&inner_lower, b"from") else {
+        return Vec::new();
+    };
+    let after_from = inner_sql[from_at + "from".len()..].trim();
+    let mut from_tokens: Vec<String> = Vec::new();
+    for token in after_from.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "where" | "group" | "order" | "limit" | "having"
+        ) {
+            break;
+        }
+        let cleaned = token.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+        if !cleaned.is_empty() {
+            from_tokens.push(cleaned.to_ascii_lowercase());
+        }
+    }
+    from_tokens
+}
+
+/// Detects qualifications outside the subquery's FROM clause so cursor
+/// expansion can be deferred to per-row evaluation.
+fn subquery_has_unresolved_outer_refs(sql: &str, open: usize, end: usize) -> bool {
+    let inner_sql = sql[open + 1..end].trim();
+    let from_tokens = subquery_from_qualifiers(inner_sql);
+    if from_tokens.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    let bytes = inner_sql.as_bytes();
+    let mut in_string = false;
+    while index < bytes.len() {
+        if bytes[index] == b'\'' {
+            if in_string && bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+                continue;
+            }
+            in_string = !in_string;
+            index += 1;
+            continue;
+        }
+        if in_string {
+            index += 1;
+            continue;
+        }
+        if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
+            let start = index;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            if index < bytes.len() && bytes[index] == b'.' {
+                let qualifier = &inner_sql[start..index];
+                if !from_tokens
+                    .iter()
+                    .any(|token| token.eq_ignore_ascii_case(qualifier))
+                {
+                    return true;
+                }
+            }
+        } else {
+            index += 1;
+        }
+    }
+    false
 }
 
 fn expand_symbol_cursor(
     data_dir: &Path,
     sql: &str,
+    numeric_in: bool,
 ) -> Result<
     Option<(
         String,
@@ -116,6 +1217,76 @@ fn expand_symbol_cursor(
     let Some(end) = matching_sql_paren(sql, open) else {
         return Ok(None);
     };
+    // Correlated references cannot be expanded to a literal list once for
+    // the whole query: they need the outer row. When no correlated row is
+    // active yet, leave the subquery in place so `row_matches` evaluates it
+    // per row (where substitution happens). When a row *is* active (the
+    // per-row evaluation above), fall through and expand with that row.
+    let correlated_without_row = CORRELATED_ROWS.with(|rows| rows.borrow().is_empty())
+        && subquery_has_unresolved_outer_refs(sql, open, end);
+    if correlated_without_row {
+        return Ok(None);
+    }
+    // Correlated references (e.g. `t.g` inside a subquery whose FROM alias is
+    // `u`) no longer fail here: with a correlated row active they are
+    // substituted with that row's literal before the subquery runs. Without an
+    // active outer row they stay rejected, as before.
+    let inner_sql = sql[open + 1..end].trim();
+    let inner_lower = inner_sql.to_ascii_lowercase();
+    let from_at = inner_lower.find(" from ").unwrap_or(0);
+    let after_from = inner_sql[from_at + " from ".len()..].trim();
+    let from_clause = after_from
+        .split_whitespace()
+        .take_while(|token| {
+            let lower = token.to_ascii_lowercase();
+            lower != "where" && lower != "group" && lower != "order" && lower != "limit"
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let alias = from_clause
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| from_clause.split_whitespace().next().unwrap_or(""));
+    if !alias.is_empty() {
+        let mut index = 0;
+        let bytes = inner_sql.as_bytes();
+        while index < bytes.len() {
+            if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                if index < bytes.len() && bytes[index] == b'.' {
+                    let qualifier = &inner_sql[start..index];
+                    let inner_reference = qualifier.eq_ignore_ascii_case(alias)
+                        || from_clause
+                            .split_whitespace()
+                            .any(|token| token.eq_ignore_ascii_case(qualifier));
+                    if !inner_reference
+                        && correlated_outer_literal(
+                            qualifier,
+                            &inner_sql[index + 1
+                                ..(index
+                                    + 1
+                                    + inner_sql[index + 1..]
+                                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                        .unwrap_or(inner_sql.len() - index - 1))],
+                        )
+                        .is_none()
+                    {
+                        return Err(Error::at(
+                            "correlated subqueries are not supported".to_string(),
+                            in_marker,
+                        ));
+                    }
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
     let mut lhs_prefix = sql[..in_marker].trim_end();
     if lhs_prefix.to_ascii_lowercase().ends_with(" not") {
         lhs_prefix = lhs_prefix[..lhs_prefix.len() - 3].trim_end();
@@ -258,6 +1429,12 @@ fn expand_symbol_cursor(
         if lhs.is_empty() {
             return Err(Error::at("constant expected", start));
         }
+        if lhs.contains('.') {
+            return Err(Error::at(
+                "correlated subqueries are not supported".to_string(),
+                lhs_prefix.rfind(&lhs).unwrap_or(in_marker - lhs.len()),
+            ));
+        }
         return Err(Error::at(
             format!("Invalid column: {lhs}"),
             lhs_prefix.rfind(&lhs).unwrap_or(in_marker - lhs.len()),
@@ -275,12 +1452,78 @@ fn expand_symbol_cursor(
                 | qdb_types::TAG_DOUBLE
                 | qdb_types::TAG_DATE
                 | qdb_types::TAG_TIMESTAMP
+                | qdb_types::TAG_STRING
+                | qdb_types::TAG_VARCHAR
+                | qdb_types::TAG_CHAR
         )
     {
-        if let Some(error) = later_cursor_error(&outer_table, data_dir, sql, &lower, end + 1) {
+        if let Some(error) =
+            later_cursor_error(&outer_table, data_dir, sql, &lower, end + 1, numeric_in)
+        {
             return Err(error);
         }
         return Err(Error::at("constant expected", start));
+    }
+    if numeric_in
+        && !cast_to_symbol
+        && cast_projection.is_none()
+        && matches!(
+            lhs_tag,
+            qdb_types::TAG_BYTE
+                | qdb_types::TAG_SHORT
+                | qdb_types::TAG_INT
+                | qdb_types::TAG_LONG
+                | qdb_types::TAG_FLOAT
+                | qdb_types::TAG_DOUBLE
+        )
+    {
+        let inner_owned = substitute_correlated(&sql[start..end]);
+        let inner = execute_with_cursor_options(data_dir, &inner_owned, numeric_in)?;
+        let numeric_member = inner.column_types.first().is_some_and(|tag| {
+            matches!(
+                *tag,
+                qdb_types::TAG_BYTE
+                    | qdb_types::TAG_SHORT
+                    | qdb_types::TAG_INT
+                    | qdb_types::TAG_LONG
+                    | qdb_types::TAG_FLOAT
+                    | qdb_types::TAG_DOUBLE
+            )
+        });
+        if numeric_member {
+            let members = inner
+                .rows
+                .iter()
+                .map(|row| match row.first() {
+                    Some(Scalar::Null) | None => Ok("NULL".to_string()),
+                    Some(Scalar::Byte(value)) => Ok(value.to_string()),
+                    Some(Scalar::Short(value)) => Ok(value.to_string()),
+                    Some(Scalar::Int(value)) => Ok(value.to_string()),
+                    Some(Scalar::Long(value)) => Ok(value.to_string()),
+                    Some(Scalar::Float(value)) => Ok(qdb_types::format_f64(f64::from(*value))),
+                    Some(Scalar::Double(value)) => Ok(qdb_types::format_f64(*value)),
+                    _ => Err(Error::at("constant expected", start)),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return expand_cursor_members(
+                sql,
+                &lower,
+                in_marker,
+                open,
+                end,
+                &lhs,
+                lhs_prefix,
+                cast_projection,
+                cast_suffix_start,
+                members,
+            );
+        }
+        if let Some(error) =
+            later_cursor_error(&outer_table, data_dir, sql, &lower, end + 1, numeric_in)
+        {
+            return Err(error);
+        }
+        return Err(Error::at("constant expected", in_marker));
     }
     let symbol_cast_source = (cast_to_symbol || cast_projection.is_some())
         && matches!(
@@ -296,7 +1539,7 @@ fn expand_symbol_cursor(
     if lhs_tag != qdb_types::TAG_SYMBOL && !symbol_cast_source {
         let message = match lhs_tag {
             qdb_types::TAG_BOOLEAN => {
-                let member = cursor_first_column_tag(data_dir, &sql[start..end]).ok();
+                let member = cursor_first_column_tag(data_dir, &sql[start..end], numeric_in).ok();
                 let member_type = if member == Some(qdb_types::TAG_BOOLEAN) {
                     "BOOLEAN"
                 } else {
@@ -333,7 +1576,9 @@ fn expand_symbol_cursor(
             start
         };
         let current_error = Error::at(message, position);
-        if let Some(error) = later_cursor_error(&outer_table, data_dir, sql, &lower, end + 1) {
+        if let Some(error) =
+            later_cursor_error(&outer_table, data_dir, sql, &lower, end + 1, numeric_in)
+        {
             return Err(error);
         }
         return Err(current_error);
@@ -344,8 +1589,9 @@ fn expand_symbol_cursor(
             qdb_types::TAG_LONG | qdb_types::TAG_INT | qdb_types::TAG_SHORT | qdb_types::TAG_BYTE
         );
 
-    let inner_sql = &sql[start..end];
-    let tag = cursor_first_column_tag(data_dir, inner_sql)
+    let inner_sql_owned = substitute_correlated(&sql[start..end]);
+    let inner_sql = inner_sql_owned.as_str();
+    let tag = cursor_first_column_tag(data_dir, inner_sql, numeric_in)
         .map_err(|error| Error::at(error.message, start))?;
     if !matches!(
         tag,
@@ -374,16 +1620,50 @@ fn expand_symbol_cursor(
             _ => Some(Err(Error::at("constant expected", start))),
         })
         .collect::<Result<Vec<_>, _>>()?;
+    expand_cursor_members(
+        sql,
+        &lower,
+        in_marker,
+        open,
+        end,
+        &lhs,
+        lhs_prefix,
+        cast_projection,
+        cast_suffix_start,
+        members,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_cursor_members(
+    sql: &str,
+    lower: &str,
+    in_marker: usize,
+    open: usize,
+    end: usize,
+    lhs: &str,
+    lhs_prefix: &str,
+    cast_projection: Option<(i32, usize)>,
+    cast_suffix_start: Option<usize>,
+    members: Vec<String>,
+) -> Result<
+    Option<(
+        String,
+        Option<ProjectionLabelOverride>,
+        ExpansionPositionMap,
+    )>,
+    Error,
+> {
     let negated = lower[..in_marker].trim_end().ends_with(" not");
     if members.is_empty() {
         let left_start = cast_projection.map_or_else(
-            || lhs_prefix.rfind(&lhs).unwrap_or(in_marker - lhs.len()),
+            || lhs_prefix.rfind(lhs).unwrap_or(in_marker - lhs.len()),
             |(_, position)| position,
         );
         let mut expanded = sql.to_string();
         let select_projection =
-            top_level_sql_keyword(&lower, b"from").is_some_and(|from| in_marker < from);
-        let projection_end = top_level_sql_keyword(&lower, b"from").unwrap_or(lower.len());
+            top_level_sql_keyword(lower, b"from").is_some_and(|from| in_marker < from);
+        let projection_end = top_level_sql_keyword(lower, b"from").unwrap_or(lower.len());
         let projection_prefix = &lower[..projection_end];
         let projection_has_boolean_composition = projection_prefix.contains(" and ")
             || projection_prefix.contains(" or ")
@@ -411,7 +1691,7 @@ fn expand_symbol_cursor(
         let original_end = end + 1;
         let expanded_end = original_start + replacement.len();
         expanded.replace_range(left_start..=end, replacement);
-        let label_override = projection_cursor_label_override(sql, &lower, in_marker);
+        let label_override = projection_cursor_label_override(sql, lower, in_marker);
         return Ok(Some((
             expanded,
             label_override,
@@ -433,7 +1713,7 @@ fn expand_symbol_cursor(
         );
     }
     expanded.replace_range(open..original_end, &replacement);
-    let label_override = projection_cursor_label_override(sql, &lower, in_marker);
+    let label_override = projection_cursor_label_override(sql, lower, in_marker);
     Ok(Some((
         expanded,
         label_override,
@@ -1046,6 +2326,7 @@ fn later_cursor_error(
     sql: &str,
     lower: &str,
     mut search_from: usize,
+    numeric_in: bool,
 ) -> Option<Error> {
     let mut last_invalid = None;
     while search_from < lower.len() {
@@ -1105,7 +2386,7 @@ fn later_cursor_error(
             if let Some(lhs_tag) = lhs_tag {
                 if lhs_tag == qdb_types::TAG_SYMBOL {
                     let member_tag =
-                        cursor_first_column_tag(data_dir, &sql[cursor_start..end]).ok();
+                        cursor_first_column_tag(data_dir, &sql[cursor_start..end], numeric_in).ok();
                     if !matches!(
                         member_tag,
                         Some(
@@ -1129,6 +2410,7 @@ fn later_cursor_error(
                         in_marker,
                         cursor_start,
                         end,
+                        numeric_in,
                     ));
                 }
             }
@@ -1145,10 +2427,11 @@ fn cursor_operand_error(
     in_marker: usize,
     start: usize,
     end: usize,
+    numeric_in: bool,
 ) -> Error {
     let (message, position) = match lhs_tag {
         qdb_types::TAG_BOOLEAN => {
-            let member = cursor_first_column_tag(data_dir, &sql[start..end]).ok();
+            let member = cursor_first_column_tag(data_dir, &sql[start..end], numeric_in).ok();
             let member_type = if member == Some(qdb_types::TAG_BOOLEAN) {
                 "BOOLEAN"
             } else {
@@ -1183,8 +2466,8 @@ fn cursor_operand_error(
     Error::at(message, position)
 }
 
-fn cursor_first_column_tag(data_dir: &Path, sql: &str) -> Result<i32, Error> {
-    let expanded = expand_symbol_cursor(data_dir, sql)?;
+fn cursor_first_column_tag(data_dir: &Path, sql: &str, numeric_in: bool) -> Result<i32, Error> {
+    let expanded = expand_symbol_cursor(data_dir, sql, numeric_in)?;
     let sql = expanded
         .as_ref()
         .map(|(expanded, _, _)| expanded.as_str())
@@ -1395,6 +2678,45 @@ fn cross_join_table(left: &Table, right: &Table, join: &EquiJoin) -> Result<Tabl
     })
 }
 
+/// Resolves one `ON` operand against the two joined sides, returning whether
+/// it belongs to the left side and its column index.
+fn resolve_join_operand(
+    left: &Table,
+    right: &Table,
+    name: &str,
+    left_alias: &str,
+    right_alias: &str,
+) -> Result<(bool, usize), Error> {
+    let bare = name.rsplit('.').next().unwrap_or(name);
+    if let Some((prefix, _)) = name.split_once('.') {
+        if !right_alias.is_empty() && prefix.eq_ignore_ascii_case(right_alias) {
+            if let Some(index) = right.column_index(bare) {
+                return Ok((false, index));
+            }
+        }
+        if !left_alias.is_empty() && prefix.eq_ignore_ascii_case(left_alias) {
+            if let Some(index) = left.column_index(bare) {
+                return Ok((true, index));
+            }
+        }
+    }
+    if let Some(index) = left.column_index(name) {
+        return Ok((true, index));
+    }
+    if let Some(index) = right.column_index(name) {
+        return Ok((false, index));
+    }
+    if bare != name {
+        if let Some(index) = left.column_index(bare) {
+            return Ok((true, index));
+        }
+        if let Some(index) = right.column_index(bare) {
+            return Ok((false, index));
+        }
+    }
+    Err(Error::new(format!("Invalid column: {name}")))
+}
+
 fn equi_join_table(left: &Table, data_dir: &Path, join: &EquiJoin) -> Result<Table, Error> {
     let right = open_table(data_dir, &join.right_table)?;
     if join.cross {
@@ -1404,6 +2726,28 @@ fn equi_join_table(left: &Table, data_dir: &Path, join: &EquiJoin) -> Result<Tab
     let right_index = right
         .column_index(&join.right_column)
         .ok_or_else(|| Error::new(format!("Invalid column: {}", join.right_column)))?;
+    let mut extra_conditions = Vec::with_capacity(join.extra_conditions.len());
+    for (left_name, right_name) in &join.extra_conditions {
+        let (left_name_is_left, left_column) =
+            resolve_join_operand(left, &right, left_name, &join.left_alias, &join.right_alias)?;
+        let (right_name_is_left, right_column) = resolve_join_operand(
+            left,
+            &right,
+            right_name,
+            &join.left_alias,
+            &join.right_alias,
+        )?;
+        if left_name_is_left == right_name_is_left {
+            return Err(Error::new(
+                "JOIN ON condition must compare a left column with a right column",
+            ));
+        }
+        if left_name_is_left {
+            extra_conditions.push((left_column, right_column));
+        } else {
+            extra_conditions.push((right_column, left_column));
+        }
+    }
     let left_tag = left.meta.columns[left_index].tag;
     let right_tag = right.meta.columns[right_index].tag;
     let mut chains: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -1441,24 +2785,38 @@ fn equi_join_table(left: &Table, data_dir: &Path, join: &EquiJoin) -> Result<Tab
                 break;
             }
         }
-        let Some(index) = matched else {
-            if join.left_outer {
+        let mut matched_row = false;
+        if let Some(index) = matched {
+            for right_row in &chains[index].1 {
+                let mut conditions_hold = true;
+                for (left_column, right_column) in &extra_conditions {
+                    let left_value = &left.columns[*left_column][left_row];
+                    let tag = left.meta.columns[*left_column].tag;
+                    let right_value = &right.columns[*right_column][*right_row];
+                    if !sql_cmp(left_value, tag, CmpOp::Eq, right_value)? {
+                        conditions_hold = false;
+                        break;
+                    }
+                }
+                if !conditions_hold {
+                    continue;
+                }
+                matched_row = true;
+                emitted[*right_row] = true;
                 for (column_index, column) in left.columns.iter().enumerate() {
                     columns[column_index].push(column[left_row].clone());
                 }
-                for column_index in 0..right.columns.len() {
-                    columns[left.columns.len() + column_index].push(Scalar::Null);
+                for (column_index, column) in right.columns.iter().enumerate() {
+                    columns[left.columns.len() + column_index].push(column[*right_row].clone());
                 }
             }
-            continue;
-        };
-        for right_row in &chains[index].1 {
-            emitted[*right_row] = true;
+        }
+        if !matched_row && join.left_outer {
             for (column_index, column) in left.columns.iter().enumerate() {
                 columns[column_index].push(column[left_row].clone());
             }
-            for (column_index, column) in right.columns.iter().enumerate() {
-                columns[left.columns.len() + column_index].push(column[*right_row].clone());
+            for column_index in 0..right.columns.len() {
+                columns[left.columns.len() + column_index].push(Scalar::Null);
             }
         }
     }
@@ -1780,7 +3138,9 @@ pub fn execute_on(table: &Table, query: &Query) -> Result<QueryResult, Error> {
                 | SelectList::Projection(_)
         )
     {
-        return Err(Error::new("unsupported: GROUP BY without an aggregate"));
+        return Err(Error::new(
+            "unsupported: GROUP BY with `*` requires an aggregate",
+        ));
     }
     let projection = match &query.columns {
         SelectList::Aggregate(aggregate) if query.group_by.is_none() => {
@@ -1790,6 +3150,13 @@ pub fn execute_on(table: &Table, query: &Query) -> Result<QueryResult, Error> {
             return execute_group(table, query, None, std::slice::from_ref(aggregate.as_ref()));
         }
         SelectList::Grouped(grouped) => {
+            // A select list that mixes plain columns with aggregates still needs
+            // a GROUP BY; only an aggregate-only list may omit it.
+            if query.group_by.is_none() && !grouped.keys.is_empty() {
+                return Err(Error::new(
+                    "unsupported: aggregate mixed with other select expressions",
+                ));
+            }
             return execute_group(table, query, Some(grouped), &grouped.aggregates);
         }
         SelectList::Columns(columns) if query.group_by.is_some() => {
@@ -4573,7 +5940,7 @@ fn make_geohash_coord(table: &Table, row: usize, side: &GeoSide) -> Result<f64, 
                     Error::new(format!("inconvertible value: {ch} [CHAR -> DOUBLE]"))
                 })
             }
-            Scalar::Boolean(_) => Err(Error::new(
+            Scalar::Boolean(_) | Scalar::Long256(_) => Err(Error::new(
                 "argument type mismatch for function `make_geohash`".to_string(),
             )),
         },
@@ -5538,7 +6905,7 @@ fn geo_number(table: &Table, row: usize, side: &GeoSide) -> Result<Option<f64>, 
                 "inconvertible value: {} [CHAR -> DOUBLE]",
                 char::from_u32(u32::from(*unit)).unwrap_or('\u{0}')
             ))),
-            Scalar::Boolean(_) => Err(Error::new(
+            Scalar::Boolean(_) | Scalar::Long256(_) => Err(Error::new(
                 "argument type mismatch for function `geo_distance_meters`",
             )),
         },
@@ -6726,7 +8093,7 @@ fn in_list_value(table: &Table, row: usize, index: usize, items: &[InItem]) -> S
         Scalar::Date(number) => number
             .checked_mul(1_000)
             .is_some_and(|micros| in_long(micros, items)),
-        Scalar::Boolean(_) => false,
+        Scalar::Boolean(_) | Scalar::Long256(_) => false,
     })
 }
 
@@ -7605,6 +8972,7 @@ fn typeof_binding(table: &Table, arg: &ConcatArg) -> Result<(&'static str, i32),
         ConcatArg::Literal(Scalar::Char(_)) => Ok(("CHAR", string)),
         ConcatArg::Literal(Scalar::Text(text)) if text.chars().count() == 1 => Ok(("CHAR", string)),
         ConcatArg::Literal(Scalar::Text(_)) => Ok(("STRING", string)),
+        ConcatArg::Literal(Scalar::Long256(_)) => Ok(("LONG256", string)),
         ConcatArg::Literal(Scalar::Int(_)) => Ok(("INT", string)),
         ConcatArg::Literal(Scalar::Long(number)) => {
             let name = if *number > i64::from(i32::MIN) && *number <= i64::from(i32::MAX) {
@@ -10708,6 +12076,7 @@ fn cast_i64(value: &Scalar) -> Option<i64> {
         Scalar::Double(number) => cast_finite_i64(*number),
         Scalar::Date(number) | Scalar::Timestamp(number) => Some(*number),
         Scalar::Text(text) => text.parse::<i64>().ok(),
+        Scalar::Long256(_) => None,
     }
 }
 
@@ -10733,6 +12102,7 @@ fn cast_f64(value: &Scalar) -> Option<f64> {
         Scalar::Double(number) => Some(*number),
         Scalar::Date(number) | Scalar::Timestamp(number) => Some(*number as f64),
         Scalar::Text(text) => text.parse::<f64>().ok().filter(|number| number.is_finite()),
+        Scalar::Long256(_) => None,
     }
 }
 
@@ -10763,6 +12133,7 @@ fn cast_text(value: &Scalar) -> Scalar {
         Scalar::Short(number) => Scalar::Text(number.to_string()),
         Scalar::Int(number) => Scalar::Text(number.to_string()),
         Scalar::Long(number) => Scalar::Text(number.to_string()),
+        Scalar::Long256(words) => Scalar::Text(qdb_types::format_long256(*words)),
         Scalar::Float(number) => {
             let text = qdb_types::format_f32(*number);
             if text == "NULL" {
@@ -12636,6 +14007,7 @@ fn scalar_type_tag(value: &Scalar) -> i32 {
         Scalar::Text(text) if text.chars().count() <= 1 => qdb_types::TAG_CHAR,
         Scalar::Text(_) => qdb_types::TAG_STRING,
         Scalar::Char(_) => qdb_types::TAG_CHAR,
+        Scalar::Long256(_) => qdb_types::TAG_LONG256,
         Scalar::Null => qdb_types::TAG_STRING,
     }
 }
@@ -18019,16 +19391,155 @@ fn execute_aggregate(
     })
 }
 
+fn collect_having_aggregates(
+    expression: &HavingExpr,
+    pending: &mut Vec<(AggFunc, Option<String>, String)>,
+) {
+    match expression {
+        HavingExpr::Compare {
+            operand:
+                HavingOperand::Aggregate {
+                    func,
+                    column,
+                    source,
+                },
+            ..
+        } => pending.push((*func, column.clone(), source.clone())),
+        HavingExpr::And(left, right) | HavingExpr::Or(left, right) => {
+            collect_having_aggregates(left, pending);
+            collect_having_aggregates(right, pending);
+        }
+        HavingExpr::Not(inner) => collect_having_aggregates(inner, pending),
+        HavingExpr::Compare { .. } => {}
+    }
+}
+
+fn normalize_having_name(name: &str) -> String {
+    let unquoted = name.replace('"', "");
+    unquoted
+        .rsplit('.')
+        .next()
+        .unwrap_or(&unquoted)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+struct HavingContext<'a> {
+    grouped: Option<&'a GroupedSelect>,
+    selected_key_groups: &'a [usize],
+    group_exprs: &'a [GroupByExpr],
+    group_tags: &'a [i32],
+    execution_aggregates: &'a [AggregateExpr],
+    value_tags: &'a [i32],
+}
+
+impl HavingContext<'_> {
+    fn matches(
+        &self,
+        expression: &HavingExpr,
+        keys: &[Scalar],
+        accumulators: &[Accumulator],
+    ) -> Result<bool, Error> {
+        match expression {
+            HavingExpr::And(left, right) => Ok(self.matches(left, keys, accumulators)?
+                && self.matches(right, keys, accumulators)?),
+            HavingExpr::Or(left, right) => Ok(self.matches(left, keys, accumulators)?
+                || self.matches(right, keys, accumulators)?),
+            HavingExpr::Not(inner) => Ok(!self.matches(inner, keys, accumulators)?),
+            HavingExpr::Compare {
+                operand,
+                op,
+                literal,
+            } => {
+                let (value, tag) = self.value(operand, keys, accumulators)?;
+                sql_cmp(&value, tag, *op, literal)
+            }
+        }
+    }
+
+    fn value(
+        &self,
+        operand: &HavingOperand,
+        keys: &[Scalar],
+        accumulators: &[Accumulator],
+    ) -> Result<(Scalar, i32), Error> {
+        match operand {
+            HavingOperand::Aggregate { func, column, .. } => {
+                let index = self
+                    .execution_aggregates
+                    .iter()
+                    .position(|aggregate| {
+                        aggregate.func == *func
+                            && match (&aggregate.column, column) {
+                                (None, None) => true,
+                                (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+                                _ => false,
+                            }
+                    })
+                    .ok_or_else(|| Error::new("internal: HAVING aggregate not planned"))?;
+                Ok((
+                    accumulator_value(&accumulators[index])?,
+                    self.value_tags[index],
+                ))
+            }
+            HavingOperand::Output(name) => {
+                if let Some(grouped) = self.grouped {
+                    for item in &grouped.select_order {
+                        match item {
+                            GroupedSelectItem::Key(index) => {
+                                if normalize_having_name(&grouped.keys[*index].label)
+                                    == normalize_having_name(name)
+                                {
+                                    let group_index = self.selected_key_groups[*index];
+                                    return Ok((
+                                        keys[group_index].clone(),
+                                        self.group_tags[group_index],
+                                    ));
+                                }
+                            }
+                            GroupedSelectItem::Aggregate(index) => {
+                                let alias = &grouped.aggregates[*index].label;
+                                if normalize_having_name(alias) == normalize_having_name(name) {
+                                    let aggregate_index = self
+                                        .execution_aggregates
+                                        .iter()
+                                        .position(|aggregate| {
+                                            aggregate.label.eq_ignore_ascii_case(alias)
+                                        })
+                                        .ok_or_else(|| {
+                                            Error::new(
+                                                "internal: HAVING aggregate alias not planned",
+                                            )
+                                        })?;
+                                    return Ok((
+                                        accumulator_value(&accumulators[aggregate_index])?,
+                                        self.value_tags[aggregate_index],
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(index) = self.group_exprs.iter().position(|key| {
+                    normalize_having_name(&key.source) == normalize_having_name(name)
+                }) {
+                    return Ok((keys[index].clone(), self.group_tags[index]));
+                }
+                Err(Error::new(format!("Invalid column: {name}")))
+            }
+        }
+    }
+}
+
 fn execute_group(
     table: &Table,
     query: &Query,
     grouped: Option<&GroupedSelect>,
     aggregates: &[AggregateExpr],
 ) -> Result<QueryResult, Error> {
-    let group_exprs = query
-        .group_by
-        .as_deref()
-        .ok_or_else(|| Error::new("unsupported: aggregate mixed with other select expressions"))?;
+    // A grouped select without `GROUP BY` is a single group over all rows, which
+    // is how `SELECT min(x), max(x) FROM t` is planned.
+    let group_exprs = query.group_by.as_deref().unwrap_or(&[]);
     let mut group_operands = Vec::with_capacity(group_exprs.len());
     let mut group_tags = Vec::with_capacity(group_exprs.len());
     for expression in group_exprs {
@@ -18134,6 +19645,31 @@ fn execute_group(
             return Err(Error::at(message, position));
         }
     }
+    if let Some(having) = &query.having {
+        // A HAVING aggregate may not appear in the SELECT list. Plan it the same
+        // way ORDER BY aggregates are planned so every group gets an accumulator.
+        let mut pending = Vec::new();
+        collect_having_aggregates(having, &mut pending);
+        for (func, column, source) in pending {
+            let already_planned = execution_aggregates.iter().any(|aggregate| {
+                aggregate.func == func
+                    && match (&aggregate.column, &column) {
+                        (None, None) => true,
+                        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+                        _ => false,
+                    }
+            });
+            if already_planned {
+                continue;
+            }
+            let sql = format!("SELECT {source} FROM {}", query.table);
+            if let Ok(having_query) = parse_query(&sql) {
+                if let SelectList::Aggregate(aggregate) = having_query.columns {
+                    execution_aggregates.push(*aggregate);
+                }
+            }
+        }
+    }
     if execution_aggregates.is_empty() {
         return Err(Error::new("internal: grouped select without aggregates"));
     }
@@ -18233,6 +19769,23 @@ fn execute_group(
         for accumulator in accumulators {
             accumulator_value(accumulator)?;
         }
+    }
+    if let Some(having) = &query.having {
+        let context = HavingContext {
+            grouped,
+            selected_key_groups: &selected_key_groups,
+            group_exprs,
+            group_tags: &group_tags,
+            execution_aggregates: &execution_aggregates,
+            value_tags: &value_tags,
+        };
+        let mut kept = Vec::with_capacity(groups.len());
+        for (keys, accumulators) in groups {
+            if context.matches(having, &keys, &accumulators)? {
+                kept.push((keys, accumulators));
+            }
+        }
+        groups = kept;
     }
     groups.sort_by(|left, right| {
         for order in &query.order_by {
@@ -19010,7 +20563,44 @@ fn execute_group_key_items(
         return Err(Error::at(message, order.position));
     }
 
-    let mut groups: Vec<(Vec<Scalar>, usize)> = Vec::new();
+    // Plan any aggregates referenced only by HAVING so each group gets an
+    // accumulator, mirroring execute_group().
+    let mut pending_having = Vec::new();
+    if let Some(having) = &query.having {
+        collect_having_aggregates(having, &mut pending_having);
+    }
+    let mut execution_aggregates = Vec::new();
+    for (func, column, source) in pending_having {
+        let already_planned = execution_aggregates
+            .iter()
+            .any(|aggregate: &AggregateExpr| {
+                aggregate.func == func
+                    && match (&aggregate.column, &column) {
+                        (None, None) => true,
+                        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+                        _ => false,
+                    }
+            });
+        if already_planned {
+            continue;
+        }
+        let sql = format!("SELECT {source} FROM {}", query.table);
+        if let Ok(having_query) = parse_query(&sql) {
+            if let SelectList::Aggregate(aggregate) = having_query.columns {
+                execution_aggregates.push(*aggregate);
+            }
+        }
+    }
+    let mut inputs = Vec::new();
+    let mut value_tags = Vec::new();
+    for aggregate in &execution_aggregates {
+        let input = aggregate_input(table, aggregate)
+            .map_err(|error| grouped_aggregate_error(error, aggregate, aggregate.position))?;
+        value_tags.push(aggregate_order_tag(&input));
+        inputs.push(input);
+    }
+
+    let mut groups: Vec<(Vec<Scalar>, usize, Vec<Accumulator>)> = Vec::new();
     for row in 0..table.row_count() {
         if let Some(filter) = &query.filter {
             if !row_matches(table, row, filter)? {
@@ -19034,8 +20624,26 @@ fn execute_group_key_items(
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if !groups.iter().any(|(found, _)| found == &key) {
-            groups.push((key, row));
+        if let Some(group) = groups.iter_mut().find(|(found, _, _)| found == &key) {
+            for (index, (accumulator, input)) in group.2.iter_mut().zip(&inputs).enumerate() {
+                let aggregate = &execution_aggregates[index];
+                feed(accumulator, table, row, input).map_err(|error| {
+                    grouped_aggregate_error(error, aggregate, aggregate.position)
+                })?;
+            }
+        } else {
+            let mut accumulators = execution_aggregates
+                .iter()
+                .zip(&inputs)
+                .map(|(aggregate, input)| start_accumulator(aggregate, input))
+                .collect::<Vec<_>>();
+            for (index, (accumulator, input)) in accumulators.iter_mut().zip(&inputs).enumerate() {
+                let aggregate = &execution_aggregates[index];
+                feed(accumulator, table, row, input).map_err(|error| {
+                    grouped_aggregate_error(error, aggregate, aggregate.position)
+                })?;
+            }
+            groups.push((key, row, accumulators));
         }
     }
     let projection_tags = selected
@@ -19105,9 +20713,36 @@ fn execute_group_key_items(
             rows: Vec::new(),
         });
     }
+    let group_tags = group_operands
+        .iter()
+        .map(|operand| select_operand_tag(table, operand))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Apply HAVING before projecting groups.
+    if let Some(having) = &query.having {
+        for (_, _, accumulators) in &groups {
+            for accumulator in accumulators {
+                accumulator_value(accumulator)?;
+            }
+        }
+        let context = HavingContext {
+            grouped: None,
+            selected_key_groups: &[],
+            group_exprs,
+            group_tags: &group_tags,
+            execution_aggregates: &execution_aggregates,
+            value_tags: &value_tags,
+        };
+        let mut kept = Vec::with_capacity(groups.len());
+        for group in groups {
+            if context.matches(having, &group.0, &group.2)? {
+                kept.push(group);
+            }
+        }
+        groups = kept;
+    }
     let projected_groups = groups
         .iter()
-        .map(|(keys, first_row)| {
+        .map(|(keys, first_row, _)| {
             selected_groups
                 .iter()
                 .enumerate()
@@ -19139,10 +20774,6 @@ fn execute_group_key_items(
                 })
                 .collect::<Result<Vec<_>, Error>>()
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    let group_tags = group_operands
-        .iter()
-        .map(|operand| select_operand_tag(table, operand))
         .collect::<Result<Vec<_>, _>>()?;
     let mut row_ids: Vec<usize> = (0..groups.len()).collect();
     row_ids.sort_by(|left, right| {
@@ -19776,7 +21407,10 @@ fn filter_dependencies(filter: &Filter) -> Vec<String> {
             dependencies.extend(filter_operand_dependencies(right));
             dependencies
         }
-        Filter::InListExpression { value, .. } => filter_operand_dependencies(value),
+        Filter::InListExpression { value, .. } | Filter::InSubquery { value, .. } => {
+            filter_operand_dependencies(value)
+        }
+        Filter::ExistsSubquery { .. } => Vec::new(),
         Filter::Like {
             column, pattern, ..
         }
@@ -20826,6 +22460,7 @@ fn aggregate_literal_tag(value: &Scalar) -> i32 {
         Scalar::Date(_) => qdb_types::TAG_DATE,
         Scalar::Timestamp(_) => qdb_types::TAG_TIMESTAMP,
         Scalar::Char(_) => qdb_types::TAG_CHAR,
+        Scalar::Long256(_) => qdb_types::TAG_LONG256,
     }
 }
 
@@ -24603,6 +26238,7 @@ fn row_matches(table: &Table, row: usize, filter: &Filter) -> Result<bool, Error
             let left = &table.columns[index][row];
             let tag = table.meta.columns[index].tag;
             if is_numeric_tag(tag)
+                && !matches!(tag, qdb_types::TAG_DATE | qdb_types::TAG_TIMESTAMP)
                 && (matches!(low, Scalar::Text(_)) || matches!(high, Scalar::Text(_)))
             {
                 return Err(Error::new(format!(
@@ -24613,7 +26249,24 @@ fn row_matches(table: &Table, row: usize, filter: &Filter) -> Result<bool, Error
             let inside = if low.is_null() || high.is_null() {
                 false
             } else {
-                let (low, high) = if sql_cmp(low, tag, CmpOp::Gt, high)? {
+                let low_is_greater = match tag {
+                    qdb_types::TAG_DATE => {
+                        let low = date_from_literal(low)?
+                            .ok_or_else(|| Error::new("NULL date already handled"))?;
+                        let high = date_from_literal(high)?
+                            .ok_or_else(|| Error::new("NULL date already handled"))?;
+                        low > high
+                    }
+                    qdb_types::TAG_TIMESTAMP => {
+                        let low = timestamp_from_literal(low)?
+                            .ok_or_else(|| Error::new("NULL timestamp already handled"))?;
+                        let high = timestamp_from_literal(high)?
+                            .ok_or_else(|| Error::new("NULL timestamp already handled"))?;
+                        low > high
+                    }
+                    _ => sql_cmp(low, tag, CmpOp::Gt, high)?,
+                };
+                let (low, high) = if low_is_greater {
                     (high, low)
                 } else {
                     (low, high)
@@ -24834,7 +26487,7 @@ fn row_matches(table: &Table, row: usize, filter: &Filter) -> Result<bool, Error
                 Scalar::Date(number) => number
                     .checked_mul(1_000)
                     .is_some_and(|micros| in_long(micros, &items)),
-                Scalar::Boolean(_) => false,
+                Scalar::Boolean(_) | Scalar::Long256(_) => false,
             };
             Ok(if *negated { !matched } else { matched })
         }
@@ -24890,9 +26543,64 @@ fn row_matches(table: &Table, row: usize, filter: &Filter) -> Result<bool, Error
                 Scalar::Date(number) => number
                     .checked_mul(1_000)
                     .is_some_and(|micros| in_long(micros, &items)),
-                Scalar::Boolean(_) => false,
+                Scalar::Boolean(_) | Scalar::Long256(_) => false,
             };
             Ok(if *negated { !matched } else { matched })
+        }
+        Filter::InSubquery {
+            value,
+            subquery,
+            negated,
+            position,
+        } => {
+            let Some(ctx) = current_exec_context() else {
+                return Err(Error::at(
+                    "correlated subqueries are not supported".to_string(),
+                    *position,
+                ));
+            };
+            let (left, left_tag) = eval_filter_operand(table, row, value)?;
+            let result = correlated_subquery_matches(
+                &ctx.data_dir,
+                table,
+                row,
+                ctx.alias.as_deref(),
+                subquery,
+                ctx.numeric_in,
+            )?;
+            let member_tag = result
+                .column_types
+                .first()
+                .copied()
+                .unwrap_or(qdb_types::TAG_VARCHAR);
+            let mut matched = false;
+            for member_row in &result.rows {
+                let Some(member) = member_row.first() else {
+                    continue;
+                };
+                if correlated_value_matches(&left, left_tag, member, member_tag) {
+                    matched = true;
+                    break;
+                }
+            }
+            Ok(if *negated { !matched } else { matched })
+        }
+        Filter::ExistsSubquery { subquery, negated } => {
+            let Some(ctx) = current_exec_context() else {
+                return Err(Error::new(
+                    "correlated subqueries are not supported".to_string(),
+                ));
+            };
+            let result = correlated_subquery_matches(
+                &ctx.data_dir,
+                table,
+                row,
+                ctx.alias.as_deref(),
+                subquery,
+                ctx.numeric_in,
+            )?;
+            let exists = !result.rows.is_empty();
+            Ok(if *negated { !exists } else { exists })
         }
         Filter::And(left, right) => {
             if !row_matches_logic_operand(table, row, left)? {
@@ -24908,6 +26616,24 @@ fn row_matches(table: &Table, row: usize, filter: &Filter) -> Result<bool, Error
                 row_matches_logic_operand(table, row, right)
             }
         }
+    }
+}
+
+/// Compares an outer LHS value with one subquery member using the same
+/// coercion rules as a column-to-column comparison, since the member's tag
+/// may differ from the LHS tag (e.g. INT vs LONG, VARCHAR vs SYMBOL).
+fn correlated_value_matches(
+    left: &Scalar,
+    left_tag: i32,
+    member: &Scalar,
+    member_tag: i32,
+) -> bool {
+    if left.is_null() || member.is_null() {
+        return left.is_null() && member.is_null();
+    }
+    match compare_columns(left, left_tag, member, member_tag, CmpOp::Eq) {
+        Ok(matched) => matched,
+        Err(_) => scalar_sql_literal(left) == scalar_sql_literal(member),
     }
 }
 
@@ -25650,6 +27376,7 @@ fn scalar_tag(value: &Scalar) -> i32 {
         Scalar::Date(_) => qdb_types::TAG_DATE,
         Scalar::Timestamp(_) => qdb_types::TAG_TIMESTAMP,
         Scalar::Text(_) => qdb_types::TAG_STRING,
+        Scalar::Long256(_) => qdb_types::TAG_LONG256,
     }
 }
 
@@ -25962,7 +27689,7 @@ fn column_i64(value: &Scalar, source_tag: i32, target_tag: i32) -> Result<i64, E
                 })
             }
         }
-        Scalar::Float(_) | Scalar::Double(_) | Scalar::Boolean(_) => {
+        Scalar::Float(_) | Scalar::Double(_) | Scalar::Boolean(_) | Scalar::Long256(_) => {
             Err(column_operator_error(target_tag, CmpOp::Eq, source_tag))
         }
     }
@@ -26006,7 +27733,9 @@ fn column_f64(value: &Scalar, source_tag: i32, target_tag: i32) -> Result<f64, E
                 ))
             })
         }
-        Scalar::Boolean(_) => Err(column_operator_error(target_tag, CmpOp::Eq, source_tag)),
+        Scalar::Boolean(_) | Scalar::Long256(_) => {
+            Err(column_operator_error(target_tag, CmpOp::Eq, source_tag))
+        }
     }
 }
 
@@ -26098,10 +27827,23 @@ fn cmp_bool(left: &Scalar, literal: &Scalar) -> Result<Ordering, Error> {
     let Scalar::Boolean(left) = left else {
         return Err(Error::new("internal: boolean column value"));
     };
-    let Scalar::Boolean(right) = literal else {
-        return Err(Error::new("unsupported boolean comparison"));
+    // PostgreSQL treats a quoted literal or a text bind parameter as an
+    // unknown-typed value and coerces it to the other side's type. Accept the
+    // spellings PostgreSQL understands instead of failing the comparison.
+    let right = match literal {
+        Scalar::Boolean(right) => *right,
+        Scalar::Text(text) => match text.to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" => true,
+            "false" | "f" | "0" => false,
+            _ => {
+                return Err(Error::new(format!(
+                    "unsupported boolean comparison: `{text}`"
+                )))
+            }
+        },
+        _ => return Err(Error::new("unsupported boolean comparison")),
     };
-    Ok(left.cmp(right))
+    Ok(left.cmp(&right))
 }
 
 fn cmp_i64(left: i64, right: i64) -> Result<Ordering, Error> {
@@ -27856,8 +29598,10 @@ mod tests {
             "{}",
             err.message
         );
-        let err = execute(&sensors, "SELECT min(id), max(id) FROM sensors").unwrap_err();
-        assert!(err.message.contains("unsupported"), "{}", err.message);
+        // The port supports several aggregates in one select list even though
+        // the captured QuestDB 10.1.0 build rejects it (issue #11).
+        let result = execute(&sensors, "SELECT min(id), max(id) FROM sensors").unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Long(-1), Scalar::Long(2)]]);
     }
 
     #[test]
@@ -30354,6 +32098,8 @@ mod tests {
             ("SELECT ts, reading FROM sensors WHERE reading IN (-0.0) ORDER BY ts", "ts\treading\n2020-01-02T03:04:07.000000Z\t0.0\n2020-01-02T03:04:08.000000Z\t-0.0\n"),
             ("SELECT ts, score FROM sensors WHERE score IN (1.25, 0) ORDER BY ts", "ts\tscore\n2020-01-02T03:04:05.000000Z\t1.25\n2020-01-02T03:04:07.000000Z\t0.0\n"),
             ("SELECT ts, score FROM sensors WHERE score NOT IN (1.25) ORDER BY ts", "ts\tscore\n2020-01-02T03:04:06.000000Z\tNULL\n2020-01-02T03:04:07.000000Z\t0.0\n2020-01-02T03:04:08.000000Z\t-1.5\n"),
+            ("SELECT ts, score FROM sensors WHERE score NOT IN (2) ORDER BY ts", "ts\tscore\n2020-01-02T03:04:05.000000Z\t1.25\n2020-01-02T03:04:06.000000Z\tNULL\n2020-01-02T03:04:07.000000Z\t0.0\n2020-01-02T03:04:08.000000Z\t-1.5\n"),
+            ("SELECT ts, score FROM sensors WHERE score NOT IN (2, NULL) ORDER BY ts", "ts\tscore\n2020-01-02T03:04:05.000000Z\t1.25\n2020-01-02T03:04:07.000000Z\t0.0\n2020-01-02T03:04:08.000000Z\t-1.5\n"),
             ("SELECT ts, reading FROM sensors WHERE abs(reading) IN (1.5, NULL) ORDER BY ts", "ts\treading\n2020-01-02T03:04:05.000000Z\t1.5\n2020-01-02T03:04:06.000000Z\tNULL\n"),
             ("SELECT ts, reading FROM sensors WHERE sqrt(reading) IN (0.0) ORDER BY ts", "ts\treading\n2020-01-02T03:04:07.000000Z\t0.0\n2020-01-02T03:04:08.000000Z\t-0.0\n"),
             ("SELECT ts, reading FROM sensors WHERE abs(reading) IN ('1.5') ORDER BY ts", "ts\treading\n2020-01-02T03:04:05.000000Z\t1.5\n"),
@@ -32913,6 +34659,11 @@ mod tests {
                 &days,
                 "SELECT id NOT BETWEEN 1 AND 2 FROM days",
                 "expected/nb_days.tsv",
+            ),
+            (
+                &days,
+                "SELECT id FROM days WHERE ts NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-03T00:00:00Z' ORDER BY ts",
+                "expected/nb_temporal_days.tsv",
             ),
         ];
         for (dir, sql, file) in cases {
@@ -35743,6 +37494,10 @@ mod tests {
             (
                 "SELECT id FROM sensors WHERE id NOT IN (NULL, 1) ORDER BY ts",
                 "expected/where_not_in_null.tsv",
+            ),
+            (
+                "SELECT id FROM sensors WHERE id NOT IN (99, NULL) ORDER BY ts",
+                "expected/where_not_in_null_member_only.tsv",
             ),
             (
                 "SELECT s.id FROM sensors AS s WHERE s.id IN (1, -1) ORDER BY s.ts",

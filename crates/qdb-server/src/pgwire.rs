@@ -1409,6 +1409,77 @@ mod tests {
     }
 
     #[test]
+    fn local_lock_timeout_follows_savepoint_scope_over_postgres_wire() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-wire-local-timeout-{}", std::process::id()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            connection_loop(&mut stream, &server_root).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut startup = Vec::new();
+        put_i32(&mut startup, PROTOCOL_V3);
+        startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+        let mut packet = Vec::new();
+        put_i32(&mut packet, startup.len() as i32 + 4);
+        packet.extend_from_slice(&startup);
+        client.write_all(&packet).unwrap();
+        read_until_ready(&mut client);
+
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        let current_setting = |client: &mut TcpStream| {
+            let messages = query(client, "SELECT current_setting('lock_timeout')");
+            let row = messages
+                .iter()
+                .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+                .expect("current_setting should return a DataRow");
+            String::from_utf8(row[6..].to_vec()).unwrap()
+        };
+        let run_ok = |client: &mut TcpStream, sql: &str, expected_status: u8| {
+            let messages = query(client, sql);
+            assert!(!messages.iter().any(|(kind, _)| *kind == b'E'), "{sql}");
+            assert_eq!(messages.last().unwrap().1, [expected_status], "{sql}");
+        };
+
+        run_ok(&mut client, "SET lock_timeout = '20ms'", b'I');
+        run_ok(&mut client, "BEGIN", b'T');
+        run_ok(&mut client, "SAVEPOINT before_local", b'T');
+        run_ok(&mut client, "SET LOCAL lock_timeout = '1s'", b'T');
+        assert_eq!(current_setting(&mut client), "1000ms");
+        run_ok(&mut client, "SAVEPOINT nested_local", b'T');
+        run_ok(&mut client, "SET LOCAL lock_timeout = '2s'", b'T');
+        assert_eq!(current_setting(&mut client), "2000ms");
+        run_ok(&mut client, "ROLLBACK TO SAVEPOINT nested_local", b'T');
+        assert_eq!(current_setting(&mut client), "1000ms");
+        run_ok(&mut client, "ROLLBACK TO SAVEPOINT before_local", b'T');
+        assert_eq!(current_setting(&mut client), "20ms");
+        run_ok(&mut client, "SET LOCAL lock_timeout = '3s'", b'T');
+        assert_eq!(current_setting(&mut client), "3000ms");
+        run_ok(&mut client, "RELEASE SAVEPOINT before_local", b'T');
+        assert_eq!(current_setting(&mut client), "3000ms");
+        run_ok(&mut client, "ROLLBACK", b'I');
+        assert_eq!(current_setting(&mut client), "20ms");
+
+        run_ok(&mut client, "BEGIN", b'T');
+        run_ok(&mut client, "SET LOCAL lock_timeout = '4s'", b'T');
+        assert_eq!(current_setting(&mut client), "4000ms");
+        run_ok(&mut client, "COMMIT", b'I');
+        assert_eq!(current_setting(&mut client), "20ms");
+
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
     fn simple_query_multistatement_message_commits_or_rolls_back_as_one_unit() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
@@ -1521,6 +1592,2315 @@ mod tests {
                 Scalar::Long(7),
                 Scalar::Long(8),
                 Scalar::Long(9),
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extended_query_multirow_constant_defaults_commit_and_unique_failure_abort_batch() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-defaults-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            connection_loop(&mut stream, &server_root).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut startup = Vec::new();
+        put_i32(&mut startup, PROTOCOL_V3);
+        startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+        let mut packet = Vec::new();
+        put_i32(&mut packet, startup.len() as i32 + 4);
+        packet.extend_from_slice(&startup);
+        client.write_all(&packet).unwrap();
+        read_until_ready(&mut client);
+
+        let mut create = Vec::new();
+        put_cstr(
+            &mut create,
+            "CREATE TABLE default_rows (id bigint PRIMARY KEY, code bigint DEFAULT (2 + 3 * 4) UNIQUE, note text)",
+        );
+        send_message(&mut client, b'Q', &create).unwrap();
+        let created = read_until_ready(&mut client);
+        assert!(created
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("CREATE TABLE")));
+
+        let mut begin = Vec::new();
+        put_cstr(&mut begin, "BEGIN");
+        send_message(&mut client, b'Q', &begin).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'T']);
+
+        let sql =
+            "INSERT INTO default_rows (id, code, note) VALUES ($1, DEFAULT, $2), ($3, $4, $5)";
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "batch");
+        put_cstr(&mut parse, sql);
+        put_i16(&mut parse, 0);
+        send_message(&mut client, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "batch_portal");
+        put_cstr(&mut bind, "batch");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 5);
+        for value in ["1", "first", "2", "15", "second"] {
+            put_i32(&mut bind, value.len() as i32);
+            bind.extend_from_slice(value.as_bytes());
+        }
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "batch_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let inserted = read_until_ready(&mut client);
+        assert_eq!(inserted.last().unwrap().1, [b'T']);
+        assert!(inserted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 2")));
+
+        let mut rollback = Vec::new();
+        put_cstr(&mut rollback, "ROLLBACK");
+        send_message(&mut client, b'Q', &rollback).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'I']);
+
+        let mut begin = Vec::new();
+        put_cstr(&mut begin, "BEGIN");
+        send_message(&mut client, b'Q', &begin).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'T']);
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "committed_portal");
+        put_cstr(&mut bind, "batch");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 5);
+        for value in ["1", "first", "2", "15", "second"] {
+            put_i32(&mut bind, value.len() as i32);
+            bind.extend_from_slice(value.as_bytes());
+        }
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "committed_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let inserted = read_until_ready(&mut client);
+        assert_eq!(inserted.last().unwrap().1, [b'T']);
+        assert!(inserted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 2")));
+
+        let mut commit = Vec::new();
+        put_cstr(&mut commit, "COMMIT");
+        send_message(&mut client, b'Q', &commit).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'I']);
+
+        let mut begin = Vec::new();
+        put_cstr(&mut begin, "BEGIN");
+        send_message(&mut client, b'Q', &begin).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'T']);
+
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "conflict");
+        put_cstr(&mut parse, sql);
+        put_i16(&mut parse, 0);
+        send_message(&mut client, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "conflict_portal");
+        put_cstr(&mut bind, "conflict");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 5);
+        for value in ["3", "third", "4", "16", "fourth"] {
+            put_i32(&mut bind, value.len() as i32);
+            bind.extend_from_slice(value.as_bytes());
+        }
+        put_i16(&mut bind, 0);
+        send_message(&mut client, b'B', &bind).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "conflict_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut client, b'E', &execute).unwrap();
+        send_message(&mut client, b'S', &[]).unwrap();
+        let failed = read_until_ready(&mut client);
+        assert_eq!(failed.last().unwrap().1, [b'E']);
+        let error = failed
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+            .unwrap();
+        assert!(error.contains("23505"), "{error}");
+
+        let mut rollback = Vec::new();
+        put_cstr(&mut rollback, "ROLLBACK");
+        send_message(&mut client, b'Q', &rollback).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'I']);
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+
+        let table = qdb_storage::open_table(&root, "default_rows").unwrap();
+        assert_eq!(table.columns[0], vec![Scalar::Long(1), Scalar::Long(2)]);
+        assert_eq!(table.columns[1], vec![Scalar::Long(14), Scalar::Long(15)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extended_query_update_and_delete_commit_or_rollback_as_one_transaction() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-update-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            connection_loop(&mut stream, &server_root).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut startup = Vec::new();
+        put_i32(&mut startup, PROTOCOL_V3);
+        startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+        let mut packet = Vec::new();
+        put_i32(&mut packet, startup.len() as i32 + 4);
+        packet.extend_from_slice(&startup);
+        client.write_all(&packet).unwrap();
+        read_until_ready(&mut client);
+
+        let mut create = Vec::new();
+        put_cstr(
+            &mut create,
+            "CREATE TABLE wire_rows (id bigint PRIMARY KEY, value text NOT NULL)",
+        );
+        send_message(&mut client, b'Q', &create).unwrap();
+        assert!(read_until_ready(&mut client)
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("CREATE TABLE")));
+        let mut seed = Vec::new();
+        put_cstr(
+            &mut seed,
+            "INSERT INTO wire_rows (id, value) VALUES (1, 'one'), (2, 'two')",
+        );
+        send_message(&mut client, b'Q', &seed).unwrap();
+        assert!(read_until_ready(&mut client)
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 2")));
+
+        let run_extended =
+            |client: &mut TcpStream, statement: &str, portal: &str, sql: &str, values: &[&str]| {
+                let mut parse = Vec::new();
+                put_cstr(&mut parse, statement);
+                put_cstr(&mut parse, sql);
+                put_i16(&mut parse, 0);
+                send_message(client, b'P', &parse).unwrap();
+                let mut bind = Vec::new();
+                put_cstr(&mut bind, portal);
+                put_cstr(&mut bind, statement);
+                put_i16(&mut bind, 0);
+                put_i16(&mut bind, values.len() as i16);
+                for value in values {
+                    put_i32(&mut bind, value.len() as i32);
+                    bind.extend_from_slice(value.as_bytes());
+                }
+                put_i16(&mut bind, 0);
+                send_message(client, b'B', &bind).unwrap();
+                let mut execute = Vec::new();
+                put_cstr(&mut execute, portal);
+                put_i32(&mut execute, 0);
+                send_message(client, b'E', &execute).unwrap();
+                send_message(client, b'S', &[]).unwrap();
+                read_until_ready(client)
+            };
+        let update_sql = "UPDATE wire_rows SET value = $1 WHERE id = $2";
+        let delete_sql = "DELETE FROM wire_rows WHERE id = $1";
+
+        let mut begin = Vec::new();
+        put_cstr(&mut begin, "BEGIN");
+        send_message(&mut client, b'Q', &begin).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'T']);
+        let updated = run_extended(
+            &mut client,
+            "rollback_update",
+            "rollback_update_portal",
+            update_sql,
+            &["rolled back", "1"],
+        );
+        assert_eq!(updated.last().unwrap().1, [b'T']);
+        assert!(updated
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let deleted = run_extended(
+            &mut client,
+            "rollback_delete",
+            "rollback_delete_portal",
+            delete_sql,
+            &["2"],
+        );
+        assert_eq!(deleted.last().unwrap().1, [b'T']);
+        assert!(deleted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+        let mut rollback = Vec::new();
+        put_cstr(&mut rollback, "ROLLBACK");
+        send_message(&mut client, b'Q', &rollback).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'I']);
+
+        let mut begin = Vec::new();
+        put_cstr(&mut begin, "BEGIN");
+        send_message(&mut client, b'Q', &begin).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'T']);
+        let updated = run_extended(
+            &mut client,
+            "commit_update",
+            "commit_update_portal",
+            update_sql,
+            &["committed", "1"],
+        );
+        assert_eq!(updated.last().unwrap().1, [b'T']);
+        assert!(updated
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let deleted = run_extended(
+            &mut client,
+            "commit_delete",
+            "commit_delete_portal",
+            delete_sql,
+            &["2"],
+        );
+        assert_eq!(deleted.last().unwrap().1, [b'T']);
+        assert!(deleted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+        let mut commit = Vec::new();
+        put_cstr(&mut commit, "COMMIT");
+        send_message(&mut client, b'Q', &commit).unwrap();
+        assert_eq!(read_until_ready(&mut client).last().unwrap().1, [b'I']);
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+
+        let table = qdb_storage::open_table(&root, "wire_rows").unwrap();
+        assert_eq!(table.columns[0], vec![Scalar::Long(1)]);
+        assert_eq!(table.columns[1], vec![Scalar::Text("committed".into())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extended_query_savepoint_restores_update_delete_and_release_commits_changes() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-savepoint-crud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            connection_loop(&mut stream, &server_root).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut startup = Vec::new();
+        put_i32(&mut startup, PROTOCOL_V3);
+        startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+        let mut packet = Vec::new();
+        put_i32(&mut packet, startup.len() as i32 + 4);
+        packet.extend_from_slice(&startup);
+        client.write_all(&packet).unwrap();
+        read_until_ready(&mut client);
+
+        let mut create = Vec::new();
+        put_cstr(
+            &mut create,
+            "CREATE TABLE savepoint_rows (id bigint PRIMARY KEY, value text NOT NULL)",
+        );
+        send_message(&mut client, b'Q', &create).unwrap();
+        assert!(read_until_ready(&mut client)
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("CREATE TABLE")));
+        let mut seed = Vec::new();
+        put_cstr(
+            &mut seed,
+            "INSERT INTO savepoint_rows (id, value) VALUES (1, 'initial'), (2, 'two')",
+        );
+        send_message(&mut client, b'Q', &seed).unwrap();
+        assert!(read_until_ready(&mut client)
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 2")));
+
+        let run_query = |client: &mut TcpStream, query: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, query);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        let run_extended =
+            |client: &mut TcpStream, statement: &str, portal: &str, sql: &str, values: &[&str]| {
+                let mut parse = Vec::new();
+                put_cstr(&mut parse, statement);
+                put_cstr(&mut parse, sql);
+                put_i16(&mut parse, 0);
+                send_message(client, b'P', &parse).unwrap();
+                let mut bind = Vec::new();
+                put_cstr(&mut bind, portal);
+                put_cstr(&mut bind, statement);
+                put_i16(&mut bind, 0);
+                put_i16(&mut bind, values.len() as i16);
+                for value in values {
+                    put_i32(&mut bind, value.len() as i32);
+                    bind.extend_from_slice(value.as_bytes());
+                }
+                put_i16(&mut bind, 0);
+                send_message(client, b'B', &bind).unwrap();
+                let mut execute = Vec::new();
+                put_cstr(&mut execute, portal);
+                put_i32(&mut execute, 0);
+                send_message(client, b'E', &execute).unwrap();
+                send_message(client, b'S', &[]).unwrap();
+                read_until_ready(client)
+            };
+        let check_command = |messages: &[(u8, Vec<u8>)], tag: &str| {
+            assert_eq!(messages.last().unwrap().1, [b'T']);
+            assert!(messages
+                .iter()
+                .any(|(kind, body)| *kind == b'C' && cstr(body) == Some(tag)));
+        };
+
+        check_command(&run_query(&mut client, "BEGIN"), "BEGIN");
+        let updated = run_extended(
+            &mut client,
+            "outer_update",
+            "outer_update_portal",
+            "UPDATE savepoint_rows SET value = $1 WHERE id = $2",
+            &["outer", "1"],
+        );
+        check_command(&updated, "UPDATE 1");
+        check_command(
+            &run_query(&mut client, "SAVEPOINT before_inner"),
+            "SAVEPOINT",
+        );
+        let updated = run_extended(
+            &mut client,
+            "inner_update",
+            "inner_update_portal",
+            "UPDATE savepoint_rows SET value = $1 WHERE id = $2",
+            &["inner", "1"],
+        );
+        check_command(&updated, "UPDATE 1");
+        let deleted = run_extended(
+            &mut client,
+            "inner_delete",
+            "inner_delete_portal",
+            "DELETE FROM savepoint_rows WHERE id = $1",
+            &["2"],
+        );
+        check_command(&deleted, "DELETE 1");
+        check_command(
+            &run_query(&mut client, "ROLLBACK TO SAVEPOINT before_inner"),
+            "ROLLBACK",
+        );
+
+        let restored = run_extended(
+            &mut client,
+            "inspect_restored_update",
+            "inspect_restored_update_portal",
+            "SELECT value FROM savepoint_rows WHERE id = $1",
+            &["1"],
+        );
+        assert_eq!(restored.last().unwrap().1, [b'T'], "{restored:?}");
+        let row = restored.iter().find(|(kind, _)| *kind == b'D').unwrap();
+        assert!(row.1.windows(5).any(|window| window == b"outer"), "{row:?}");
+        let restored_delete = run_extended(
+            &mut client,
+            "inspect_restored_delete",
+            "inspect_restored_delete_portal",
+            "SELECT value FROM savepoint_rows WHERE id = $1",
+            &["2"],
+        );
+        assert_eq!(restored_delete.last().unwrap().1, [b'T']);
+        let row = restored_delete
+            .iter()
+            .find(|(kind, _)| *kind == b'D')
+            .unwrap();
+        assert!(row.1.windows(3).any(|window| window == b"two"), "{row:?}");
+
+        check_command(
+            &run_query(&mut client, "SAVEPOINT released_changes"),
+            "SAVEPOINT",
+        );
+        let updated = run_extended(
+            &mut client,
+            "released_update",
+            "released_update_portal",
+            "UPDATE savepoint_rows SET value = $1 WHERE id = $2",
+            &["released", "1"],
+        );
+        check_command(&updated, "UPDATE 1");
+        let deleted = run_extended(
+            &mut client,
+            "released_delete",
+            "released_delete_portal",
+            "DELETE FROM savepoint_rows WHERE id = $1",
+            &["2"],
+        );
+        check_command(&deleted, "DELETE 1");
+        check_command(
+            &run_query(&mut client, "RELEASE SAVEPOINT released_changes"),
+            "RELEASE",
+        );
+        let committed = run_query(&mut client, "COMMIT");
+        assert_eq!(committed.last().unwrap().1, [b'I']);
+        assert!(committed
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+
+        let table = qdb_storage::open_table(&root, "savepoint_rows").unwrap();
+        assert_eq!(table.columns[0], vec![Scalar::Long(1)]);
+        assert_eq!(table.columns[1], vec![Scalar::Text("released".into())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extended_query_nested_savepoints_rollback_and_commit_atomically() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-savepoint-unique-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            connection_loop(&mut stream, &server_root).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut startup = Vec::new();
+        put_i32(&mut startup, PROTOCOL_V3);
+        startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+        let mut packet = Vec::new();
+        put_i32(&mut packet, startup.len() as i32 + 4);
+        packet.extend_from_slice(&startup);
+        client.write_all(&packet).unwrap();
+        read_until_ready(&mut client);
+
+        let mut create = Vec::new();
+        put_cstr(
+            &mut create,
+            "CREATE TABLE savepoint_unique_rows (id bigint PRIMARY KEY, code bigint UNIQUE, value text NOT NULL)",
+        );
+        send_message(&mut client, b'Q', &create).unwrap();
+        assert!(read_until_ready(&mut client)
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("CREATE TABLE")));
+        let mut seed = Vec::new();
+        put_cstr(
+            &mut seed,
+            "INSERT INTO savepoint_unique_rows VALUES (1, 10, 'first'), (2, 20, 'second'), (3, 30, 'third')",
+        );
+        send_message(&mut client, b'Q', &seed).unwrap();
+        assert!(read_until_ready(&mut client)
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 3")));
+
+        let run_query = |client: &mut TcpStream, query: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, query);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        for sql in [
+            "CREATE TABLE savepoint_fk_parents (id bigint PRIMARY KEY)",
+            "INSERT INTO savepoint_fk_parents VALUES (1)",
+            "CREATE TABLE savepoint_fk_children (id bigint PRIMARY KEY, parent_id bigint NOT NULL, value text NOT NULL, CONSTRAINT savepoint_fk_children_parent_fk FOREIGN KEY (parent_id) REFERENCES savepoint_fk_parents(id) DEFERRABLE INITIALLY IMMEDIATE)",
+            "INSERT INTO savepoint_fk_children VALUES (1, 1, 'committed')",
+            "CREATE TABLE savepoint_deferred_fk_children (id bigint PRIMARY KEY, parent_id bigint NOT NULL, value text NOT NULL, CONSTRAINT savepoint_deferred_fk_children_parent_fk FOREIGN KEY (parent_id) REFERENCES savepoint_fk_parents(id) DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TABLE savepoint_deferred_unique_rows (id bigint PRIMARY KEY, code bigint, CONSTRAINT savepoint_deferred_unique_rows_code_key UNIQUE (code) DEFERRABLE INITIALLY DEFERRED)",
+        ] {
+            let result = run_query(&mut client, sql);
+            assert!(!result.iter().any(|(kind, _)| *kind == b'E'), "{sql}");
+            assert_eq!(result.last().unwrap().1, [b'I']);
+        }
+        let run_extended =
+            |client: &mut TcpStream, statement: &str, portal: &str, sql: &str, values: &[&str]| {
+                let mut parse = Vec::new();
+                put_cstr(&mut parse, statement);
+                put_cstr(&mut parse, sql);
+                put_i16(&mut parse, 0);
+                send_message(client, b'P', &parse).unwrap();
+                let mut bind = Vec::new();
+                put_cstr(&mut bind, portal);
+                put_cstr(&mut bind, statement);
+                put_i16(&mut bind, 0);
+                put_i16(&mut bind, values.len() as i16);
+                for value in values {
+                    put_i32(&mut bind, value.len() as i32);
+                    bind.extend_from_slice(value.as_bytes());
+                }
+                put_i16(&mut bind, 0);
+                send_message(client, b'B', &bind).unwrap();
+                let mut execute = Vec::new();
+                put_cstr(&mut execute, portal);
+                put_i32(&mut execute, 0);
+                send_message(client, b'E', &execute).unwrap();
+                send_message(client, b'S', &[]).unwrap();
+                read_until_ready(client)
+            };
+
+        let begun = run_query(&mut client, "BEGIN");
+        assert_eq!(begun.last().unwrap().1, [b'T']);
+        let updated = run_extended(
+            &mut client,
+            "prior_write",
+            "prior_write_portal",
+            "UPDATE savepoint_unique_rows SET value = $1 WHERE id = $2",
+            &["kept", "1"],
+        );
+        assert_eq!(updated.last().unwrap().1, [b'T']);
+        assert!(updated
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        assert!(run_query(&mut client, "SAVEPOINT outer_mark")
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("SAVEPOINT")));
+        let updated_in_outer = run_extended(
+            &mut client,
+            "outer_write",
+            "outer_write_portal",
+            "UPDATE savepoint_unique_rows SET value = $1 WHERE id = $2",
+            &["outer", "2"],
+        );
+        assert_eq!(updated_in_outer.last().unwrap().1, [b'T']);
+        assert!(updated_in_outer
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let deleted_in_outer = run_extended(
+            &mut client,
+            "outer_delete",
+            "outer_delete_portal",
+            "DELETE FROM savepoint_unique_rows WHERE id = $1",
+            &["3"],
+        );
+        assert_eq!(deleted_in_outer.last().unwrap().1, [b'T']);
+        assert!(deleted_in_outer
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+        assert!(run_query(&mut client, "SAVEPOINT inner_mark")
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("SAVEPOINT")));
+        let updated_in_inner = run_extended(
+            &mut client,
+            "inner_write",
+            "inner_write_portal",
+            "UPDATE savepoint_unique_rows SET value = $1 WHERE id = $2",
+            &["inner", "2"],
+        );
+        assert_eq!(updated_in_inner.last().unwrap().1, [b'T']);
+        assert!(updated_in_inner
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let released_inner = run_query(&mut client, "RELEASE SAVEPOINT inner_mark");
+        assert_eq!(released_inner.last().unwrap().1, [b'T']);
+        assert!(released_inner
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("RELEASE")));
+
+        let failed = run_extended(
+            &mut client,
+            "conflicting_write",
+            "conflicting_write_portal",
+            "UPDATE savepoint_unique_rows SET code = $1 WHERE id = $2",
+            &["10", "2"],
+        );
+        assert_eq!(failed.last().unwrap().1, [b'E']);
+        let error = failed
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+            .unwrap();
+        assert!(error.contains("23505"), "{error}");
+
+        let rolled_back_to = run_query(&mut client, "ROLLBACK TO SAVEPOINT outer_mark");
+        assert_eq!(rolled_back_to.last().unwrap().1, [b'T']);
+        assert!(rolled_back_to
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+        let restored_update = run_extended(
+            &mut client,
+            "inspect_outer_rollback",
+            "inspect_outer_rollback_portal",
+            "SELECT value FROM savepoint_unique_rows WHERE id = $1",
+            &["2"],
+        );
+        assert_eq!(restored_update.last().unwrap().1, [b'T']);
+        let row = restored_update
+            .iter()
+            .find(|(kind, _)| *kind == b'D')
+            .unwrap();
+        assert!(
+            row.1.windows(6).any(|window| window == b"second"),
+            "{row:?}"
+        );
+        let restored_delete = run_extended(
+            &mut client,
+            "inspect_outer_delete_rollback",
+            "inspect_outer_delete_rollback_portal",
+            "SELECT value FROM savepoint_unique_rows WHERE id = $1",
+            &["3"],
+        );
+        assert_eq!(restored_delete.last().unwrap().1, [b'T']);
+        let row = restored_delete
+            .iter()
+            .find(|(kind, _)| *kind == b'D')
+            .unwrap();
+        assert!(row.1.windows(5).any(|window| window == b"third"), "{row:?}");
+        let recovered = run_extended(
+            &mut client,
+            "recovered_write",
+            "recovered_write_portal",
+            "UPDATE savepoint_unique_rows SET value = $1 WHERE id = $2",
+            &["recovered", "3"],
+        );
+        assert_eq!(recovered.last().unwrap().1, [b'T']);
+        assert!(recovered
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let committed = run_query(&mut client, "COMMIT");
+        assert_eq!(committed.last().unwrap().1, [b'I']);
+
+        let begun = run_query(&mut client, "BEGIN");
+        assert_eq!(begun.last().unwrap().1, [b'T']);
+        let savepoint = run_query(&mut client, "SAVEPOINT tx_changes");
+        assert!(savepoint
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("SAVEPOINT")));
+        let updated = run_extended(
+            &mut client,
+            "transaction_update",
+            "transaction_update_portal",
+            "UPDATE savepoint_unique_rows SET value = $1 WHERE id = $2",
+            &["transaction rollback", "1"],
+        );
+        assert_eq!(updated.last().unwrap().1, [b'T']);
+        assert!(updated
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let nested = run_query(&mut client, "SAVEPOINT released_changes");
+        assert!(nested
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("SAVEPOINT")));
+        let deleted = run_extended(
+            &mut client,
+            "transaction_delete",
+            "transaction_delete_portal",
+            "DELETE FROM savepoint_unique_rows WHERE id = $1",
+            &["2"],
+        );
+        assert_eq!(deleted.last().unwrap().1, [b'T']);
+        assert!(deleted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+        let release_nested = run_query(&mut client, "RELEASE SAVEPOINT released_changes");
+        assert!(release_nested
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("RELEASE")));
+        let release_outer = run_query(&mut client, "RELEASE SAVEPOINT tx_changes");
+        assert!(release_outer
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("RELEASE")));
+        let rolled_back = run_query(&mut client, "ROLLBACK");
+        assert_eq!(rolled_back.last().unwrap().1, [b'I']);
+        assert!(rolled_back
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+
+        assert_eq!(run_query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(
+            run_query(&mut client, "SAVEPOINT released_parent")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert_eq!(
+            run_query(&mut client, "SAVEPOINT released_child")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let nested_update = run_extended(
+            &mut client,
+            "nested_release_update",
+            "nested_release_update_portal",
+            "UPDATE savepoint_unique_rows SET value = $1 WHERE id = $2",
+            &["released parent", "1"],
+        );
+        assert_eq!(nested_update.last().unwrap().1, [b'T']);
+        let released_parent = run_query(&mut client, "RELEASE SAVEPOINT released_parent");
+        assert_eq!(released_parent.last().unwrap().1, [b'T']);
+        assert!(released_parent
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("RELEASE")));
+        let released_child_rollback =
+            run_query(&mut client, "ROLLBACK TO SAVEPOINT released_child");
+        assert_eq!(released_child_rollback.last().unwrap().1, [b'E']);
+        let failed_savepoint_recovery = run_query(&mut client, "SELECT 1");
+        assert_eq!(failed_savepoint_recovery.last().unwrap().1, [b'E']);
+        assert!(failed_savepoint_recovery.iter().any(|(kind, body)| {
+            *kind == b'E'
+                && body
+                    .windows(b"C25P02\0".len())
+                    .any(|field| field == b"C25P02\0")
+        }));
+        assert_eq!(run_query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        assert_eq!(run_query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(
+            run_query(&mut client, "SAVEPOINT repeated_mark")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let outer_duplicate_update = run_extended(
+            &mut client,
+            "duplicate_outer_update",
+            "duplicate_outer_update_portal",
+            "UPDATE savepoint_unique_rows SET value = $1 WHERE id = $2",
+            &["outer duplicate", "1"],
+        );
+        assert_eq!(outer_duplicate_update.last().unwrap().1, [b'T']);
+        assert_eq!(
+            run_query(&mut client, "SAVEPOINT repeated_mark")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let inner_duplicate_update = run_extended(
+            &mut client,
+            "duplicate_inner_update",
+            "duplicate_inner_update_portal",
+            "UPDATE savepoint_unique_rows SET value = $1 WHERE id = $2",
+            &["inner duplicate", "1"],
+        );
+        assert_eq!(inner_duplicate_update.last().unwrap().1, [b'T']);
+        assert_eq!(
+            run_query(&mut client, "RELEASE SAVEPOINT repeated_mark")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert_eq!(
+            run_query(&mut client, "ROLLBACK TO SAVEPOINT repeated_mark")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let duplicate_name_outer_restored = run_extended(
+            &mut client,
+            "duplicate_name_outer_inspect",
+            "duplicate_name_outer_inspect_portal",
+            "SELECT value FROM savepoint_unique_rows WHERE id = $1",
+            &["1"],
+        );
+        let restored_row = duplicate_name_outer_restored
+            .iter()
+            .find(|(kind, _)| *kind == b'D')
+            .unwrap();
+        assert!(restored_row
+            .1
+            .windows(b"kept".len())
+            .any(|value| value == b"kept"));
+        assert_eq!(run_query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        assert_eq!(run_query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(
+            run_query(&mut client, "SAVEPOINT repeated_rollback")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let before_inner = run_extended(
+            &mut client,
+            "repeated_rollback_outer_update",
+            "repeated_rollback_outer_update_portal",
+            "UPDATE savepoint_unique_rows SET value = $1 WHERE id = $2",
+            &["outer state", "1"],
+        );
+        assert_eq!(before_inner.last().unwrap().1, [b'T']);
+        assert_eq!(
+            run_query(&mut client, "SAVEPOINT repeated_rollback")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let after_inner = run_extended(
+            &mut client,
+            "repeated_rollback_inner_update",
+            "repeated_rollback_inner_update_portal",
+            "UPDATE savepoint_unique_rows SET value = $1 WHERE id = $2",
+            &["inner state", "1"],
+        );
+        assert_eq!(after_inner.last().unwrap().1, [b'T']);
+        for (iteration, expected_value) in ["outer state", "outer state"].into_iter().enumerate() {
+            assert_eq!(
+                run_query(&mut client, "ROLLBACK TO SAVEPOINT repeated_rollback")
+                    .last()
+                    .unwrap()
+                    .1,
+                [b'T']
+            );
+            let inspect_name = format!("repeated_rollback_inspect_{iteration}");
+            let inspect_portal = format!("{inspect_name}_portal");
+            let inspect = run_extended(
+                &mut client,
+                &inspect_name,
+                &inspect_portal,
+                "SELECT value FROM savepoint_unique_rows WHERE id = $1",
+                &["1"],
+            );
+            let row = inspect.iter().find(|(kind, _)| *kind == b'D').unwrap();
+            assert!(row
+                .1
+                .windows(expected_value.len())
+                .any(|value| value == expected_value.as_bytes()));
+            let update_name = format!("repeated_rollback_inner_update_again_{iteration}");
+            let update_portal = format!("{update_name}_portal");
+            let another_inner_update = run_extended(
+                &mut client,
+                &update_name,
+                &update_portal,
+                "UPDATE savepoint_unique_rows SET value = $1 WHERE id = $2",
+                &["inner state again", "1"],
+            );
+            assert_eq!(another_inner_update.last().unwrap().1, [b'T']);
+        }
+        assert_eq!(run_query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        assert_eq!(run_query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let inspect_savepoint_value =
+            |client: &mut TcpStream, suffix: &str, expected_value: &str| {
+                let statement = format!("three_repeated_savepoints_inspect_{suffix}");
+                let portal = format!("{statement}_portal");
+                let result = run_extended(
+                    client,
+                    &statement,
+                    &portal,
+                    "SELECT value FROM savepoint_unique_rows WHERE id = $1",
+                    &["1"],
+                );
+                let row = result.iter().find(|(kind, _)| *kind == b'D').unwrap();
+                assert!(row
+                    .1
+                    .windows(expected_value.len())
+                    .any(|value| value == expected_value.as_bytes()));
+            };
+        let update_savepoint_value = |client: &mut TcpStream, suffix: &str, value: &str| {
+            let statement = format!("three_repeated_savepoints_update_{suffix}");
+            let portal = format!("{statement}_portal");
+            let result = run_extended(
+                client,
+                &statement,
+                &portal,
+                "UPDATE savepoint_unique_rows SET value = $1 WHERE id = $2",
+                &[value, "1"],
+            );
+            assert_eq!(result.last().unwrap().1, [b'T']);
+        };
+        for value in ["savepoint A", "savepoint B", "savepoint C"] {
+            assert_eq!(
+                run_query(&mut client, "SAVEPOINT three_repeated")
+                    .last()
+                    .unwrap()
+                    .1,
+                [b'T']
+            );
+            update_savepoint_value(&mut client, value, value);
+        }
+        assert_eq!(
+            run_query(&mut client, "SAVEPOINT discarded_after_C")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        update_savepoint_value(&mut client, "after_C", "after C");
+        assert_eq!(
+            run_query(&mut client, "ROLLBACK TO SAVEPOINT three_repeated")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        inspect_savepoint_value(&mut client, "C_rollback", "savepoint B");
+        update_savepoint_value(
+            &mut client,
+            "after_first_C_rollback",
+            "after first rollback",
+        );
+        assert_eq!(
+            run_query(&mut client, "ROLLBACK TO SAVEPOINT three_repeated")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        inspect_savepoint_value(&mut client, "C_second_rollback", "savepoint B");
+        assert_eq!(
+            run_query(&mut client, "RELEASE SAVEPOINT three_repeated")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert_eq!(
+            run_query(&mut client, "ROLLBACK TO SAVEPOINT three_repeated")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        inspect_savepoint_value(&mut client, "B_rollback", "savepoint A");
+        assert_eq!(
+            run_query(&mut client, "RELEASE SAVEPOINT three_repeated")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert_eq!(
+            run_query(&mut client, "ROLLBACK TO SAVEPOINT three_repeated")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        inspect_savepoint_value(&mut client, "A_rollback", "kept");
+        let discarded_descendant = run_query(&mut client, "RELEASE SAVEPOINT discarded_after_C");
+        assert_eq!(discarded_descendant.last().unwrap().1, [b'E']);
+        assert_eq!(run_query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        assert_eq!(run_query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        for value in ["failure_outer", "failure_middle", "failure_inner"] {
+            assert_eq!(
+                run_query(&mut client, "SAVEPOINT repeated_failure")
+                    .last()
+                    .unwrap()
+                    .1,
+                [b'T']
+            );
+            let update = run_query(
+                &mut client,
+                &format!("UPDATE savepoint_unique_rows SET value = '{value}' WHERE id = 1"),
+            );
+            assert_eq!(update.last().unwrap().1, [b'T']);
+        }
+        assert_eq!(
+            run_query(&mut client, "RELEASE SAVEPOINT repeated_failure")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        for iteration in 0..2 {
+            let failed_update = run_query(
+                &mut client,
+                "UPDATE savepoint_unique_rows SET code = 20 WHERE id = 1",
+            );
+            assert_eq!(failed_update.last().unwrap().1, [b'E']);
+            let error = failed_update
+                .iter()
+                .find(|(kind, _)| *kind == b'E')
+                .unwrap();
+            assert!(error
+                .1
+                .windows(b"C23505\0".len())
+                .any(|field| field == b"C23505\0"));
+            assert_eq!(
+                run_query(&mut client, "ROLLBACK TO SAVEPOINT repeated_failure")
+                    .last()
+                    .unwrap()
+                    .1,
+                [b'T']
+            );
+            let inspect = run_query(
+                &mut client,
+                "SELECT value FROM savepoint_unique_rows WHERE id = 1",
+            );
+            let row = inspect.iter().find(|(kind, _)| *kind == b'D').unwrap();
+            assert!(row
+                .1
+                .windows(b"failure_outer".len())
+                .any(|value| value == b"failure_outer"));
+            if iteration == 0 {
+                let syntax_error = run_query(
+                    &mut client,
+                    "SELEC value FROM savepoint_unique_rows WHERE id = 1",
+                );
+                assert_eq!(syntax_error.last().unwrap().1, [b'E']);
+                let error = syntax_error.iter().find(|(kind, _)| *kind == b'E').unwrap();
+                assert!(error
+                    .1
+                    .windows(b"C00000\0".len())
+                    .any(|field| field == b"C00000\0"));
+                assert_eq!(
+                    run_query(&mut client, "ROLLBACK TO SAVEPOINT repeated_failure")
+                        .last()
+                        .unwrap()
+                        .1,
+                    [b'T']
+                );
+                let inspect_again = run_query(
+                    &mut client,
+                    "SELECT value FROM savepoint_unique_rows WHERE id = 1",
+                );
+                let row = inspect_again
+                    .iter()
+                    .find(|(kind, _)| *kind == b'D')
+                    .unwrap();
+                assert!(row
+                    .1
+                    .windows(b"failure_outer".len())
+                    .any(|value| value == b"failure_outer"));
+                let not_null_error = run_query(
+                    &mut client,
+                    "UPDATE savepoint_unique_rows SET value = NULL WHERE id = 1",
+                );
+                assert_eq!(not_null_error.last().unwrap().1, [b'E']);
+                let error = not_null_error
+                    .iter()
+                    .find(|(kind, _)| *kind == b'E')
+                    .unwrap();
+                assert!(error
+                    .1
+                    .windows(b"C23502\0".len())
+                    .any(|field| field == b"C23502\0"));
+                assert_eq!(
+                    run_query(&mut client, "ROLLBACK TO SAVEPOINT repeated_failure")
+                        .last()
+                        .unwrap()
+                        .1,
+                    [b'T']
+                );
+                let inspect_after_not_null = run_query(
+                    &mut client,
+                    "SELECT value FROM savepoint_unique_rows WHERE id = 1",
+                );
+                let row = inspect_after_not_null
+                    .iter()
+                    .find(|(kind, _)| *kind == b'D')
+                    .unwrap();
+                assert!(row
+                    .1
+                    .windows(b"failure_outer".len())
+                    .any(|value| value == b"failure_outer"));
+            }
+        }
+        assert_eq!(
+            run_query(&mut client, "RELEASE SAVEPOINT repeated_failure")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert_eq!(
+            run_query(&mut client, "ROLLBACK TO SAVEPOINT repeated_failure")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let initial_value_restored = run_query(
+            &mut client,
+            "SELECT value FROM savepoint_unique_rows WHERE id = 1",
+        );
+        let row = initial_value_restored
+            .iter()
+            .find(|(kind, _)| *kind == b'D')
+            .unwrap();
+        assert!(row.1.windows(b"kept".len()).any(|value| value == b"kept"));
+        assert_eq!(run_query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        let check_fk_command = |messages: &[(u8, Vec<u8>)], tag: &str| {
+            assert_eq!(messages.last().unwrap().1, [b'T']);
+            assert!(messages
+                .iter()
+                .any(|(kind, body)| *kind == b'C' && cstr(body) == Some(tag)));
+        };
+        check_fk_command(&run_query(&mut client, "BEGIN"), "BEGIN");
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT repeated_fk"),
+            "SAVEPOINT",
+        );
+        let updated_fk_outer = run_extended(
+            &mut client,
+            "repeated_fk_outer_update",
+            "repeated_fk_outer_update_portal",
+            "UPDATE savepoint_fk_children SET value = $1 WHERE id = $2",
+            &["outer fk", "1"],
+        );
+        check_fk_command(&updated_fk_outer, "UPDATE 1");
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT repeated_fk"),
+            "SAVEPOINT",
+        );
+        let updated_fk_inner = run_extended(
+            &mut client,
+            "repeated_fk_inner_update",
+            "repeated_fk_inner_update_portal",
+            "UPDATE savepoint_fk_children SET value = $1 WHERE id = $2",
+            &["inner fk", "1"],
+        );
+        check_fk_command(&updated_fk_inner, "UPDATE 1");
+        check_fk_command(
+            &run_query(&mut client, "RELEASE SAVEPOINT repeated_fk"),
+            "RELEASE",
+        );
+        let invalid_fk = run_query(
+            &mut client,
+            "INSERT INTO savepoint_fk_children VALUES (2, 999, 'invalid')",
+        );
+        assert_eq!(invalid_fk.last().unwrap().1, [b'E']);
+        let error = invalid_fk.iter().find(|(kind, _)| *kind == b'E').unwrap();
+        assert!(error
+            .1
+            .windows(b"C23503\0".len())
+            .any(|field| field == b"C23503\0"));
+        assert_eq!(
+            run_query(&mut client, "ROLLBACK TO SAVEPOINT repeated_fk")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let recovered_fk_row = run_query(
+            &mut client,
+            "SELECT value FROM savepoint_fk_children WHERE id = 1",
+        );
+        let row = recovered_fk_row
+            .iter()
+            .find(|(kind, _)| *kind == b'D')
+            .unwrap();
+        assert!(row
+            .1
+            .windows(b"committed".len())
+            .any(|value| value == b"committed"));
+        let valid_fk_insert = run_query(
+            &mut client,
+            "INSERT INTO savepoint_fk_children VALUES (2, 1, 'recovered')",
+        );
+        assert_eq!(valid_fk_insert.last().unwrap().1, [b'T']);
+        assert_eq!(run_query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        check_fk_command(&run_query(&mut client, "BEGIN"), "BEGIN");
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT repeated_deferred_fk"),
+            "SAVEPOINT",
+        );
+        let deferred_invalid = run_query(
+            &mut client,
+            "INSERT INTO savepoint_deferred_fk_children VALUES (1, 999, 'deferred')",
+        );
+        check_fk_command(&deferred_invalid, "INSERT 0 1");
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT repeated_deferred_fk"),
+            "SAVEPOINT",
+        );
+        let changed_deferred_row = run_query(
+            &mut client,
+            "UPDATE savepoint_deferred_fk_children SET value = 'inner' WHERE id = 1",
+        );
+        check_fk_command(&changed_deferred_row, "UPDATE 1");
+        let failed_deferred_check = run_query(
+            &mut client,
+            "SET CONSTRAINTS savepoint_deferred_fk_children_parent_fk IMMEDIATE",
+        );
+        assert_eq!(failed_deferred_check.last().unwrap().1, [b'E']);
+        let error = failed_deferred_check
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23503\0".len())
+            .any(|field| field == b"C23503\0"));
+        assert_eq!(
+            run_query(&mut client, "ROLLBACK TO SAVEPOINT repeated_deferred_fk")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let restored_deferred_row = run_query(
+            &mut client,
+            "SELECT value FROM savepoint_deferred_fk_children WHERE id = 1",
+        );
+        let row = restored_deferred_row
+            .iter()
+            .find(|(kind, _)| *kind == b'D')
+            .unwrap();
+        assert!(row
+            .1
+            .windows(b"deferred".len())
+            .any(|value| value == b"deferred"));
+        let deferred_mode_restored = run_query(
+            &mut client,
+            "INSERT INTO savepoint_deferred_fk_children VALUES (2, 998, 'also deferred')",
+        );
+        check_fk_command(&deferred_mode_restored, "INSERT 0 1");
+        let failed_deferred_check_again = run_query(
+            &mut client,
+            "SET CONSTRAINTS savepoint_deferred_fk_children_parent_fk IMMEDIATE",
+        );
+        assert_eq!(failed_deferred_check_again.last().unwrap().1, [b'E']);
+        let error = failed_deferred_check_again
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23503\0".len())
+            .any(|field| field == b"C23503\0"));
+        assert_eq!(
+            run_query(&mut client, "ROLLBACK TO SAVEPOINT repeated_deferred_fk")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        // The second rollback keeps the target savepoint, drops its later row,
+        // and restores deferred timing again; the same key can be inserted anew.
+        let deferred_mode_restored_again = run_query(
+            &mut client,
+            "INSERT INTO savepoint_deferred_fk_children VALUES (2, 997, 'deferred again')",
+        );
+        check_fk_command(&deferred_mode_restored_again, "INSERT 0 1");
+        let repair_deferred_rows = run_query(
+            &mut client,
+            "UPDATE savepoint_deferred_fk_children SET parent_id = 1 WHERE id IN (1, 2)",
+        );
+        check_fk_command(&repair_deferred_rows, "UPDATE 2");
+        let successful_deferred_check = run_query(
+            &mut client,
+            "SET CONSTRAINTS savepoint_deferred_fk_children_parent_fk IMMEDIATE",
+        );
+        check_fk_command(&successful_deferred_check, "SET CONSTRAINTS");
+        check_fk_command(
+            &run_query(&mut client, "RELEASE SAVEPOINT repeated_deferred_fk"),
+            "RELEASE",
+        );
+        check_fk_command(
+            &run_query(&mut client, "RELEASE SAVEPOINT repeated_deferred_fk"),
+            "RELEASE",
+        );
+        assert_eq!(run_query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        check_fk_command(&run_query(&mut client, "BEGIN"), "BEGIN");
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT repeated_commit_fk"),
+            "SAVEPOINT",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (3, 999, 'invalid commit')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT repeated_commit_fk"),
+            "SAVEPOINT",
+        );
+        let failed_deferred_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(failed_deferred_commit.last().unwrap().1, [b'I']);
+        let error = failed_deferred_commit
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23503\0".len())
+            .any(|field| field == b"C23503\0"));
+
+        // A failed deferred COMMIT ends the transaction and publishes no row;
+        // reusing id 3 in a new transaction also verifies session recovery.
+        check_fk_command(&run_query(&mut client, "BEGIN"), "BEGIN");
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (3, 1, 'recovered commit')",
+            ),
+            "INSERT 0 1",
+        );
+        let recovered_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(recovered_commit.last().unwrap().1, [b'I']);
+        assert!(recovered_commit
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+
+        check_fk_command(&run_query(&mut client, "BEGIN"), "BEGIN");
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT repeated_commit_unique"),
+            "SAVEPOINT",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (1, 77), (2, 77)",
+            ),
+            "INSERT 0 2",
+        );
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT repeated_commit_unique"),
+            "SAVEPOINT",
+        );
+        let failed_deferred_unique_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(failed_deferred_unique_commit.last().unwrap().1, [b'I']);
+        let error = failed_deferred_unique_commit
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+
+        // The rejected duplicate batch was not published; reuse both IDs and
+        // confirm distinct keys on the same connection.
+        check_fk_command(&run_query(&mut client, "BEGIN"), "BEGIN");
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (1, 77), (2, 78)",
+            ),
+            "INSERT 0 2",
+        );
+        let unique_recovery_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(unique_recovery_commit.last().unwrap().1, [b'I']);
+        assert!(unique_recovery_commit
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+
+        check_fk_command(&run_query(&mut client, "BEGIN"), "BEGIN");
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT mixed_deferred_commit"),
+            "SAVEPOINT",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "UPDATE savepoint_deferred_fk_children SET value = 'unpublished update' WHERE id = 1",
+            ),
+            "UPDATE 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "DELETE FROM savepoint_deferred_unique_rows WHERE id = 2",
+            ),
+            "DELETE 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (4, 999, 'mixed invalid')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (3, 77)",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT mixed_deferred_commit"),
+            "SAVEPOINT",
+        );
+        let failed_mixed_deferred_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(failed_mixed_deferred_commit.last().unwrap().1, [b'I']);
+        let error = failed_mixed_deferred_commit
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(
+            error
+                .1
+                .windows(b"C23503\0".len())
+                .any(|field| field == b"C23503\0")
+                || error
+                    .1
+                    .windows(b"C23505\0".len())
+                    .any(|field| field == b"C23505\0"),
+            "{error:?}"
+        );
+
+        // Both tables recover together: reuse both failed IDs and commit valid
+        // rows in one new transaction on the same connection.
+        check_fk_command(&run_query(&mut client, "BEGIN"), "BEGIN");
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (4, 1, 'mixed recovered')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (3, 79)",
+            ),
+            "INSERT 0 1",
+        );
+        let mixed_recovery_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(mixed_recovery_commit.last().unwrap().1, [b'I']);
+        assert!(mixed_recovery_commit
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+
+        check_fk_command(
+            &run_query(&mut client, "BEGIN ISOLATION LEVEL REPEATABLE READ"),
+            "BEGIN",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (5, 999, 'chain invalid')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (4, 77)",
+            ),
+            "INSERT 0 1",
+        );
+        let failed_chained_commit = run_query(&mut client, "COMMIT AND CHAIN");
+        let error = failed_chained_commit
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(
+            error
+                .1
+                .windows(b"C23503\0".len())
+                .any(|field| field == b"C23503\0")
+                || error
+                    .1
+                    .windows(b"C23505\0".len())
+                    .any(|field| field == b"C23505\0")
+        );
+        assert_eq!(failed_chained_commit.last().unwrap().1, [b'T']);
+        let chained_isolation = run_query(&mut client, "SHOW transaction_isolation");
+        assert_eq!(chained_isolation.last().unwrap().1, [b'T']);
+        assert!(chained_isolation.iter().any(|(kind, body)| *kind == b'D'
+            && body
+                .windows(b"repeatable read".len())
+                .any(|v| v == b"repeatable read")));
+        assert_eq!(run_query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        check_fk_command(&run_query(&mut client, "BEGIN"), "BEGIN");
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (5, 1, 'chain recovered')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (4, 80)",
+            ),
+            "INSERT 0 1",
+        );
+        let chain_recovery_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(chain_recovery_commit.last().unwrap().1, [b'I']);
+        assert!(chain_recovery_commit
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+
+        check_fk_command(
+            &run_query(&mut client, "BEGIN ISOLATION LEVEL SERIALIZABLE"),
+            "BEGIN",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (6, 999, 'rollback chain discarded')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (5, 77)",
+            ),
+            "INSERT 0 1",
+        );
+        let rolled_back_and_chained = run_query(&mut client, "ROLLBACK WORK AND CHAIN");
+        assert_eq!(rolled_back_and_chained.last().unwrap().1, [b'T']);
+        assert!(rolled_back_and_chained
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+        let rollback_chain_isolation = run_query(&mut client, "SHOW transaction_isolation");
+        assert_eq!(rollback_chain_isolation.last().unwrap().1, [b'T']);
+        assert!(rollback_chain_isolation
+            .iter()
+            .any(|(kind, body)| *kind == b'D'
+                && body
+                    .windows(b"serializable".len())
+                    .any(|v| v == b"serializable")));
+
+        // The successor starts with the constraints' initial deferred mode:
+        // both violations can be recreated, repaired, and committed.
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (6, 999, 'rollback chain recovered')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (5, 77)",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(&mut client, "INSERT INTO savepoint_fk_parents VALUES (999)"),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "UPDATE savepoint_deferred_unique_rows SET code = 81 WHERE id = 5",
+            ),
+            "UPDATE 1",
+        );
+        let rollback_chain_recovery_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(rollback_chain_recovery_commit.last().unwrap().1, [b'I']);
+        assert!(rollback_chain_recovery_commit
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+
+        check_fk_command(
+            &run_query(&mut client, "BEGIN ISOLATION LEVEL SERIALIZABLE"),
+            "BEGIN",
+        );
+        check_fk_command(
+            &run_query(&mut client, "SET CONSTRAINTS ALL IMMEDIATE"),
+            "SET CONSTRAINTS",
+        );
+        let reset_mode_chain = run_query(&mut client, "ROLLBACK AND CHAIN");
+        assert_eq!(reset_mode_chain.last().unwrap().1, [b'T']);
+        assert!(reset_mode_chain
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+        let reset_mode_isolation = run_query(&mut client, "SHOW transaction_isolation");
+        assert_eq!(reset_mode_isolation.last().unwrap().1, [b'T']);
+        assert!(reset_mode_isolation.iter().any(|(kind, body)| *kind == b'D'
+            && body
+                .windows(b"serializable".len())
+                .any(|v| v == b"serializable")));
+
+        // The successor restores each constraint's initial deferred mode
+        // instead of inheriting ALL IMMEDIATE from the rolled-back transaction.
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (7, 1000, 'mode chain recovered')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (6, 77)",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_parents VALUES (1000)",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "UPDATE savepoint_deferred_unique_rows SET code = 82 WHERE id = 6",
+            ),
+            "UPDATE 1",
+        );
+        let reset_mode_recovery_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(reset_mode_recovery_commit.last().unwrap().1, [b'I']);
+        assert!(reset_mode_recovery_commit
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+
+        check_fk_command(
+            &run_query(&mut client, "BEGIN ISOLATION LEVEL SERIALIZABLE"),
+            "BEGIN",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "SET CONSTRAINTS savepoint_deferred_fk_children_parent_fk IMMEDIATE",
+            ),
+            "SET CONSTRAINTS",
+        );
+        // The named FK is immediate, while the unrelated UNIQUE remains deferred.
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (7, 77)",
+            ),
+            "INSERT 0 1",
+        );
+        let named_mode_chain = run_query(&mut client, "ROLLBACK AND CHAIN");
+        assert_eq!(named_mode_chain.last().unwrap().1, [b'T']);
+        assert!(named_mode_chain
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+        let named_mode_isolation = run_query(&mut client, "SHOW transaction_isolation");
+        assert_eq!(named_mode_isolation.last().unwrap().1, [b'T']);
+        assert!(named_mode_isolation.iter().any(|(kind, body)| *kind == b'D'
+            && body
+                .windows(b"serializable".len())
+                .any(|v| v == b"serializable")));
+
+        // ROLLBACK AND CHAIN restores the named FK to initially deferred and
+        // leaves the separate UNIQUE initially deferred as well.
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (8, 1001, 'named mode recovered')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (7, 77)",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_parents VALUES (1001)",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "UPDATE savepoint_deferred_unique_rows SET code = 83 WHERE id = 7",
+            ),
+            "UPDATE 1",
+        );
+        let named_mode_recovery_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(named_mode_recovery_commit.last().unwrap().1, [b'I']);
+        assert!(named_mode_recovery_commit
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+
+        check_fk_command(
+            &run_query(&mut client, "BEGIN ISOLATION LEVEL SERIALIZABLE"),
+            "BEGIN",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "SET CONSTRAINTS savepoint_fk_children_parent_fk DEFERRED",
+            ),
+            "SET CONSTRAINTS",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_children VALUES (3, 1002, 'deferred before chain')",
+            ),
+            "INSERT 0 1",
+        );
+        let initially_immediate_chain = run_query(&mut client, "ROLLBACK AND CHAIN");
+        assert_eq!(initially_immediate_chain.last().unwrap().1, [b'T']);
+        assert!(initially_immediate_chain
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+        let initially_immediate_isolation = run_query(&mut client, "SHOW transaction_isolation");
+        assert_eq!(initially_immediate_isolation.last().unwrap().1, [b'T']);
+        assert!(initially_immediate_isolation
+            .iter()
+            .any(|(kind, body)| *kind == b'D'
+                && body
+                    .windows(b"serializable".len())
+                    .any(|v| v == b"serializable")));
+
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT immediate_mode"),
+            "SAVEPOINT",
+        );
+        let immediate_fk_violation = run_query(
+            &mut client,
+            "INSERT INTO savepoint_fk_children VALUES (3, 1002, 'must fail after chain')",
+        );
+        let error = immediate_fk_violation
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23503\0".len())
+            .any(|field| field == b"C23503\0"));
+        assert_eq!(immediate_fk_violation.last().unwrap().1, [b'E']);
+        check_fk_command(
+            &run_query(&mut client, "ROLLBACK TO SAVEPOINT immediate_mode"),
+            "ROLLBACK",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_children VALUES (3, 1, 'immediate restored')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (9, 1002, 'deferred mode preserved')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_parents VALUES (1002)",
+            ),
+            "INSERT 0 1",
+        );
+        let initially_immediate_recovery_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(
+            initially_immediate_recovery_commit.last().unwrap().1,
+            [b'I']
+        );
+        assert!(initially_immediate_recovery_commit
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+
+        check_fk_command(
+            &run_query(&mut client, "BEGIN ISOLATION LEVEL SERIALIZABLE"),
+            "BEGIN",
+        );
+        check_fk_command(
+            &run_query(&mut client, "SET CONSTRAINTS ALL DEFERRED"),
+            "SET CONSTRAINTS",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_children VALUES (4, 1003, 'all deferred before chain')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (8, 77)",
+            ),
+            "INSERT 0 1",
+        );
+        let all_deferred_chain = run_query(&mut client, "ROLLBACK AND CHAIN");
+        assert_eq!(all_deferred_chain.last().unwrap().1, [b'T']);
+        assert!(all_deferred_chain
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+        let all_deferred_isolation = run_query(&mut client, "SHOW transaction_isolation");
+        assert_eq!(all_deferred_isolation.last().unwrap().1, [b'T']);
+        assert!(all_deferred_isolation
+            .iter()
+            .any(|(kind, body)| *kind == b'D'
+                && body
+                    .windows(b"serializable".len())
+                    .any(|v| v == b"serializable")));
+
+        check_fk_command(&run_query(&mut client, "SAVEPOINT all_mode"), "SAVEPOINT");
+        let all_reset_fk_violation = run_query(
+            &mut client,
+            "INSERT INTO savepoint_fk_children VALUES (4, 1003, 'all reset immediate')",
+        );
+        let error = all_reset_fk_violation
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23503\0".len())
+            .any(|field| field == b"C23503\0"));
+        assert_eq!(all_reset_fk_violation.last().unwrap().1, [b'E']);
+        check_fk_command(
+            &run_query(&mut client, "ROLLBACK TO SAVEPOINT all_mode"),
+            "ROLLBACK",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_children VALUES (4, 1, 'all deferred reset')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (10, 1003, 'all deferred fk reset')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (9, 77)",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_parents VALUES (1003)",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "UPDATE savepoint_deferred_unique_rows SET code = 84 WHERE id = 9",
+            ),
+            "UPDATE 1",
+        );
+        let all_deferred_recovery_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(all_deferred_recovery_commit.last().unwrap().1, [b'I']);
+        assert!(all_deferred_recovery_commit
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+
+        check_fk_command(
+            &run_query(&mut client, "BEGIN ISOLATION LEVEL SERIALIZABLE"),
+            "BEGIN",
+        );
+        check_fk_command(
+            &run_query(&mut client, "SET CONSTRAINTS ALL DEFERRED"),
+            "SET CONSTRAINTS",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_children VALUES (5, 1004, 'failed chain immediate fk')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (11, 1004, 'failed chain deferred fk')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (10, 77)",
+            ),
+            "INSERT 0 1",
+        );
+        let failed_all_deferred_chain = run_query(&mut client, "COMMIT AND CHAIN");
+        let error = failed_all_deferred_chain
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(
+            error
+                .1
+                .windows(b"C23503\0".len())
+                .any(|field| field == b"C23503\0")
+                || error
+                    .1
+                    .windows(b"C23505\0".len())
+                    .any(|field| field == b"C23505\0")
+        );
+        assert_eq!(failed_all_deferred_chain.last().unwrap().1, [b'T']);
+        let failed_all_deferred_isolation = run_query(&mut client, "SHOW transaction_isolation");
+        assert_eq!(failed_all_deferred_isolation.last().unwrap().1, [b'T']);
+        assert!(failed_all_deferred_isolation
+            .iter()
+            .any(|(kind, body)| *kind == b'D'
+                && body
+                    .windows(b"serializable".len())
+                    .any(|v| v == b"serializable")));
+
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT failed_chain_mode"),
+            "SAVEPOINT",
+        );
+        let failed_chain_immediate_fk = run_query(
+            &mut client,
+            "INSERT INTO savepoint_fk_children VALUES (5, 1004, 'must fail after failed chain')",
+        );
+        let error = failed_chain_immediate_fk
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23503\0".len())
+            .any(|field| field == b"C23503\0"));
+        assert_eq!(failed_chain_immediate_fk.last().unwrap().1, [b'E']);
+        check_fk_command(
+            &run_query(&mut client, "ROLLBACK TO SAVEPOINT failed_chain_mode"),
+            "ROLLBACK",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_children VALUES (5, 1, 'failed chain immediate restored')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (11, 1004, 'failed chain deferred restored')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (10, 77)",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_parents VALUES (1004)",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "UPDATE savepoint_deferred_unique_rows SET code = 85 WHERE id = 10",
+            ),
+            "UPDATE 1",
+        );
+        let failed_all_deferred_recovery_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(
+            failed_all_deferred_recovery_commit.last().unwrap().1,
+            [b'I']
+        );
+        assert!(failed_all_deferred_recovery_commit
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+
+        check_fk_command(
+            &run_query(&mut client, "BEGIN ISOLATION LEVEL SERIALIZABLE"),
+            "BEGIN",
+        );
+        check_fk_command(
+            &run_query(&mut client, "SET CONSTRAINTS ALL IMMEDIATE"),
+            "SET CONSTRAINTS",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_children VALUES (6, 1, 'successful chain committed')",
+            ),
+            "INSERT 0 1",
+        );
+        let successful_mode_chain = run_query(&mut client, "COMMIT AND CHAIN");
+        assert_eq!(successful_mode_chain.last().unwrap().1, [b'T']);
+        assert!(successful_mode_chain
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+        let successful_chain_isolation = run_query(&mut client, "SHOW transaction_isolation");
+        assert_eq!(successful_chain_isolation.last().unwrap().1, [b'T']);
+        assert!(successful_chain_isolation
+            .iter()
+            .any(|(kind, body)| *kind == b'D'
+                && body
+                    .windows(b"serializable".len())
+                    .any(|v| v == b"serializable")));
+
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT successful_chain_mode"),
+            "SAVEPOINT",
+        );
+        let successful_chain_immediate_fk = run_query(
+            &mut client,
+            "INSERT INTO savepoint_fk_children VALUES (7, 1005, 'must fail after successful chain')",
+        );
+        let error = successful_chain_immediate_fk
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23503\0".len())
+            .any(|field| field == b"C23503\0"));
+        assert_eq!(successful_chain_immediate_fk.last().unwrap().1, [b'E']);
+        check_fk_command(
+            &run_query(&mut client, "ROLLBACK TO SAVEPOINT successful_chain_mode"),
+            "ROLLBACK",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (12, 1005, 'successful chain deferred fk')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (11, 77)",
+            ),
+            "INSERT 0 1",
+        );
+        let rolled_back_and_chained_successor = run_query(&mut client, "ROLLBACK AND CHAIN");
+        assert_eq!(rolled_back_and_chained_successor.last().unwrap().1, [b'T']);
+        assert!(rolled_back_and_chained_successor
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+        let empty_rollback_chain = run_query(&mut client, "ROLLBACK AND CHAIN");
+        assert_eq!(empty_rollback_chain.last().unwrap().1, [b'T']);
+        assert!(empty_rollback_chain
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+        let rollback_chain_successor_isolation =
+            run_query(&mut client, "SHOW transaction_isolation");
+        assert_eq!(rollback_chain_successor_isolation.last().unwrap().1, [b'T']);
+        assert!(rollback_chain_successor_isolation
+            .iter()
+            .any(|(kind, body)| *kind == b'D'
+                && body
+                    .windows(b"serializable".len())
+                    .any(|v| v == b"serializable")));
+        check_fk_command(
+            &run_query(&mut client, "SAVEPOINT rollback_chain_mode"),
+            "SAVEPOINT",
+        );
+        let rollback_chain_immediate_fk = run_query(
+            &mut client,
+            "INSERT INTO savepoint_fk_children VALUES (7, 1005, 'must fail after rollback chain')",
+        );
+        let error = rollback_chain_immediate_fk
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23503\0".len())
+            .any(|field| field == b"C23503\0"));
+        assert_eq!(rollback_chain_immediate_fk.last().unwrap().1, [b'E']);
+        check_fk_command(
+            &run_query(&mut client, "ROLLBACK TO SAVEPOINT rollback_chain_mode"),
+            "ROLLBACK",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_children VALUES (8, 1, 'rollback chain successor committed')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_fk_children VALUES (12, 1006, 'rollback chain successor deferred fk')",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_deferred_unique_rows VALUES (11, 77)",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "INSERT INTO savepoint_fk_parents VALUES (1006)",
+            ),
+            "INSERT 0 1",
+        );
+        check_fk_command(
+            &run_query(
+                &mut client,
+                "UPDATE savepoint_deferred_unique_rows SET code = 87 WHERE id = 11",
+            ),
+            "UPDATE 1",
+        );
+        let rollback_chain_successor_commit = run_query(&mut client, "COMMIT");
+        assert_eq!(rollback_chain_successor_commit.last().unwrap().1, [b'I']);
+        assert!(rollback_chain_successor_commit
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+
+        let table = qdb_storage::open_table(&root, "savepoint_unique_rows").unwrap();
+        assert_eq!(
+            table.columns[0],
+            vec![Scalar::Long(1), Scalar::Long(2), Scalar::Long(3)]
+        );
+        assert_eq!(
+            table.columns[1],
+            vec![Scalar::Long(10), Scalar::Long(20), Scalar::Long(30)]
+        );
+        assert_eq!(
+            table.columns[2],
+            vec![
+                Scalar::Text("kept".into()),
+                Scalar::Text("second".into()),
+                Scalar::Text("recovered".into()),
+            ]
+        );
+        let children = qdb_storage::open_table(&root, "savepoint_fk_children").unwrap();
+        assert_eq!(
+            children.columns[0],
+            vec![
+                Scalar::Long(1),
+                Scalar::Long(2),
+                Scalar::Long(3),
+                Scalar::Long(4),
+                Scalar::Long(5),
+                Scalar::Long(6),
+                Scalar::Long(8)
+            ]
+        );
+        assert_eq!(
+            children.columns[1],
+            vec![
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(1)
+            ]
+        );
+        assert_eq!(
+            children.columns[2],
+            vec![
+                Scalar::Text("committed".into()),
+                Scalar::Text("recovered".into()),
+                Scalar::Text("immediate restored".into()),
+                Scalar::Text("all deferred reset".into()),
+                Scalar::Text("failed chain immediate restored".into()),
+                Scalar::Text("successful chain committed".into()),
+                Scalar::Text("rollback chain successor committed".into())
+            ]
+        );
+        let deferred_children =
+            qdb_storage::open_table(&root, "savepoint_deferred_fk_children").unwrap();
+        assert_eq!(
+            deferred_children.columns[0],
+            vec![
+                Scalar::Long(1),
+                Scalar::Long(2),
+                Scalar::Long(3),
+                Scalar::Long(4),
+                Scalar::Long(5),
+                Scalar::Long(6),
+                Scalar::Long(7),
+                Scalar::Long(8),
+                Scalar::Long(9),
+                Scalar::Long(10),
+                Scalar::Long(11),
+                Scalar::Long(12)
+            ]
+        );
+        assert_eq!(
+            deferred_children.columns[1],
+            vec![
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(999),
+                Scalar::Long(1000),
+                Scalar::Long(1001),
+                Scalar::Long(1002),
+                Scalar::Long(1003),
+                Scalar::Long(1004),
+                Scalar::Long(1006)
+            ]
+        );
+        assert_eq!(
+            deferred_children.columns[2],
+            vec![
+                Scalar::Text("deferred".into()),
+                Scalar::Text("deferred again".into()),
+                Scalar::Text("recovered commit".into()),
+                Scalar::Text("mixed recovered".into()),
+                Scalar::Text("chain recovered".into()),
+                Scalar::Text("rollback chain recovered".into()),
+                Scalar::Text("mode chain recovered".into()),
+                Scalar::Text("named mode recovered".into()),
+                Scalar::Text("deferred mode preserved".into()),
+                Scalar::Text("all deferred fk reset".into()),
+                Scalar::Text("failed chain deferred restored".into()),
+                Scalar::Text("rollback chain successor deferred fk".into())
+            ]
+        );
+        let deferred_unique_rows =
+            qdb_storage::open_table(&root, "savepoint_deferred_unique_rows").unwrap();
+        assert_eq!(
+            deferred_unique_rows.columns[0],
+            vec![
+                Scalar::Long(1),
+                Scalar::Long(2),
+                Scalar::Long(3),
+                Scalar::Long(4),
+                Scalar::Long(5),
+                Scalar::Long(6),
+                Scalar::Long(7),
+                Scalar::Long(9),
+                Scalar::Long(10),
+                Scalar::Long(11)
+            ]
+        );
+        assert_eq!(
+            deferred_unique_rows.columns[1],
+            vec![
+                Scalar::Long(77),
+                Scalar::Long(78),
+                Scalar::Long(79),
+                Scalar::Long(80),
+                Scalar::Long(81),
+                Scalar::Long(82),
+                Scalar::Long(83),
+                Scalar::Long(84),
+                Scalar::Long(85),
+                Scalar::Long(87)
             ]
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -2158,6 +4538,106 @@ mod tests {
             assert_eq!(messages.last().unwrap().1, [expected_status], "{query}");
         }
 
+        for (query, expected_tag) in [
+            ("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", "BEGIN"),
+            ("ROLLBACK AND CHAIN", "ROLLBACK"),
+        ] {
+            let mut body = Vec::new();
+            put_cstr(&mut body, query);
+            send_message(&mut client, b'Q', &body).unwrap();
+            let messages = read_until_ready(&mut client);
+            assert!(messages
+                .iter()
+                .any(|(kind, body)| *kind == b'C' && cstr(body) == Some(expected_tag)));
+            assert_eq!(messages.last().unwrap().1, [b'T'], "{query}");
+        }
+        let mut read_only_insert = Vec::new();
+        put_cstr(
+            &mut read_only_insert,
+            "INSERT INTO tx_posts (title) VALUES ('read only chain must reject')",
+        );
+        send_message(&mut client, b'Q', &read_only_insert).unwrap();
+        let rejected_read_only_insert = read_until_ready(&mut client);
+        assert_eq!(rejected_read_only_insert.last().unwrap().1, [b'E']);
+        let error = rejected_read_only_insert
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C25006\0".len())
+            .any(|field| field == b"C25006\0"));
+        let mut rollback_read_only = Vec::new();
+        put_cstr(&mut rollback_read_only, "ROLLBACK");
+        send_message(&mut client, b'Q', &rollback_read_only).unwrap();
+        let rolled_back_read_only = read_until_ready(&mut client);
+        assert!(rolled_back_read_only
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+        assert_eq!(rolled_back_read_only.last().unwrap().1, [b'I']);
+
+        let mut begin_deferrable_read_only = Vec::new();
+        put_cstr(
+            &mut begin_deferrable_read_only,
+            "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE",
+        );
+        send_message(&mut client, b'Q', &begin_deferrable_read_only).unwrap();
+        let began_deferrable_read_only = read_until_ready(&mut client);
+        assert!(began_deferrable_read_only
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("BEGIN")));
+        assert_eq!(began_deferrable_read_only.last().unwrap().1, [b'T']);
+
+        let mut commit_deferrable_chain = Vec::new();
+        put_cstr(&mut commit_deferrable_chain, "COMMIT AND CHAIN");
+        send_message(&mut client, b'Q', &commit_deferrable_chain).unwrap();
+        let deferrable_successor = read_until_ready(&mut client);
+        assert!(deferrable_successor
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+        assert_eq!(deferrable_successor.last().unwrap().1, [b'T']);
+
+        for (query, expected_value) in [
+            ("SHOW transaction_isolation", b"serializable".as_slice()),
+            ("SHOW transaction_read_only", b"on".as_slice()),
+            ("SHOW transaction_deferrable", b"on".as_slice()),
+        ] {
+            let mut body = Vec::new();
+            put_cstr(&mut body, query);
+            send_message(&mut client, b'Q', &body).unwrap();
+            let messages = read_until_ready(&mut client);
+            assert_eq!(messages.last().unwrap().1, [b'T'], "{query}");
+            assert!(messages.iter().any(|(kind, body)| *kind == b'D'
+                && body
+                    .windows(expected_value.len())
+                    .any(|v| v == expected_value)));
+        }
+
+        let mut deferrable_write = Vec::new();
+        put_cstr(
+            &mut deferrable_write,
+            "INSERT INTO tx_posts (title) VALUES ('deferrable chain must reject')",
+        );
+        send_message(&mut client, b'Q', &deferrable_write).unwrap();
+        let rejected_deferrable_write = read_until_ready(&mut client);
+        assert_eq!(rejected_deferrable_write.last().unwrap().1, [b'E']);
+        let error = rejected_deferrable_write
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C25006\0".len())
+            .any(|field| field == b"C25006\0"));
+        let mut rollback_deferrable = Vec::new();
+        put_cstr(&mut rollback_deferrable, "ROLLBACK");
+        send_message(&mut client, b'Q', &rollback_deferrable).unwrap();
+        let rolled_back_deferrable = read_until_ready(&mut client);
+        assert!(rolled_back_deferrable
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+        assert_eq!(rolled_back_deferrable.last().unwrap().1, [b'I']);
+
         for (query, expected_status, expect_error) in [
             ("BEGIN", b'T', false),
             ("SELECT count() FROM tx_posts", b'T', false),
@@ -2331,6 +4811,3218 @@ mod tests {
                 .row_count(),
             3
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disjoint_update_and_delete_commit_in_reverse_order_over_postgres_wire() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-disjoint-wire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_disjoint_rows (id bigint PRIMARY KEY, value text NOT NULL)",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "INSERT INTO wire_disjoint_rows VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let (mut second, _) = listener.accept().unwrap();
+            let first_root = server_root.clone();
+            let first_server = thread::spawn(move || connection_loop(&mut first, &first_root));
+            let second_server = thread::spawn(move || connection_loop(&mut second, &server_root));
+            first_server.join().unwrap().unwrap();
+            second_server.join().unwrap().unwrap();
+        });
+
+        let mut first = TcpStream::connect(address).unwrap();
+        let mut second = TcpStream::connect(address).unwrap();
+        for client in [&mut first, &mut second] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        let run_bound =
+            |client: &mut TcpStream, statement: &str, portal: &str, sql: &str, values: &[&str]| {
+                let mut parse = Vec::new();
+                put_cstr(&mut parse, statement);
+                put_cstr(&mut parse, sql);
+                put_i16(&mut parse, 0);
+                send_message(client, b'P', &parse).unwrap();
+                let mut bind = Vec::new();
+                put_cstr(&mut bind, portal);
+                put_cstr(&mut bind, statement);
+                put_i16(&mut bind, 0);
+                put_i16(&mut bind, values.len() as i16);
+                for value in values {
+                    put_i32(&mut bind, value.len() as i32);
+                    bind.extend_from_slice(value.as_bytes());
+                }
+                put_i16(&mut bind, 0);
+                send_message(client, b'B', &bind).unwrap();
+                let mut execute = Vec::new();
+                put_cstr(&mut execute, portal);
+                put_i32(&mut execute, 0);
+                send_message(client, b'E', &execute).unwrap();
+                send_message(client, b'S', &[]).unwrap();
+                read_until_ready(client)
+            };
+
+        for client in [&mut first, &mut second] {
+            let begun = query(client, "BEGIN");
+            assert_eq!(begun.last().unwrap().1, [b'T']);
+        }
+        let updated = run_bound(
+            &mut first,
+            "update_disjoint_row",
+            "update_disjoint_row_portal",
+            "UPDATE wire_disjoint_rows SET value = $1 WHERE id = $2",
+            &["updated", "1"],
+        );
+        assert_eq!(updated.last().unwrap().1, [b'T']);
+        assert!(updated
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let deleted = run_bound(
+            &mut second,
+            "delete_disjoint_row",
+            "delete_disjoint_row_portal",
+            "DELETE FROM wire_disjoint_rows WHERE id = $1",
+            &["2"],
+        );
+        assert_eq!(deleted.last().unwrap().1, [b'T']);
+        assert!(deleted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+
+        let second_commit = query(&mut second, "COMMIT");
+        assert_eq!(second_commit.last().unwrap().1, [b'I']);
+        let first_commit = query(&mut first, "COMMIT");
+        assert_eq!(first_commit.last().unwrap().1, [b'I']);
+        first.shutdown(std::net::Shutdown::Both).unwrap();
+        second.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+
+        let table = qdb_storage::open_table(&root, "wire_disjoint_rows").unwrap();
+        assert_eq!(table.columns[0], vec![Scalar::Long(1), Scalar::Long(3)]);
+        assert_eq!(
+            table.columns[1],
+            vec![Scalar::Text("updated".into()), Scalar::Text("three".into())]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_unique_insert_waits_over_wire_until_owner_commit_or_rollback() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-wire-unique-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_unique_wait (id bigint PRIMARY KEY, code bigint UNIQUE, value text NOT NULL)",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut owner, _) = listener.accept().unwrap();
+            let (mut waiter, _) = listener.accept().unwrap();
+            let owner_root = server_root.clone();
+            let owner_server = thread::spawn(move || connection_loop(&mut owner, &owner_root));
+            let waiter_server = thread::spawn(move || connection_loop(&mut waiter, &server_root));
+            owner_server.join().unwrap().unwrap();
+            waiter_server.join().unwrap().unwrap();
+        });
+        let mut owner = TcpStream::connect(address).unwrap();
+        let mut waiter = TcpStream::connect(address).unwrap();
+        for client in [&mut owner, &mut waiter] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+
+        let owner_begin = query(&mut owner, "BEGIN");
+        assert_eq!(owner_begin.last().unwrap().1, [b'T']);
+        let waiter_begin = query(&mut waiter, "BEGIN");
+        assert_eq!(waiter_begin.last().unwrap().1, [b'T']);
+        let inserted = query(
+            &mut owner,
+            "INSERT INTO wire_unique_wait VALUES (1, 42, 'owner_commit')",
+        );
+        assert_eq!(inserted.last().unwrap().1, [b'T']);
+        assert!(inserted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 1")));
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let waiter_query = thread::spawn(move || {
+            let mut parse = Vec::new();
+            put_cstr(&mut parse, "wait_on_committed_key");
+            put_cstr(
+                &mut parse,
+                "INSERT INTO wire_unique_wait (id, code, value) VALUES ($1, $2, $3)",
+            );
+            put_i16(&mut parse, 0);
+            send_message(&mut waiter, b'P', &parse).unwrap();
+            let mut bind = Vec::new();
+            put_cstr(&mut bind, "wait_on_committed_key_portal");
+            put_cstr(&mut bind, "wait_on_committed_key");
+            put_i16(&mut bind, 0);
+            put_i16(&mut bind, 3);
+            for value in ["2", "42", "waiter_rejected"] {
+                put_i32(&mut bind, value.len() as i32);
+                bind.extend_from_slice(value.as_bytes());
+            }
+            put_i16(&mut bind, 0);
+            send_message(&mut waiter, b'B', &bind).unwrap();
+            let mut execute = Vec::new();
+            put_cstr(&mut execute, "wait_on_committed_key_portal");
+            put_i32(&mut execute, 0);
+            send_message(&mut waiter, b'E', &execute).unwrap();
+            send_message(&mut waiter, b'S', &[]).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        let committed = query(&mut owner, "COMMIT");
+        assert_eq!(committed.last().unwrap().1, [b'I']);
+        let (mut waiter, conflict) = waiter_query.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(conflict.last().unwrap().1, [b'E']);
+        let error = conflict
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        let rollback_waiter = query(&mut waiter, "ROLLBACK");
+        assert_eq!(rollback_waiter.last().unwrap().1, [b'I']);
+
+        let owner_begin = query(&mut owner, "BEGIN");
+        assert_eq!(owner_begin.last().unwrap().1, [b'T']);
+        let waiter_begin = query(&mut waiter, "BEGIN");
+        assert_eq!(waiter_begin.last().unwrap().1, [b'T']);
+        let inserted = query(
+            &mut owner,
+            "INSERT INTO wire_unique_wait VALUES (3, 43, 'owner_rollback')",
+        );
+        assert_eq!(inserted.last().unwrap().1, [b'T']);
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let waiter_query = thread::spawn(move || {
+            let mut parse = Vec::new();
+            put_cstr(&mut parse, "wait_on_rolled_back_key");
+            put_cstr(
+                &mut parse,
+                "INSERT INTO wire_unique_wait (id, code, value) VALUES ($1, $2, $3)",
+            );
+            put_i16(&mut parse, 0);
+            send_message(&mut waiter, b'P', &parse).unwrap();
+            let mut bind = Vec::new();
+            put_cstr(&mut bind, "wait_on_rolled_back_key_portal");
+            put_cstr(&mut bind, "wait_on_rolled_back_key");
+            put_i16(&mut bind, 0);
+            put_i16(&mut bind, 3);
+            for value in ["4", "43", "waiter_committed"] {
+                put_i32(&mut bind, value.len() as i32);
+                bind.extend_from_slice(value.as_bytes());
+            }
+            put_i16(&mut bind, 0);
+            send_message(&mut waiter, b'B', &bind).unwrap();
+            let mut execute = Vec::new();
+            put_cstr(&mut execute, "wait_on_rolled_back_key_portal");
+            put_i32(&mut execute, 0);
+            send_message(&mut waiter, b'E', &execute).unwrap();
+            send_message(&mut waiter, b'S', &[]).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        let rolled_back_owner = query(&mut owner, "ROLLBACK");
+        assert_eq!(rolled_back_owner.last().unwrap().1, [b'I']);
+        let (mut waiter, inserted_waiter) = waiter_query.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(inserted_waiter.last().unwrap().1, [b'T']);
+        assert!(inserted_waiter
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 1")));
+        let committed_waiter = query(&mut waiter, "COMMIT");
+        assert_eq!(committed_waiter.last().unwrap().1, [b'I']);
+
+        owner.shutdown(std::net::Shutdown::Both).unwrap();
+        waiter.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        let table = qdb_storage::open_table(&root, "wire_unique_wait").unwrap();
+        assert_eq!(table.columns[0], vec![Scalar::Long(1), Scalar::Long(4)]);
+        assert_eq!(table.columns[1], vec![Scalar::Long(42), Scalar::Long(43)]);
+        assert_eq!(
+            table.columns[2],
+            vec![
+                Scalar::Text("owner_commit".into()),
+                Scalar::Text("waiter_committed".into())
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_update_reevaluates_predicate_after_wire_wait() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-wire-update-reeval-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_update_reeval (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "INSERT INTO wire_update_reeval VALUES (1, 0), (2, 0)",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut owner, _) = listener.accept().unwrap();
+            let (mut waiter, _) = listener.accept().unwrap();
+            let owner_root = server_root.clone();
+            let owner_server = thread::spawn(move || connection_loop(&mut owner, &owner_root));
+            let waiter_server = thread::spawn(move || connection_loop(&mut waiter, &server_root));
+            owner_server.join().unwrap().unwrap();
+            waiter_server.join().unwrap().unwrap();
+        });
+        let mut owner = TcpStream::connect(address).unwrap();
+        let mut waiter = TcpStream::connect(address).unwrap();
+        for client in [&mut owner, &mut waiter] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        let spawn_waiting_update = |mut client: TcpStream, id: i64| {
+            let (sent, received) = std::sync::mpsc::channel();
+            let (finished, finished_receive) = std::sync::mpsc::channel();
+            let worker = thread::spawn(move || {
+                let mut body = Vec::new();
+                put_cstr(
+                    &mut body,
+                    &format!(
+                        "UPDATE wire_update_reeval SET value = 20 WHERE id = {id} AND value = 0"
+                    ),
+                );
+                send_message(&mut client, b'Q', &body).unwrap();
+                sent.send(()).unwrap();
+                let response = read_until_ready(&mut client);
+                finished.send(()).unwrap();
+                (client, response)
+            });
+            (worker, received, finished_receive)
+        };
+
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let changed = query(
+            &mut owner,
+            "UPDATE wire_update_reeval SET value = 10 WHERE id = 1 AND value = 0",
+        );
+        assert_eq!(changed.last().unwrap().1, [b'T']);
+        assert!(changed
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+
+        let (worker, sent, finished) = spawn_waiting_update(waiter, 1);
+        sent.recv().unwrap();
+        assert!(matches!(
+            finished.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut owner, "COMMIT").last().unwrap().1, [b'I']);
+        let (mut waiter, reevaluated) = worker.join().unwrap();
+        finished.recv().unwrap();
+        assert_eq!(reevaluated.last().unwrap().1, [b'T']);
+        assert!(reevaluated
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 0")));
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let changed = query(
+            &mut owner,
+            "UPDATE wire_update_reeval SET value = 10 WHERE id = 2 AND value = 0",
+        );
+        assert_eq!(changed.last().unwrap().1, [b'T']);
+        let (worker, sent, finished) = spawn_waiting_update(waiter, 2);
+        sent.recv().unwrap();
+        assert!(matches!(
+            finished.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut owner, "ROLLBACK").last().unwrap().1, [b'I']);
+        let (mut waiter, reevaluated) = worker.join().unwrap();
+        finished.recv().unwrap();
+        assert_eq!(reevaluated.last().unwrap().1, [b'T']);
+        assert!(reevaluated
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        owner.shutdown(std::net::Shutdown::Both).unwrap();
+        waiter.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        let table = qdb_storage::open_table(&root, "wire_update_reeval").unwrap();
+        assert_eq!(table.columns[0], vec![Scalar::Long(1), Scalar::Long(2)]);
+        assert_eq!(table.columns[1], vec![Scalar::Long(10), Scalar::Long(20)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_delete_reevaluates_predicate_after_wire_wait() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-wire-delete-reeval-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_delete_reeval (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "INSERT INTO wire_delete_reeval VALUES (1, 0), (2, 0)",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut owner, _) = listener.accept().unwrap();
+            let (mut waiter, _) = listener.accept().unwrap();
+            let owner_root = server_root.clone();
+            let owner_server = thread::spawn(move || connection_loop(&mut owner, &owner_root));
+            let waiter_server = thread::spawn(move || connection_loop(&mut waiter, &server_root));
+            owner_server.join().unwrap().unwrap();
+            waiter_server.join().unwrap().unwrap();
+        });
+        let mut owner = TcpStream::connect(address).unwrap();
+        let mut waiter = TcpStream::connect(address).unwrap();
+        for client in [&mut owner, &mut waiter] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        let spawn_waiting_delete = |mut client: TcpStream, id: i64| {
+            let (sent, received) = std::sync::mpsc::channel();
+            let (finished, finished_receive) = std::sync::mpsc::channel();
+            let worker = thread::spawn(move || {
+                let mut body = Vec::new();
+                put_cstr(
+                    &mut body,
+                    &format!("DELETE FROM wire_delete_reeval WHERE id = {id} AND value = 0"),
+                );
+                send_message(&mut client, b'Q', &body).unwrap();
+                sent.send(()).unwrap();
+                let response = read_until_ready(&mut client);
+                finished.send(()).unwrap();
+                (client, response)
+            });
+            (worker, received, finished_receive)
+        };
+
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let changed = query(
+            &mut owner,
+            "UPDATE wire_delete_reeval SET value = 10 WHERE id = 1 AND value = 0",
+        );
+        assert_eq!(changed.last().unwrap().1, [b'T']);
+        assert!(changed
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+
+        let (worker, sent, finished) = spawn_waiting_delete(waiter, 1);
+        sent.recv().unwrap();
+        assert!(matches!(
+            finished.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut owner, "COMMIT").last().unwrap().1, [b'I']);
+        let (mut waiter, reevaluated) = worker.join().unwrap();
+        finished.recv().unwrap();
+        assert_eq!(reevaluated.last().unwrap().1, [b'T']);
+        assert!(reevaluated
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 0")));
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let changed = query(
+            &mut owner,
+            "UPDATE wire_delete_reeval SET value = 10 WHERE id = 2 AND value = 0",
+        );
+        assert_eq!(changed.last().unwrap().1, [b'T']);
+        let (worker, sent, finished) = spawn_waiting_delete(waiter, 2);
+        sent.recv().unwrap();
+        assert!(matches!(
+            finished.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut owner, "ROLLBACK").last().unwrap().1, [b'I']);
+        let (mut waiter, reevaluated) = worker.join().unwrap();
+        finished.recv().unwrap();
+        assert_eq!(reevaluated.last().unwrap().1, [b'T']);
+        assert!(reevaluated
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        owner.shutdown(std::net::Shutdown::Both).unwrap();
+        waiter.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        let table = qdb_storage::open_table(&root, "wire_delete_reeval").unwrap();
+        assert_eq!(table.columns[0], vec![Scalar::Long(1)]);
+        assert_eq!(table.columns[1], vec![Scalar::Long(10)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_delete_returning_wait_orders_composite_rows_across_transactions_over_wire() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-wire-delete-targets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_delete_targets (tenant_id bigint, id bigint, value bigint, PRIMARY KEY (tenant_id, id))",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "INSERT INTO wire_delete_targets VALUES (1, 1, 0), (1, 2, 0)",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut owner, _) = listener.accept().unwrap();
+            let (mut waiter, _) = listener.accept().unwrap();
+            let owner_root = server_root.clone();
+            let owner_server = thread::spawn(move || connection_loop(&mut owner, &owner_root));
+            let waiter_server = thread::spawn(move || connection_loop(&mut waiter, &server_root));
+            owner_server.join().unwrap().unwrap();
+            waiter_server.join().unwrap().unwrap();
+        });
+        let mut owner = TcpStream::connect(address).unwrap();
+        let mut waiter = TcpStream::connect(address).unwrap();
+        for client in [&mut owner, &mut waiter] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        let text_fields = |body: &[u8]| {
+            let column_count = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let mut offset = 2;
+            (0..column_count)
+                .map(|_| {
+                    let length = i32::from_be_bytes(body[offset..offset + 4].try_into().unwrap());
+                    assert!(length >= 0, "unexpected NULL in RETURNING row");
+                    offset += 4;
+                    let end = offset + length as usize;
+                    let field = String::from_utf8(body[offset..end].to_vec()).unwrap();
+                    offset = end;
+                    field
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        let update = query(
+            &mut owner,
+            "UPDATE wire_delete_targets SET value = 10 WHERE tenant_id = 1 AND id = 1 AND value = 0",
+        );
+        assert!(update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let insert = query(
+            &mut owner,
+            "INSERT INTO wire_delete_targets VALUES (1, 3, 0)",
+        );
+        assert!(insert
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 1")));
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "DELETE FROM wire_delete_targets WHERE value = 0 RETURNING tenant_id, id, value",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut owner, "COMMIT").last().unwrap().1, [b'I']);
+        let (mut waiter, deleted) = worker.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(deleted.last().unwrap().1, [b'T']);
+        assert!(deleted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+        let returned_rows = deleted
+            .iter()
+            .filter(|(kind, _)| *kind == b'D')
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>();
+        assert_eq!(returned_rows.len(), 1);
+        assert_eq!(text_fields(returned_rows[0]), vec!["1", "2", "0"]);
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let update = query(
+            &mut owner,
+            "UPDATE wire_delete_targets SET value = 10 WHERE tenant_id = 1 AND id = 3 AND value = 0",
+        );
+        assert!(update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "DELETE FROM wire_delete_targets WHERE tenant_id = 1 AND id = 3 AND value = 0 RETURNING tenant_id, id, value",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut owner, "ROLLBACK").last().unwrap().1, [b'I']);
+        let (mut waiter, rolled_back_delete) = worker.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(rolled_back_delete.last().unwrap().1, [b'T']);
+        assert!(rolled_back_delete
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+        let returned = rolled_back_delete
+            .iter()
+            .find(|(kind, _)| *kind == b'D')
+            .expect("DELETE RETURNING should return the row after owner rollback");
+        assert_eq!(text_fields(&returned.1), vec!["1", "3", "0"]);
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        let seed = query(
+            &mut owner,
+            "INSERT INTO wire_delete_targets VALUES (1, 4, 0), (1, 5, 0)",
+        );
+        assert!(seed
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 2")));
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        let update = query(
+            &mut owner,
+            "UPDATE wire_delete_targets SET value = 10 WHERE tenant_id = 1 AND id IN (4, 5) AND value = 0",
+        );
+        assert!(update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 2")));
+        let insert = query(
+            &mut owner,
+            "INSERT INTO wire_delete_targets VALUES (1, 6, 0)",
+        );
+        assert!(insert
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 1")));
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "DELETE FROM wire_delete_targets WHERE value = 0 RETURNING tenant_id, id, value",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut owner, "COMMIT").last().unwrap().1, [b'I']);
+        let (mut waiter, empty_delete) = worker.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(empty_delete.last().unwrap().1, [b'T']);
+        assert!(empty_delete
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 0")));
+        assert!(!empty_delete.iter().any(|(kind, _)| *kind == b'D'));
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        let seed = query(
+            &mut owner,
+            "INSERT INTO wire_delete_targets VALUES (1, 7, 0), (1, 8, 0), (1, 9, 0)",
+        );
+        assert!(seed
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 3")));
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        let update = query(
+            &mut owner,
+            "UPDATE wire_delete_targets SET value = 10 WHERE tenant_id = 1 AND id = 7 AND value = 0",
+        );
+        assert!(update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "DELETE FROM wire_delete_targets WHERE tenant_id = 1 AND id IN (7, 8, 9) AND value = 0 RETURNING tenant_id, id, value",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut owner, "COMMIT").last().unwrap().1, [b'I']);
+        let (mut waiter, multiple_delete) = worker.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(multiple_delete.last().unwrap().1, [b'T']);
+        assert!(multiple_delete
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 2")));
+        let returned_rows = multiple_delete
+            .iter()
+            .filter(|(kind, _)| *kind == b'D')
+            .map(|(_, body)| text_fields(body))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            returned_rows,
+            vec![vec!["1", "8", "0"], vec!["1", "9", "0"]]
+        );
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        owner.shutdown(std::net::Shutdown::Both).unwrap();
+        waiter.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        let table = qdb_storage::open_table(&root, "wire_delete_targets").unwrap();
+        assert_eq!(
+            table.columns[0],
+            vec![
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(1)
+            ]
+        );
+        assert_eq!(
+            table.columns[1],
+            vec![
+                Scalar::Long(1),
+                Scalar::Long(4),
+                Scalar::Long(5),
+                Scalar::Long(6),
+                Scalar::Long(7)
+            ]
+        );
+        assert_eq!(
+            table.columns[2],
+            vec![
+                Scalar::Long(10),
+                Scalar::Long(10),
+                Scalar::Long(10),
+                Scalar::Long(0),
+                Scalar::Long(10)
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-chain-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_chain_snapshot (id bigint PRIMARY KEY)",
+        )
+        .unwrap();
+        crate::crud::execute(&root, "INSERT INTO wire_chain_snapshot VALUES (1)").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut reader, _) = listener.accept().unwrap();
+            let (mut writer, _) = listener.accept().unwrap();
+            let reader_root = server_root.clone();
+            let writer_root = server_root.clone();
+            let reader_server = thread::spawn(move || connection_loop(&mut reader, &reader_root));
+            let writer_server = thread::spawn(move || connection_loop(&mut writer, &writer_root));
+            reader_server.join().unwrap().unwrap();
+            let (mut reopened, _) = listener.accept().unwrap();
+            let reopened_server =
+                thread::spawn(move || connection_loop(&mut reopened, &server_root));
+            reopened_server.join().unwrap().unwrap();
+            writer_server.join().unwrap().unwrap();
+        });
+        let mut reader = TcpStream::connect(address).unwrap();
+        let mut writer = TcpStream::connect(address).unwrap();
+        for client in [&mut reader, &mut writer] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        let selected_ids = |messages: &[(u8, Vec<u8>)]| {
+            messages
+                .iter()
+                .filter(|(kind, _)| *kind == b'D')
+                .map(|(_, body)| body[6..].to_vec())
+                .collect::<Vec<_>>()
+        };
+        let selected_scalar = |messages: &[(u8, Vec<u8>)]| {
+            messages
+                .iter()
+                .filter(|(kind, _)| *kind == b'D')
+                .map(|(_, body)| body[6..].to_vec())
+                .next()
+                .expect("scalar query should return one DataRow")
+        };
+
+        assert_eq!(
+            query(
+                &mut reader,
+                "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let initial_snapshot = query(
+            &mut reader,
+            "SELECT id FROM wire_chain_snapshot ORDER BY id",
+        );
+        assert_eq!(initial_snapshot.last().unwrap().1, [b'T']);
+        assert_eq!(selected_ids(&initial_snapshot), [b"1".to_vec()]);
+        let initial_timestamp = query(&mut reader, "SELECT current_timestamp");
+        assert_eq!(initial_timestamp.last().unwrap().1, [b'T']);
+        let initial_timestamp_value = selected_scalar(&initial_timestamp);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let stable_initial_now = query(&mut reader, "SELECT now()");
+        assert_eq!(stable_initial_now.last().unwrap().1, [b'T']);
+        assert_eq!(
+            selected_scalar(&stable_initial_now),
+            initial_timestamp_value
+        );
+        let initial_timestamp_from_table = query(
+            &mut reader,
+            "SELECT current_timestamp FROM wire_chain_snapshot LIMIT 1",
+        );
+        assert_eq!(initial_timestamp_from_table.last().unwrap().1, [b'T']);
+        assert_eq!(
+            selected_scalar(&initial_timestamp_from_table),
+            initial_timestamp_value
+        );
+
+        let inserted = query(&mut writer, "INSERT INTO wire_chain_snapshot VALUES (2)");
+        assert_eq!(inserted.last().unwrap().1, [b'I']);
+        assert!(inserted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 1")));
+
+        let chained = query(&mut reader, "COMMIT AND CHAIN");
+        assert_eq!(chained.last().unwrap().1, [b'T']);
+        assert!(chained
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+        let successor_timestamp = query(&mut reader, "SELECT current_timestamp");
+        assert_eq!(successor_timestamp.last().unwrap().1, [b'T']);
+        let successor_timestamp_value = selected_scalar(&successor_timestamp);
+        assert_ne!(successor_timestamp_value, initial_timestamp_value);
+        let later_insert = query(&mut writer, "INSERT INTO wire_chain_snapshot VALUES (3)");
+        assert_eq!(later_insert.last().unwrap().1, [b'I']);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let stable_successor_now = query(&mut reader, "SELECT now()");
+        assert_eq!(stable_successor_now.last().unwrap().1, [b'T']);
+        assert_eq!(
+            selected_scalar(&stable_successor_now),
+            successor_timestamp_value
+        );
+        let successor_timestamp_from_table = query(
+            &mut reader,
+            "SELECT current_timestamp FROM wire_chain_snapshot LIMIT 1",
+        );
+        assert_eq!(successor_timestamp_from_table.last().unwrap().1, [b'T']);
+        assert_eq!(
+            selected_scalar(&successor_timestamp_from_table),
+            successor_timestamp_value
+        );
+
+        let successor_snapshot = query(
+            &mut reader,
+            "SELECT id FROM wire_chain_snapshot ORDER BY id",
+        );
+        assert_eq!(successor_snapshot.last().unwrap().1, [b'T']);
+        assert_eq!(
+            selected_ids(&successor_snapshot),
+            [b"1".to_vec(), b"2".to_vec()]
+        );
+
+        for (setting, expected) in [
+            ("transaction_isolation", b"serializable".as_slice()),
+            ("transaction_read_only", b"on".as_slice()),
+            ("transaction_deferrable", b"on".as_slice()),
+        ] {
+            let shown = query(&mut reader, &format!("SHOW {setting}"));
+            assert_eq!(shown.last().unwrap().1, [b'T'], "SHOW {setting}");
+            assert!(shown.iter().any(|(kind, body)| *kind == b'D'
+                && body.windows(expected.len()).any(|value| value == expected)));
+        }
+
+        let stable_successor_snapshot = query(
+            &mut reader,
+            "SELECT id FROM wire_chain_snapshot ORDER BY id",
+        );
+        assert_eq!(stable_successor_snapshot.last().unwrap().1, [b'T']);
+        assert_eq!(
+            selected_ids(&stable_successor_snapshot),
+            [b"1".to_vec(), b"2".to_vec()]
+        );
+
+        assert_eq!(query(&mut writer, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut writer, "INSERT INTO wire_chain_snapshot VALUES (4)")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let (chain_started, chain_started_receive) = std::sync::mpsc::channel();
+        let (chain_finished, chain_finished_receive) = std::sync::mpsc::channel();
+        let chained_query = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(&mut body, "COMMIT AND CHAIN");
+            send_message(&mut reader, b'Q', &body).unwrap();
+            chain_started.send(()).unwrap();
+            let response = read_until_ready(&mut reader);
+            chain_finished.send(()).unwrap();
+            (reader, response)
+        });
+        chain_started_receive.recv().unwrap();
+        assert!(matches!(
+            chain_finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut writer, "COMMIT").last().unwrap().1, [b'I']);
+        let (mut reader, waited_chain) = chained_query.join().unwrap();
+        chain_finished_receive.recv().unwrap();
+        assert_eq!(waited_chain.last().unwrap().1, [b'T']);
+        assert!(waited_chain
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+        let waited_snapshot = query(
+            &mut reader,
+            "SELECT id FROM wire_chain_snapshot ORDER BY id",
+        );
+        assert_eq!(waited_snapshot.last().unwrap().1, [b'T']);
+        assert_eq!(
+            selected_ids(&waited_snapshot),
+            [b"1".to_vec(), b"2".to_vec(), b"3".to_vec(), b"4".to_vec()]
+        );
+
+        assert_eq!(query(&mut writer, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut writer, "INSERT INTO wire_chain_snapshot VALUES (5)")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let (rollback_chain_started, rollback_chain_started_receive) = std::sync::mpsc::channel();
+        let (rollback_chain_finished, rollback_chain_finished_receive) = std::sync::mpsc::channel();
+        let rollback_chained_query = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(&mut body, "COMMIT AND CHAIN");
+            send_message(&mut reader, b'Q', &body).unwrap();
+            rollback_chain_started.send(()).unwrap();
+            let response = read_until_ready(&mut reader);
+            rollback_chain_finished.send(()).unwrap();
+            (reader, response)
+        });
+        rollback_chain_started_receive.recv().unwrap();
+        assert!(matches!(
+            rollback_chain_finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut writer, "ROLLBACK").last().unwrap().1, [b'I']);
+        let (mut reader, rolled_back_wait_chain) = rollback_chained_query.join().unwrap();
+        rollback_chain_finished_receive.recv().unwrap();
+        assert_eq!(rolled_back_wait_chain.last().unwrap().1, [b'T']);
+        assert!(rolled_back_wait_chain
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+        let after_writer_rollback = query(
+            &mut reader,
+            "SELECT id FROM wire_chain_snapshot ORDER BY id",
+        );
+        assert_eq!(after_writer_rollback.last().unwrap().1, [b'T']);
+        assert_eq!(
+            selected_ids(&after_writer_rollback),
+            [b"1".to_vec(), b"2".to_vec(), b"3".to_vec(), b"4".to_vec()]
+        );
+        let before_rollback_chain = query(&mut reader, "SELECT current_timestamp");
+        let before_rollback_chain_value = selected_scalar(&before_rollback_chain);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let rollback_chain = query(&mut reader, "ROLLBACK AND CHAIN");
+        assert_eq!(rollback_chain.last().unwrap().1, [b'T']);
+        assert!(rollback_chain
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("ROLLBACK")));
+        let rollback_successor_timestamp = query(&mut reader, "SELECT current_timestamp");
+        assert_eq!(rollback_successor_timestamp.last().unwrap().1, [b'T']);
+        let rollback_successor_timestamp_value = selected_scalar(&rollback_successor_timestamp);
+        assert_ne!(
+            rollback_successor_timestamp_value,
+            before_rollback_chain_value
+        );
+        let rollback_successor_later_insert =
+            query(&mut writer, "INSERT INTO wire_chain_snapshot VALUES (6)");
+        assert_eq!(rollback_successor_later_insert.last().unwrap().1, [b'I']);
+        let rollback_successor_later_update = query(
+            &mut writer,
+            "UPDATE wire_chain_snapshot SET id = 10 WHERE id = 1",
+        );
+        assert_eq!(rollback_successor_later_update.last().unwrap().1, [b'I']);
+        assert!(rollback_successor_later_update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let stable_rollback_successor_now = query(&mut reader, "SELECT now()");
+        assert_eq!(stable_rollback_successor_now.last().unwrap().1, [b'T']);
+        assert_eq!(
+            selected_scalar(&stable_rollback_successor_now),
+            rollback_successor_timestamp_value
+        );
+        let rollback_successor_timestamp_from_table = query(
+            &mut reader,
+            "SELECT current_timestamp FROM wire_chain_snapshot LIMIT 1",
+        );
+        assert_eq!(
+            rollback_successor_timestamp_from_table.last().unwrap().1,
+            [b'T']
+        );
+        assert_eq!(
+            selected_scalar(&rollback_successor_timestamp_from_table),
+            rollback_successor_timestamp_value
+        );
+        let rollback_successor_snapshot = query(
+            &mut reader,
+            "SELECT id FROM wire_chain_snapshot ORDER BY id",
+        );
+        assert_eq!(rollback_successor_snapshot.last().unwrap().1, [b'T']);
+        assert_eq!(
+            selected_ids(&rollback_successor_snapshot),
+            [b"1".to_vec(), b"2".to_vec(), b"3".to_vec(), b"4".to_vec()]
+        );
+        let rollback_successor_old_key = query(
+            &mut reader,
+            "SELECT id FROM wire_chain_snapshot WHERE id = 1",
+        );
+        assert_eq!(rollback_successor_old_key.last().unwrap().1, [b'T']);
+        assert_eq!(selected_ids(&rollback_successor_old_key), [b"1".to_vec()]);
+        let first_commit_chain = query(&mut reader, "COMMIT AND CHAIN");
+        assert_eq!(first_commit_chain.last().unwrap().1, [b'T']);
+        assert!(first_commit_chain
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+        let first_commit_chain_timestamp = query(&mut reader, "SELECT current_timestamp");
+        let first_commit_chain_timestamp_value = selected_scalar(&first_commit_chain_timestamp);
+        assert_ne!(
+            first_commit_chain_timestamp_value,
+            rollback_successor_timestamp_value
+        );
+        let commit_successor_later_update = query(
+            &mut writer,
+            "UPDATE wire_chain_snapshot SET id = 20 WHERE id = 2",
+        );
+        assert_eq!(commit_successor_later_update.last().unwrap().1, [b'I']);
+        assert!(commit_successor_later_update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let commit_successor_old_key = query(
+            &mut reader,
+            "SELECT id FROM wire_chain_snapshot WHERE id = 2",
+        );
+        assert_eq!(commit_successor_old_key.last().unwrap().1, [b'T']);
+        assert_eq!(selected_ids(&commit_successor_old_key), [b"2".to_vec()]);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let second_commit_chain = query(&mut reader, "COMMIT AND CHAIN");
+        assert_eq!(second_commit_chain.last().unwrap().1, [b'T']);
+        assert!(second_commit_chain
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("COMMIT")));
+        let second_commit_chain_timestamp = query(&mut reader, "SELECT current_timestamp");
+        assert_eq!(second_commit_chain_timestamp.last().unwrap().1, [b'T']);
+        let committed_new_key = query(
+            &mut reader,
+            "SELECT id FROM wire_chain_snapshot WHERE id = 20",
+        );
+        assert_eq!(committed_new_key.last().unwrap().1, [b'T']);
+        assert_eq!(selected_ids(&committed_new_key), [b"20".to_vec()]);
+        let committed_old_key = query(
+            &mut reader,
+            "SELECT id FROM wire_chain_snapshot WHERE id = 2",
+        );
+        assert_eq!(committed_old_key.last().unwrap().1, [b'T']);
+        assert!(selected_ids(&committed_old_key).is_empty());
+        let second_commit_chain_timestamp_value = selected_scalar(&second_commit_chain_timestamp);
+        assert_ne!(
+            second_commit_chain_timestamp_value,
+            first_commit_chain_timestamp_value
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let stable_second_commit_chain_now = query(&mut reader, "SELECT now()");
+        assert_eq!(stable_second_commit_chain_now.last().unwrap().1, [b'T']);
+        assert_eq!(
+            selected_scalar(&stable_second_commit_chain_now),
+            second_commit_chain_timestamp_value
+        );
+        assert_eq!(query(&mut reader, "COMMIT").last().unwrap().1, [b'I']);
+        assert_eq!(query(&mut reader, "BEGIN").last().unwrap().1, [b'T']);
+        let normal_begin_new_key = query(
+            &mut reader,
+            "SELECT id FROM wire_chain_snapshot WHERE id = 20",
+        );
+        assert_eq!(normal_begin_new_key.last().unwrap().1, [b'T']);
+        assert_eq!(selected_ids(&normal_begin_new_key), [b"20".to_vec()]);
+        let normal_begin_old_key = query(
+            &mut reader,
+            "SELECT id FROM wire_chain_snapshot WHERE id = 2",
+        );
+        assert_eq!(normal_begin_old_key.last().unwrap().1, [b'T']);
+        assert!(selected_ids(&normal_begin_old_key).is_empty());
+        assert_eq!(query(&mut reader, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        reader.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(reader);
+        let mut reopened = TcpStream::connect(address).unwrap();
+        let mut startup = Vec::new();
+        put_i32(&mut startup, PROTOCOL_V3);
+        startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+        let mut packet = Vec::new();
+        put_i32(&mut packet, startup.len() as i32 + 4);
+        packet.extend_from_slice(&startup);
+        reopened.write_all(&packet).unwrap();
+        read_until_ready(&mut reopened);
+        let reopened_new_key = query(
+            &mut reopened,
+            "SELECT id FROM wire_chain_snapshot WHERE id = 20",
+        );
+        assert_eq!(reopened_new_key.last().unwrap().1, [b'I']);
+        assert_eq!(selected_ids(&reopened_new_key), [b"20".to_vec()]);
+        let reopened_old_key = query(
+            &mut reopened,
+            "SELECT id FROM wire_chain_snapshot WHERE id = 2",
+        );
+        assert_eq!(reopened_old_key.last().unwrap().1, [b'I']);
+        assert!(selected_ids(&reopened_old_key).is_empty());
+
+        reopened.shutdown(std::net::Shutdown::Both).unwrap();
+        writer.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeatable_read_multirow_update_returning_wait_is_atomic_over_wire() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!(
+                "qdb-pg-wire-repeatable-update-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_repeatable_update (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "INSERT INTO wire_repeatable_update VALUES (1, 0), (2, 0)",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut owner, _) = listener.accept().unwrap();
+            let (mut waiter, _) = listener.accept().unwrap();
+            let owner_root = server_root.clone();
+            let owner_server = thread::spawn(move || connection_loop(&mut owner, &owner_root));
+            let waiter_server = thread::spawn(move || connection_loop(&mut waiter, &server_root));
+            owner_server.join().unwrap().unwrap();
+            waiter_server.join().unwrap().unwrap();
+        });
+        let mut owner = TcpStream::connect(address).unwrap();
+        let mut waiter = TcpStream::connect(address).unwrap();
+        for client in [&mut owner, &mut waiter] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        let text_fields = |body: &[u8]| {
+            let column_count = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let mut offset = 2;
+            (0..column_count)
+                .map(|_| {
+                    let length = i32::from_be_bytes(body[offset..offset + 4].try_into().unwrap());
+                    assert!(length >= 0, "unexpected NULL in RETURNING row");
+                    offset += 4;
+                    let end = offset + length as usize;
+                    let field = String::from_utf8(body[offset..end].to_vec()).unwrap();
+                    offset = end;
+                    field
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let begun = query(&mut waiter, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        assert_eq!(begun.last().unwrap().1, [b'T']);
+        let snapshot = query(&mut waiter, "SELECT count(*) FROM wire_repeatable_update");
+        let row = snapshot
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("snapshot query should return a DataRow");
+        assert_eq!(&row[6..], b"2");
+
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        let owner_update = query(
+            &mut owner,
+            "UPDATE wire_repeatable_update SET value = 10 WHERE id = 1",
+        );
+        assert_eq!(owner_update.last().unwrap().1, [b'T']);
+        assert!(owner_update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let waiter_update = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "UPDATE wire_repeatable_update SET value = 20 WHERE id IN (1, 2) RETURNING id, value",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut owner, "COMMIT").last().unwrap().1, [b'I']);
+        let (mut waiter, conflict) = waiter_update.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(conflict.last().unwrap().1, [b'E']);
+        assert!(conflict.iter().all(|(kind, _)| *kind != b'D'));
+        let error = conflict
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C40001\0".len())
+            .any(|field| field == b"C40001\0"));
+        let aborted = query(&mut waiter, "SELECT count(*) FROM wire_repeatable_update");
+        assert_eq!(aborted.last().unwrap().1, [b'E']);
+        let error = aborted
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C25P02\0".len())
+            .any(|field| field == b"C25P02\0"));
+        assert_eq!(query(&mut waiter, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        let owner_value = query(
+            &mut waiter,
+            "SELECT value FROM wire_repeatable_update WHERE id = 1",
+        );
+        let row = owner_value
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("committed owner value should be visible after rollback");
+        assert_eq!(&row[6..], b"10");
+        let untouched_value = query(
+            &mut waiter,
+            "SELECT value FROM wire_repeatable_update WHERE id = 2",
+        );
+        let row = untouched_value
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("the other update target should remain unchanged after abort");
+        assert_eq!(&row[6..], b"0");
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let retry = query(
+            &mut waiter,
+            "UPDATE wire_repeatable_update SET value = 20 WHERE id = 2 RETURNING id, value",
+        );
+        assert_eq!(retry.last().unwrap().1, [b'T']);
+        assert!(retry
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let returned = retry
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("the retry should return its updated row");
+        assert_eq!(&returned[6..7], b"2");
+        assert_eq!(&returned[11..13], b"20");
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        let reset = query(&mut owner, "UPDATE wire_repeatable_update SET value = 0");
+        assert!(reset
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 2")));
+        assert_eq!(
+            query(&mut waiter, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let snapshot = query(&mut waiter, "SELECT count(*) FROM wire_repeatable_update");
+        let row = snapshot
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("rollback scenario snapshot should return a DataRow");
+        assert_eq!(&row[6..], b"2");
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        let owner_update = query(
+            &mut owner,
+            "UPDATE wire_repeatable_update SET value = 10 WHERE id = 1",
+        );
+        assert!(owner_update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let waiter_update = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "UPDATE wire_repeatable_update SET value = 20 WHERE id IN (1, 2) RETURNING id, value",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut owner, "ROLLBACK").last().unwrap().1, [b'I']);
+        let (mut waiter, rolled_back) = waiter_update.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(rolled_back.last().unwrap().1, [b'T']);
+        assert!(rolled_back
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 2")));
+        let returned_rows = rolled_back
+            .iter()
+            .filter(|(kind, _)| *kind == b'D')
+            .map(|(_, body)| text_fields(body))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            returned_rows,
+            vec![
+                vec!["1".to_owned(), "20".to_owned()],
+                vec!["2".to_owned(), "20".to_owned()]
+            ]
+        );
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        owner.shutdown(std::net::Shutdown::Both).unwrap();
+        waiter.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        let table = qdb_storage::open_table(&root, "wire_repeatable_update").unwrap();
+        assert_eq!(table.columns[0], vec![Scalar::Long(1), Scalar::Long(2)]);
+        assert_eq!(table.columns[1], vec![Scalar::Long(20), Scalar::Long(20)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeatable_read_multirow_delete_returning_wait_is_atomic_over_wire() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!(
+                "qdb-pg-wire-repeatable-delete-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_repeatable_delete (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "INSERT INTO wire_repeatable_delete VALUES (1, 0), (2, 0)",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut owner, _) = listener.accept().unwrap();
+            let (mut waiter, _) = listener.accept().unwrap();
+            let owner_root = server_root.clone();
+            let owner_server = thread::spawn(move || connection_loop(&mut owner, &owner_root));
+            let waiter_server = thread::spawn(move || connection_loop(&mut waiter, &server_root));
+            owner_server.join().unwrap().unwrap();
+            waiter_server.join().unwrap().unwrap();
+        });
+        let mut owner = TcpStream::connect(address).unwrap();
+        let mut waiter = TcpStream::connect(address).unwrap();
+        for client in [&mut owner, &mut waiter] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+
+        let text_fields = |body: &[u8]| {
+            let column_count = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let mut offset = 2;
+            (0..column_count)
+                .map(|_| {
+                    let length = i32::from_be_bytes(body[offset..offset + 4].try_into().unwrap());
+                    assert!(length >= 0, "unexpected NULL in RETURNING row");
+                    offset += 4;
+                    let end = offset + length as usize;
+                    let field = String::from_utf8(body[offset..end].to_vec()).unwrap();
+                    offset = end;
+                    field
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let begun = query(&mut waiter, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        assert_eq!(begun.last().unwrap().1, [b'T']);
+        let snapshot = query(&mut waiter, "SELECT count(*) FROM wire_repeatable_delete");
+        let row = snapshot
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("snapshot query should return a DataRow");
+        assert_eq!(&row[6..], b"2");
+
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        let owner_update = query(
+            &mut owner,
+            "DELETE FROM wire_repeatable_delete WHERE id = 1",
+        );
+        assert_eq!(owner_update.last().unwrap().1, [b'T']);
+        assert!(owner_update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let waiter_update = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "DELETE FROM wire_repeatable_delete WHERE id IN (1, 2) RETURNING id, value",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut owner, "COMMIT").last().unwrap().1, [b'I']);
+        let (mut waiter, conflict) = waiter_update.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(conflict.last().unwrap().1, [b'E']);
+        assert!(conflict.iter().all(|(kind, _)| *kind != b'D'));
+        let error = conflict
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C40001\0".len())
+            .any(|field| field == b"C40001\0"));
+        let aborted = query(&mut waiter, "SELECT count(*) FROM wire_repeatable_delete");
+        assert_eq!(aborted.last().unwrap().1, [b'E']);
+        let error = aborted
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C25P02\0".len())
+            .any(|field| field == b"C25P02\0"));
+        assert_eq!(query(&mut waiter, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        let visible = query(&mut waiter, "SELECT count(*) FROM wire_repeatable_delete");
+        let row = visible
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("committed owner value should be visible after rollback");
+        assert_eq!(&row[6..], b"1");
+        let remaining = query(&mut waiter, "SELECT id FROM wire_repeatable_delete");
+        let row = remaining
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("the non-conflicting target should survive the failed statement");
+        assert_eq!(&row[6..], b"2");
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let retry = query(
+            &mut waiter,
+            "DELETE FROM wire_repeatable_delete WHERE id = 2 RETURNING id, value",
+        );
+        assert_eq!(retry.last().unwrap().1, [b'T']);
+        assert!(retry
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+        let returned = retry
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("the retry should return its deleted row");
+        assert_eq!(&returned[6..7], b"2");
+        assert_eq!(&returned[11..12], b"0");
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        let owner_insert = query(
+            &mut owner,
+            "INSERT INTO wire_repeatable_delete VALUES (1, 0), (2, 0)",
+        );
+        assert!(owner_insert
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 2")));
+        assert_eq!(
+            query(&mut waiter, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let snapshot = query(&mut waiter, "SELECT count(*) FROM wire_repeatable_delete");
+        let row = snapshot
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("rollback scenario snapshot should return a DataRow");
+        assert_eq!(&row[6..], b"2");
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        let owner_delete = query(
+            &mut owner,
+            "DELETE FROM wire_repeatable_delete WHERE id = 1",
+        );
+        assert!(owner_delete
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let waiter_delete = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "DELETE FROM wire_repeatable_delete WHERE id IN (1, 2) RETURNING id, value",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut owner, "ROLLBACK").last().unwrap().1, [b'I']);
+        let (mut waiter, rolled_back) = waiter_delete.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(rolled_back.last().unwrap().1, [b'T']);
+        assert!(rolled_back
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 2")));
+        let returned_rows = rolled_back
+            .iter()
+            .filter(|(kind, _)| *kind == b'D')
+            .map(|(_, body)| text_fields(body))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            returned_rows,
+            vec![
+                vec!["1".to_owned(), "0".to_owned()],
+                vec!["2".to_owned(), "0".to_owned()]
+            ]
+        );
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        owner.shutdown(std::net::Shutdown::Both).unwrap();
+        waiter.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        let table = qdb_storage::open_table(&root, "wire_repeatable_delete").unwrap();
+        assert_eq!(table.columns[0], Vec::<Scalar>::new());
+        assert_eq!(table.columns[1], Vec::<Scalar>::new());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn repeatable_read_delete_wait_fails_if_target_changed_over_wire() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!(
+                "qdb-pg-wire-repeatable-delete-changed-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_repeatable_delete_changed (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "INSERT INTO wire_repeatable_delete_changed VALUES (1, 0)",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut owner, _) = listener.accept().unwrap();
+            let (mut waiter, _) = listener.accept().unwrap();
+            let owner_root = server_root.clone();
+            let owner_server = thread::spawn(move || connection_loop(&mut owner, &owner_root));
+            let waiter_server = thread::spawn(move || connection_loop(&mut waiter, &server_root));
+            owner_server.join().unwrap().unwrap();
+            waiter_server.join().unwrap().unwrap();
+        });
+        let mut owner = TcpStream::connect(address).unwrap();
+        let mut waiter = TcpStream::connect(address).unwrap();
+        for client in [&mut owner, &mut waiter] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+
+        let begun = query(&mut waiter, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        assert_eq!(begun.last().unwrap().1, [b'T']);
+        let snapshot = query(
+            &mut waiter,
+            "SELECT value FROM wire_repeatable_delete_changed WHERE id = 1",
+        );
+        let row = snapshot
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("snapshot query should return a DataRow");
+        assert_eq!(&row[6..], b"0");
+
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        let owner_update = query(
+            &mut owner,
+            "UPDATE wire_repeatable_delete_changed SET value = 10 WHERE id = 1 AND value = 0",
+        );
+        assert_eq!(owner_update.last().unwrap().1, [b'T']);
+        assert!(owner_update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let waiter_update = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "DELETE FROM wire_repeatable_delete_changed WHERE id = 1 AND value >= 0",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(query(&mut owner, "COMMIT").last().unwrap().1, [b'I']);
+        let (mut waiter, conflict) = waiter_update.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(conflict.last().unwrap().1, [b'E']);
+        let error = conflict
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C40001\0".len())
+            .any(|field| field == b"C40001\0"));
+        let aborted = query(
+            &mut waiter,
+            "SELECT count(*) FROM wire_repeatable_delete_changed",
+        );
+        assert_eq!(aborted.last().unwrap().1, [b'E']);
+        let error = aborted
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C25P02\0".len())
+            .any(|field| field == b"C25P02\0"));
+        assert_eq!(query(&mut waiter, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        let visible = query(
+            &mut waiter,
+            "SELECT value FROM wire_repeatable_delete_changed WHERE id = 1",
+        );
+        let row = visible
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("committed owner value should be visible after rollback");
+        assert_eq!(&row[6..], b"10");
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let retry = query(
+            &mut waiter,
+            "DELETE FROM wire_repeatable_delete_changed WHERE id = 1 AND value >= 0",
+        );
+        assert_eq!(retry.last().unwrap().1, [b'T']);
+        assert!(retry
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        owner.shutdown(std::net::Shutdown::Both).unwrap();
+        waiter.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        let table = qdb_storage::open_table(&root, "wire_repeatable_delete_changed").unwrap();
+        assert_eq!(table.columns[0], Vec::<Scalar>::new());
+        assert_eq!(table.columns[1], Vec::<Scalar>::new());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unique_update_conflicts_with_concurrent_insert_over_postgres_wire() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-wire-update-insert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_update_insert (id bigint PRIMARY KEY, code bigint UNIQUE, value text NOT NULL)",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "INSERT INTO wire_update_insert VALUES (1, 41, 'first'), (3, 43, 'third')",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_update_insert_composite (id bigint PRIMARY KEY, tenant_id bigint NOT NULL, code bigint NOT NULL, value text NOT NULL, UNIQUE (tenant_id, code))",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "INSERT INTO wire_update_insert_composite VALUES (1, 5, 4, 'first'), (2, 6, 5, 'second'), (3, 5, 7, 'owner')",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_deferred_unique_update (id bigint PRIMARY KEY, code bigint, value text NOT NULL, CONSTRAINT wire_deferred_unique_update_code_key UNIQUE (code) DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "INSERT INTO wire_deferred_unique_update VALUES (1, 1, 'first'), (2, 2, 'second')",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut owner, _) = listener.accept().unwrap();
+            let (mut waiter, _) = listener.accept().unwrap();
+            let owner_root = server_root.clone();
+            let owner_server = thread::spawn(move || connection_loop(&mut owner, &owner_root));
+            let waiter_server = thread::spawn(move || connection_loop(&mut waiter, &server_root));
+            owner_server.join().unwrap().unwrap();
+            waiter_server.join().unwrap().unwrap();
+        });
+        let mut owner = TcpStream::connect(address).unwrap();
+        let mut waiter = TcpStream::connect(address).unwrap();
+        for client in [&mut owner, &mut waiter] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        let text_fields = |body: &[u8]| {
+            let column_count = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let mut offset = 2;
+            (0..column_count)
+                .map(|_| {
+                    let length = i32::from_be_bytes(body[offset..offset + 4].try_into().unwrap());
+                    assert!(length >= 0, "unexpected NULL in RETURNING row");
+                    offset += 4;
+                    let end = offset + length as usize;
+                    let field = String::from_utf8(body[offset..end].to_vec()).unwrap();
+                    offset = end;
+                    field
+                })
+                .collect::<Vec<_>>()
+        };
+        let begin = query(&mut owner, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+        let begin = query(&mut waiter, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+
+        let update = query(
+            &mut owner,
+            "UPDATE wire_update_insert SET code = 42 WHERE id = 1",
+        );
+        assert_eq!(update.last().unwrap().1, [b'T']);
+        assert!(update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let waiter_query = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "INSERT INTO wire_update_insert VALUES (2, 42, 'waiting_insert')",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        let committed = query(&mut owner, "COMMIT");
+        assert_eq!(committed.last().unwrap().1, [b'I']);
+        let (mut waiter, conflict) = waiter_query.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(conflict.last().unwrap().1, [b'E']);
+        let error = conflict
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        let rollback = query(&mut waiter, "ROLLBACK");
+        assert_eq!(rollback.last().unwrap().1, [b'I']);
+
+        let begin = query(&mut owner, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+        let begin = query(&mut waiter, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+        let update = query(
+            &mut owner,
+            "UPDATE wire_update_insert SET code = 44 WHERE id = 3",
+        );
+        assert_eq!(update.last().unwrap().1, [b'T']);
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let waiter_query = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "INSERT INTO wire_update_insert VALUES (4, 44, 'after_rollback')",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        let rolled_back = query(&mut owner, "ROLLBACK");
+        assert_eq!(rolled_back.last().unwrap().1, [b'I']);
+        let (mut waiter, inserted) = waiter_query.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(inserted.last().unwrap().1, [b'T']);
+        assert!(inserted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 1")));
+        let committed = query(&mut waiter, "COMMIT");
+        assert_eq!(committed.last().unwrap().1, [b'I']);
+
+        let more_rows = query(
+            &mut owner,
+            "INSERT INTO wire_update_insert VALUES (5, 4, 'fifth'), (6, 5, 'sixth'), (7, 7, 'seventh')",
+        );
+        assert!(more_rows
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 3")));
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let owner_update = query(
+            &mut owner,
+            "UPDATE wire_update_insert SET code = 45 WHERE id = 7",
+        );
+        assert!(owner_update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        assert_eq!(
+            query(&mut waiter, "SAVEPOINT unique_attempt")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let waiter_update = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "UPDATE wire_update_insert SET code = 45 WHERE id IN (5, 6) RETURNING id, code",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(response.clone()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        match finished_receive.recv_timeout(std::time::Duration::from_millis(100)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(response) => panic!("UPDATE finished before the owner committed: {response:?}"),
+            Err(error) => panic!("waiter response channel failed: {error}"),
+        }
+        assert_eq!(query(&mut owner, "COMMIT").last().unwrap().1, [b'I']);
+        let (mut waiter, conflict) = waiter_update.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(conflict.last().unwrap().1, [b'E']);
+        assert!(conflict.iter().all(|(kind, _)| *kind != b'D'));
+        let error = conflict
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(
+            query(&mut waiter, "ROLLBACK TO SAVEPOINT unique_attempt")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        for (id, expected_code) in [(5, "4"), (6, "5")] {
+            let visible = query(
+                &mut waiter,
+                &format!("SELECT code FROM wire_update_insert WHERE id = {id}"),
+            );
+            let row = visible
+                .iter()
+                .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+                .expect("failed update should leave every target row visible");
+            assert_eq!(&row[6..], expected_code.as_bytes());
+        }
+        let retry = query(
+            &mut waiter,
+            "UPDATE wire_update_insert SET value = 'retried' WHERE id IN (5, 6) RETURNING id, code",
+        );
+        assert!(retry
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 2")));
+        let returned_rows = retry
+            .iter()
+            .filter(|(kind, _)| *kind == b'D')
+            .map(|(_, body)| {
+                let id = String::from_utf8_lossy(&body[6..7]).into_owned();
+                let code_len = i32::from_be_bytes(body[7..11].try_into().unwrap()) as usize;
+                let code = String::from_utf8_lossy(&body[11..11 + code_len]).into_owned();
+                (id, code)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            returned_rows,
+            vec![("5".into(), "4".into()), ("6".into(), "5".into())]
+        );
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let owner_composite_update = query(
+            &mut owner,
+            "UPDATE wire_update_insert_composite SET code = 45 WHERE id = 3",
+        );
+        assert!(owner_composite_update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        assert_eq!(
+            query(&mut waiter, "SAVEPOINT composite_unique_attempt")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let composite_conflict_update = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "UPDATE wire_update_insert_composite SET code = 45 WHERE id IN (1, 2) RETURNING id, tenant_id, code",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(response.clone()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        match finished_receive.recv_timeout(std::time::Duration::from_millis(100)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(response) => panic!("composite UPDATE finished before owner COMMIT: {response:?}"),
+            Err(error) => panic!("composite waiter response channel failed: {error}"),
+        }
+        assert_eq!(query(&mut owner, "COMMIT").last().unwrap().1, [b'I']);
+        let (mut waiter, composite_conflict) = composite_conflict_update.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(composite_conflict.last().unwrap().1, [b'E']);
+        assert!(composite_conflict.iter().all(|(kind, _)| *kind != b'D'));
+        let error = composite_conflict
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(
+            query(
+                &mut waiter,
+                "ROLLBACK TO SAVEPOINT composite_unique_attempt"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let composite_retry = query(
+            &mut waiter,
+            "UPDATE wire_update_insert_composite SET value = 'retry' WHERE id IN (1, 2) RETURNING id, tenant_id, code",
+        );
+        let rows = composite_retry
+            .iter()
+            .filter(|(kind, _)| *kind == b'D')
+            .map(|(_, body)| text_fields(body))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["1".to_owned(), "5".to_owned(), "4".to_owned()],
+                vec!["2".to_owned(), "6".to_owned(), "5".to_owned()]
+            ]
+        );
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let owner_composite_update = query(
+            &mut owner,
+            "UPDATE wire_update_insert_composite SET code = 46 WHERE id = 3",
+        );
+        assert!(owner_composite_update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let composite_rollback_update = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "UPDATE wire_update_insert_composite SET code = 46 WHERE id IN (1, 2) RETURNING id, tenant_id, code",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(response.clone()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        match finished_receive.recv_timeout(std::time::Duration::from_millis(100)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(response) => panic!("composite UPDATE finished before owner ROLLBACK: {response:?}"),
+            Err(error) => panic!("composite waiter response channel failed: {error}"),
+        }
+        assert_eq!(query(&mut owner, "ROLLBACK").last().unwrap().1, [b'I']);
+        let (mut waiter, composite_rolled_back) = composite_rollback_update.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(composite_rolled_back.last().unwrap().1, [b'T']);
+        assert!(composite_rolled_back
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 2")));
+        let rows = composite_rolled_back
+            .iter()
+            .filter(|(kind, _)| *kind == b'D')
+            .map(|(_, body)| text_fields(body))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["1".to_owned(), "5".to_owned(), "46".to_owned()],
+                vec!["2".to_owned(), "6".to_owned(), "46".to_owned()]
+            ]
+        );
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let deferred_update = query(
+            &mut waiter,
+            "UPDATE wire_deferred_unique_update SET code = 9 WHERE id IN (1, 2) RETURNING id, code",
+        );
+        assert!(deferred_update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 2")));
+        let returned_rows = deferred_update
+            .iter()
+            .filter(|(kind, _)| *kind == b'D')
+            .map(|(_, body)| text_fields(body))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            returned_rows,
+            vec![
+                vec!["1".to_owned(), "9".to_owned()],
+                vec!["2".to_owned(), "9".to_owned()]
+            ]
+        );
+        let deferred_commit = query(&mut waiter, "COMMIT");
+        assert_eq!(deferred_commit.last().unwrap().1, [b'I']);
+        let error = deferred_commit
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .expect("COMMIT should reject the deferred duplicate unique values");
+        assert!(error
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        for (id, expected_code) in [(1, "1"), (2, "2")] {
+            let visible = query(
+                &mut waiter,
+                &format!("SELECT code FROM wire_deferred_unique_update WHERE id = {id}"),
+            );
+            let row = visible
+                .iter()
+                .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+                .expect("failed COMMIT should preserve the original native row");
+            assert_eq!(&row[6..], expected_code.as_bytes());
+        }
+
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let temporary_duplicate = query(
+            &mut waiter,
+            "UPDATE wire_deferred_unique_update SET code = 9 WHERE id IN (1, 2) RETURNING id, code",
+        );
+        assert!(temporary_duplicate
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 2")));
+        let temporary_rows = temporary_duplicate
+            .iter()
+            .filter(|(kind, _)| *kind == b'D')
+            .map(|(_, body)| text_fields(body))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            temporary_rows,
+            vec![
+                vec!["1".to_owned(), "9".to_owned()],
+                vec!["2".to_owned(), "9".to_owned()]
+            ]
+        );
+        let repair = query(
+            &mut waiter,
+            "UPDATE wire_deferred_unique_update SET code = 10 WHERE id = 2 RETURNING id, code",
+        );
+        assert!(repair
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let repaired = repair
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("repair UPDATE should return the corrected row");
+        assert_eq!(text_fields(repaired), vec!["2".to_owned(), "10".to_owned()]);
+        let repaired_commit = query(&mut waiter, "COMMIT");
+        assert_eq!(repaired_commit.last().unwrap().1, [b'I']);
+        assert!(!repaired_commit.iter().any(|(kind, _)| *kind == b'E'));
+        for (id, expected_code) in [(1, "9"), (2, "10")] {
+            let visible = query(
+                &mut waiter,
+                &format!("SELECT code FROM wire_deferred_unique_update WHERE id = {id}"),
+            );
+            let row = visible
+                .iter()
+                .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+                .expect("repaired deferred constraint should commit both rows");
+            assert_eq!(&row[6..], expected_code.as_bytes());
+        }
+
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let first_swap = query(
+            &mut waiter,
+            "UPDATE wire_deferred_unique_update SET code = 10 WHERE id = 1 RETURNING id, code",
+        );
+        assert!(first_swap
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let first_swap_row = first_swap
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("first key swap update should return its row");
+        assert_eq!(
+            text_fields(first_swap_row),
+            vec!["1".to_owned(), "10".to_owned()]
+        );
+        let second_swap = query(
+            &mut waiter,
+            "UPDATE wire_deferred_unique_update SET code = 9 WHERE id = 2 RETURNING id, code",
+        );
+        assert!(second_swap
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+        let second_swap_row = second_swap
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("second key swap update should return its row");
+        assert_eq!(
+            text_fields(second_swap_row),
+            vec!["2".to_owned(), "9".to_owned()]
+        );
+        let swap_commit = query(&mut waiter, "COMMIT");
+        assert_eq!(swap_commit.last().unwrap().1, [b'I']);
+        assert!(!swap_commit.iter().any(|(kind, _)| *kind == b'E'));
+        for (id, expected_code) in [(1, "10"), (2, "9")] {
+            let visible = query(
+                &mut waiter,
+                &format!("SELECT code FROM wire_deferred_unique_update WHERE id = {id}"),
+            );
+            let row = visible
+                .iter()
+                .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+                .expect("deferred unique key swap should be visible after COMMIT");
+            assert_eq!(&row[6..], expected_code.as_bytes());
+        }
+
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut waiter, "SAVEPOINT before_immediate_check")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let deferred_duplicate = query(
+            &mut waiter,
+            "UPDATE wire_deferred_unique_update SET code = 11 WHERE id IN (1, 2) RETURNING id, code",
+        );
+        assert!(deferred_duplicate
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 2")));
+        let immediate_check = query(
+            &mut waiter,
+            "SET CONSTRAINTS wire_deferred_unique_update_code_key IMMEDIATE",
+        );
+        assert_eq!(immediate_check.last().unwrap().1, [b'E']);
+        let error = immediate_check
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(
+            query(&mut waiter, "ROLLBACK TO SAVEPOINT before_immediate_check")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        for (id, expected_code) in [(1, "10"), (2, "9")] {
+            let visible = query(
+                &mut waiter,
+                &format!("SELECT code FROM wire_deferred_unique_update WHERE id = {id}"),
+            );
+            let row = visible
+                .iter()
+                .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+                .expect("savepoint rollback should restore the unique key swap");
+            assert_eq!(&row[6..], expected_code.as_bytes());
+        }
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        let valid_immediate = query(
+            &mut waiter,
+            "SET CONSTRAINTS wire_deferred_unique_update_code_key IMMEDIATE",
+        );
+        assert_eq!(valid_immediate.last().unwrap().1, [b'T']);
+        assert!(!valid_immediate.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(
+            query(&mut waiter, "SAVEPOINT after_immediate_mode")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        for _ in 0..2 {
+            let immediate_duplicate = query(
+                &mut waiter,
+                "UPDATE wire_deferred_unique_update SET code = 10 WHERE id = 2 RETURNING id, code",
+            );
+            assert_eq!(immediate_duplicate.last().unwrap().1, [b'E']);
+            assert!(immediate_duplicate.iter().all(|(kind, _)| *kind != b'D'));
+            let error = immediate_duplicate
+                .iter()
+                .find(|(kind, _)| *kind == b'E')
+                .map(|(_, body)| body)
+                .unwrap();
+            assert!(error
+                .windows(b"C23505\0".len())
+                .any(|field| field == b"C23505\0"));
+            assert_eq!(
+                query(&mut waiter, "ROLLBACK TO SAVEPOINT after_immediate_mode")
+                    .last()
+                    .unwrap()
+                    .1,
+                [b'T']
+            );
+        }
+        for (id, expected_code) in [(1, "10"), (2, "9")] {
+            let visible = query(
+                &mut waiter,
+                &format!("SELECT code FROM wire_deferred_unique_update WHERE id = {id}"),
+            );
+            let row = visible
+                .iter()
+                .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+                .expect("failed immediate updates should leave swapped keys intact");
+            assert_eq!(&row[6..], expected_code.as_bytes());
+        }
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        owner.shutdown(std::net::Shutdown::Both).unwrap();
+        waiter.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        let table = qdb_storage::open_table(&root, "wire_update_insert").unwrap();
+        assert_eq!(
+            table.columns[0],
+            vec![
+                Scalar::Long(1),
+                Scalar::Long(3),
+                Scalar::Long(4),
+                Scalar::Long(5),
+                Scalar::Long(6),
+                Scalar::Long(7)
+            ]
+        );
+        assert_eq!(
+            table.columns[1],
+            vec![
+                Scalar::Long(42),
+                Scalar::Long(43),
+                Scalar::Long(44),
+                Scalar::Long(4),
+                Scalar::Long(5),
+                Scalar::Long(45)
+            ]
+        );
+        assert_eq!(
+            table.columns[2],
+            vec![
+                Scalar::Text("first".into()),
+                Scalar::Text("third".into()),
+                Scalar::Text("after_rollback".into()),
+                Scalar::Text("retried".into()),
+                Scalar::Text("retried".into()),
+                Scalar::Text("seventh".into())
+            ]
+        );
+        let composite_table =
+            qdb_storage::open_table(&root, "wire_update_insert_composite").unwrap();
+        assert_eq!(
+            composite_table.columns[0],
+            vec![Scalar::Long(1), Scalar::Long(2), Scalar::Long(3)]
+        );
+        assert_eq!(
+            composite_table.columns[1],
+            vec![Scalar::Long(5), Scalar::Long(6), Scalar::Long(5)]
+        );
+        assert_eq!(
+            composite_table.columns[2],
+            vec![Scalar::Long(46), Scalar::Long(46), Scalar::Long(45)]
+        );
+        assert_eq!(
+            composite_table.columns[3],
+            vec![
+                Scalar::Text("retry".into()),
+                Scalar::Text("retry".into()),
+                Scalar::Text("owner".into())
+            ]
+        );
+        let deferred_table = qdb_storage::open_table(&root, "wire_deferred_unique_update").unwrap();
+        assert_eq!(
+            deferred_table.columns[0],
+            vec![Scalar::Long(1), Scalar::Long(2)]
+        );
+        assert_eq!(
+            deferred_table.columns[1],
+            vec![Scalar::Long(10), Scalar::Long(9)]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unique_delete_coordinates_with_concurrent_key_reuse_over_postgres_wire() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-wire-delete-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_delete_reuse (id bigint PRIMARY KEY, code bigint UNIQUE, value text NOT NULL)",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "INSERT INTO wire_delete_reuse VALUES (1, 41, 'first'), (3, 43, 'third')",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut owner, _) = listener.accept().unwrap();
+            let (mut waiter, _) = listener.accept().unwrap();
+            let owner_root = server_root.clone();
+            let owner_server = thread::spawn(move || connection_loop(&mut owner, &owner_root));
+            let waiter_server = thread::spawn(move || connection_loop(&mut waiter, &server_root));
+            owner_server.join().unwrap().unwrap();
+            waiter_server.join().unwrap().unwrap();
+        });
+        let mut owner = TcpStream::connect(address).unwrap();
+        let mut waiter = TcpStream::connect(address).unwrap();
+        for client in [&mut owner, &mut waiter] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        let begin = query(&mut owner, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+        let begin = query(&mut waiter, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+
+        let deleted = query(&mut owner, "DELETE FROM wire_delete_reuse WHERE id = 1");
+        assert_eq!(deleted.last().unwrap().1, [b'T']);
+        assert!(deleted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("DELETE 1")));
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let waiter_query = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "INSERT INTO wire_delete_reuse VALUES (2, 41, 'reused_after_commit')",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        let committed = query(&mut owner, "COMMIT");
+        assert_eq!(committed.last().unwrap().1, [b'I']);
+        let (mut waiter, inserted) = waiter_query.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(inserted.last().unwrap().1, [b'T']);
+        assert!(inserted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 1")));
+        let committed = query(&mut waiter, "COMMIT");
+        assert_eq!(committed.last().unwrap().1, [b'I']);
+        let begin = query(&mut owner, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+        let begin = query(&mut waiter, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+        let deleted = query(&mut owner, "DELETE FROM wire_delete_reuse WHERE id = 3");
+        assert_eq!(deleted.last().unwrap().1, [b'T']);
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, finished_receive) = std::sync::mpsc::channel();
+        let waiter_query = thread::spawn(move || {
+            let mut body = Vec::new();
+            put_cstr(
+                &mut body,
+                "INSERT INTO wire_delete_reuse VALUES (4, 43, 'rejected_after_rollback')",
+            );
+            send_message(&mut waiter, b'Q', &body).unwrap();
+            sent.send(()).unwrap();
+            let response = read_until_ready(&mut waiter);
+            finished.send(()).unwrap();
+            (waiter, response)
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            finished_receive.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        let rolled_back = query(&mut owner, "ROLLBACK");
+        assert_eq!(rolled_back.last().unwrap().1, [b'I']);
+        let (mut waiter, conflict) = waiter_query.join().unwrap();
+        finished_receive.recv().unwrap();
+        assert_eq!(conflict.last().unwrap().1, [b'E']);
+        let error = conflict
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        let rollback = query(&mut waiter, "ROLLBACK");
+        assert_eq!(rollback.last().unwrap().1, [b'I']);
+
+        owner.shutdown(std::net::Shutdown::Both).unwrap();
+        waiter.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        let table = qdb_storage::open_table(&root, "wire_delete_reuse").unwrap();
+        let mut rows = (0..table.row_count())
+            .map(|row| {
+                (
+                    table.columns[0][row].clone(),
+                    table.columns[1][row].clone(),
+                    table.columns[2][row].clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|row| match row.0 {
+            Scalar::Long(id) => id,
+            _ => panic!("expected LONG primary key"),
+        });
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    Scalar::Long(2),
+                    Scalar::Long(41),
+                    Scalar::Text("reused_after_commit".into())
+                ),
+                (
+                    Scalar::Long(3),
+                    Scalar::Long(43),
+                    Scalar::Text("third".into())
+                )
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unique_key_lock_timeout_aborts_wire_transaction_until_rollback() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-wire-lock-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_lock_timeout (id bigint PRIMARY KEY, code bigint UNIQUE)",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut owner, _) = listener.accept().unwrap();
+            let (mut waiter, _) = listener.accept().unwrap();
+            let owner_root = server_root.clone();
+            let owner_server = thread::spawn(move || connection_loop(&mut owner, &owner_root));
+            let waiter_server = thread::spawn(move || connection_loop(&mut waiter, &server_root));
+            owner_server.join().unwrap().unwrap();
+            waiter_server.join().unwrap().unwrap();
+        });
+        let mut owner = TcpStream::connect(address).unwrap();
+        let mut waiter = TcpStream::connect(address).unwrap();
+        for client in [&mut owner, &mut waiter] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+
+        let begin = query(&mut owner, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+        let inserted = query(&mut owner, "INSERT INTO wire_lock_timeout VALUES (1, 42)");
+        assert_eq!(inserted.last().unwrap().1, [b'T']);
+        assert!(inserted
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("INSERT 0 1")));
+
+        let setting = query(&mut waiter, "SET lock_timeout = '20ms'");
+        assert_eq!(setting.last().unwrap().1, [b'I']);
+        let timeout_setting = query(&mut waiter, "SHOW lock_timeout");
+        assert!(timeout_setting
+            .iter()
+            .any(|(kind, body)| *kind == b'D' && body.windows(4).any(|value| value == b"20ms")));
+        let begin = query(&mut waiter, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+
+        let timed_out = query(&mut waiter, "INSERT INTO wire_lock_timeout VALUES (2, 42)");
+        assert_eq!(timed_out.last().unwrap().1, [b'E']);
+        let error = timed_out
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C55P03\0".len())
+            .any(|field| field == b"C55P03\0"));
+
+        let aborted = query(&mut waiter, "INSERT INTO wire_lock_timeout VALUES (3, 43)");
+        assert_eq!(aborted.last().unwrap().1, [b'E']);
+        let error = aborted
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C25P02\0".len())
+            .any(|field| field == b"C25P02\0"));
+        let rollback = query(&mut waiter, "ROLLBACK");
+        assert_eq!(rollback.last().unwrap().1, [b'I']);
+        let rollback = query(&mut owner, "ROLLBACK");
+        assert_eq!(rollback.last().unwrap().1, [b'I']);
+
+        let begin = query(&mut waiter, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+        let inserted = query(&mut waiter, "INSERT INTO wire_lock_timeout VALUES (2, 42)");
+        assert_eq!(inserted.last().unwrap().1, [b'T']);
+        let committed = query(&mut waiter, "COMMIT");
+        assert_eq!(committed.last().unwrap().1, [b'I']);
+
+        owner.shutdown(std::net::Shutdown::Both).unwrap();
+        waiter.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        let table = qdb_storage::open_table(&root, "wire_lock_timeout").unwrap();
+        assert_eq!(table.columns[0], vec![Scalar::Long(2)]);
+        assert_eq!(table.columns[1], vec![Scalar::Long(42)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn row_update_lock_timeout_is_atomic_and_recovers_over_postgres_wire() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-wire-row-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_row_timeout (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        crate::crud::execute(&root, "INSERT INTO wire_row_timeout VALUES (1, 0), (2, 0)").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut owner, _) = listener.accept().unwrap();
+            let (mut waiter, _) = listener.accept().unwrap();
+            let owner_root = server_root.clone();
+            let owner_server = thread::spawn(move || connection_loop(&mut owner, &owner_root));
+            let waiter_server = thread::spawn(move || connection_loop(&mut waiter, &server_root));
+            owner_server.join().unwrap().unwrap();
+            waiter_server.join().unwrap().unwrap();
+        });
+        let mut owner = TcpStream::connect(address).unwrap();
+        let mut waiter = TcpStream::connect(address).unwrap();
+        for client in [&mut owner, &mut waiter] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+
+        let begin = query(&mut owner, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+        let update = query(
+            &mut owner,
+            "UPDATE wire_row_timeout SET value = 20 WHERE id = 2",
+        );
+        assert_eq!(update.last().unwrap().1, [b'T']);
+        assert!(update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 1")));
+
+        let timeout_setting = query(&mut waiter, "SET lock_timeout = '20ms'");
+        assert_eq!(timeout_setting.last().unwrap().1, [b'I']);
+        let begin = query(&mut waiter, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+        let savepoint = query(&mut waiter, "SAVEPOINT before_timed_update");
+        assert_eq!(savepoint.last().unwrap().1, [b'T']);
+
+        let timed_out = query(
+            &mut waiter,
+            "UPDATE wire_row_timeout SET value = 99 WHERE id IN (1, 2)",
+        );
+        assert_eq!(timed_out.last().unwrap().1, [b'E']);
+        let error = timed_out
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C55P03\0".len())
+            .any(|field| field == b"C55P03\0"));
+        let aborted = query(&mut waiter, "SELECT count(*) FROM wire_row_timeout");
+        assert_eq!(aborted.last().unwrap().1, [b'E']);
+        let error = aborted
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C25P02\0".len())
+            .any(|field| field == b"C25P02\0"));
+
+        let rollback_to = query(&mut waiter, "ROLLBACK TO SAVEPOINT before_timed_update");
+        assert_eq!(rollback_to.last().unwrap().1, [b'T']);
+        let unchanged = query(
+            &mut waiter,
+            "SELECT count(*) FROM wire_row_timeout WHERE value = 99",
+        );
+        let row = unchanged
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("count query should return one DataRow");
+        assert_eq!(&row[6..], b"0");
+        let rollback_waiter = query(&mut waiter, "ROLLBACK");
+        assert_eq!(rollback_waiter.last().unwrap().1, [b'I']);
+        let rollback_owner = query(&mut owner, "ROLLBACK");
+        assert_eq!(rollback_owner.last().unwrap().1, [b'I']);
+
+        let begin = query(&mut waiter, "BEGIN");
+        assert_eq!(begin.last().unwrap().1, [b'T']);
+        let update = query(
+            &mut waiter,
+            "UPDATE wire_row_timeout SET value = 99 WHERE id IN (1, 2)",
+        );
+        assert_eq!(update.last().unwrap().1, [b'T']);
+        assert!(update
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 2")));
+        let committed = query(&mut waiter, "COMMIT");
+        assert_eq!(committed.last().unwrap().1, [b'I']);
+
+        owner.shutdown(std::net::Shutdown::Both).unwrap();
+        waiter.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        let table = qdb_storage::open_table(&root, "wire_row_timeout").unwrap();
+        assert_eq!(table.columns[0], vec![Scalar::Long(1), Scalar::Long(2)]);
+        assert_eq!(table.columns[1], vec![Scalar::Long(99), Scalar::Long(99)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extended_query_row_lock_timeout_aborts_until_sync_and_rollback() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!(
+                "qdb-pg-wire-extended-row-timeout-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::crud::execute(
+            &root,
+            "CREATE TABLE wire_extended_timeout (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        crate::crud::execute(
+            &root,
+            "INSERT INTO wire_extended_timeout VALUES (1, 0), (2, 0)",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut owner, _) = listener.accept().unwrap();
+            let (mut waiter, _) = listener.accept().unwrap();
+            let owner_root = server_root.clone();
+            let owner_server = thread::spawn(move || connection_loop(&mut owner, &owner_root));
+            let waiter_server = thread::spawn(move || connection_loop(&mut waiter, &server_root));
+            owner_server.join().unwrap().unwrap();
+            waiter_server.join().unwrap().unwrap();
+        });
+        let mut owner = TcpStream::connect(address).unwrap();
+        let mut waiter = TcpStream::connect(address).unwrap();
+        for client in [&mut owner, &mut waiter] {
+            let mut startup = Vec::new();
+            put_i32(&mut startup, PROTOCOL_V3);
+            startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+            let mut packet = Vec::new();
+            put_i32(&mut packet, startup.len() as i32 + 4);
+            packet.extend_from_slice(&startup);
+            client.write_all(&packet).unwrap();
+            read_until_ready(client);
+        }
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        let current_setting = |client: &mut TcpStream| {
+            let messages = query(client, "SELECT current_setting('lock_timeout')");
+            let row = messages
+                .iter()
+                .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+                .expect("current_setting should return a DataRow");
+            String::from_utf8(row[6..].to_vec()).unwrap()
+        };
+        let bind_update = |client: &mut TcpStream, portal: &str| {
+            let mut bind = Vec::new();
+            put_cstr(&mut bind, portal);
+            put_cstr(&mut bind, "timed_update");
+            put_i16(&mut bind, 0);
+            put_i16(&mut bind, 2);
+            for value in ["99", "1"] {
+                put_i32(&mut bind, value.len() as i32);
+                bind.extend_from_slice(value.as_bytes());
+            }
+            put_i16(&mut bind, 0);
+            send_message(client, b'B', &bind).unwrap();
+            let mut execute = Vec::new();
+            put_cstr(&mut execute, portal);
+            put_i32(&mut execute, 0);
+            send_message(client, b'E', &execute).unwrap();
+            send_message(client, b'S', &[]).unwrap();
+            read_until_ready(client)
+        };
+
+        assert_eq!(query(&mut owner, "BEGIN").last().unwrap().1, [b'T']);
+        let owner_update = query(
+            &mut owner,
+            "UPDATE wire_extended_timeout SET value = 20 WHERE id = 2",
+        );
+        assert_eq!(owner_update.last().unwrap().1, [b'T']);
+
+        assert_eq!(
+            query(&mut waiter, "SET lock_timeout = '2s'")
+                .last()
+                .unwrap()
+                .1,
+            [b'I']
+        );
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut waiter, "SAVEPOINT before_wait")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert_eq!(
+            query(&mut waiter, "SET LOCAL lock_timeout = '20ms'")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert_eq!(
+            query(&mut waiter, "SAVEPOINT fast_timeout")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert_eq!(
+            query(&mut waiter, "SET LOCAL lock_timeout = '5s'")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert_eq!(
+            query(&mut waiter, "ROLLBACK TO SAVEPOINT fast_timeout")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert_eq!(current_setting(&mut waiter), "20ms");
+
+        let mut parse = Vec::new();
+        put_cstr(&mut parse, "timed_update");
+        put_cstr(
+            &mut parse,
+            "UPDATE wire_extended_timeout SET value = $1 WHERE id >= $2",
+        );
+        put_i16(&mut parse, 0);
+        send_message(&mut waiter, b'P', &parse).unwrap();
+        let mut bind = Vec::new();
+        put_cstr(&mut bind, "timed_portal");
+        put_cstr(&mut bind, "timed_update");
+        put_i16(&mut bind, 0);
+        put_i16(&mut bind, 2);
+        for value in ["99", "1"] {
+            put_i32(&mut bind, value.len() as i32);
+            bind.extend_from_slice(value.as_bytes());
+        }
+        put_i16(&mut bind, 0);
+        send_message(&mut waiter, b'B', &bind).unwrap();
+        let mut execute = Vec::new();
+        put_cstr(&mut execute, "timed_portal");
+        put_i32(&mut execute, 0);
+        send_message(&mut waiter, b'E', &execute).unwrap();
+
+        // A second prepared update in the same pipeline must be discarded up to Sync.
+        let mut skipped_parse = Vec::new();
+        put_cstr(&mut skipped_parse, "must_be_skipped");
+        put_cstr(
+            &mut skipped_parse,
+            "UPDATE wire_extended_timeout SET value = 777 WHERE id = 1",
+        );
+        put_i16(&mut skipped_parse, 0);
+        send_message(&mut waiter, b'P', &skipped_parse).unwrap();
+        let mut skipped_bind = Vec::new();
+        put_cstr(&mut skipped_bind, "skipped_portal");
+        put_cstr(&mut skipped_bind, "must_be_skipped");
+        put_i16(&mut skipped_bind, 0);
+        put_i16(&mut skipped_bind, 0);
+        put_i16(&mut skipped_bind, 0);
+        send_message(&mut waiter, b'B', &skipped_bind).unwrap();
+        let mut skipped_execute = Vec::new();
+        put_cstr(&mut skipped_execute, "skipped_portal");
+        put_i32(&mut skipped_execute, 0);
+        send_message(&mut waiter, b'E', &skipped_execute).unwrap();
+        send_message(&mut waiter, b'S', &[]).unwrap();
+        let timed = read_until_ready(&mut waiter);
+        let timed_kinds = timed.iter().map(|(kind, _)| *kind).collect::<Vec<_>>();
+        assert_eq!(timed_kinds, vec![b'1', b'2', b'E', b'Z']);
+        assert_eq!(timed.last().unwrap().1, [b'E']);
+        let error = timed
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C55P03\0".len())
+            .any(|field| field == b"C55P03\0"));
+        assert_eq!(error.last(), Some(&b'\0'));
+
+        let aborted = query(&mut waiter, "SELECT count(*) FROM wire_extended_timeout");
+        assert_eq!(aborted.last().unwrap().1, [b'E']);
+        let error = aborted
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(error
+            .windows(b"C25P02\0".len())
+            .any(|field| field == b"C25P02\0"));
+        assert_eq!(
+            query(&mut waiter, "ROLLBACK TO SAVEPOINT fast_timeout")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert_eq!(current_setting(&mut waiter), "20ms");
+        let not_applied = query(
+            &mut waiter,
+            "SELECT count(*) FROM wire_extended_timeout WHERE value IN (99, 777)",
+        );
+        let row = not_applied
+            .iter()
+            .find_map(|(kind, body)| (*kind == b'D').then_some(body))
+            .expect("count query should return a DataRow");
+        assert_eq!(&row[6..], b"0");
+
+        assert_eq!(
+            query(&mut waiter, "ROLLBACK TO SAVEPOINT before_wait")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert_eq!(current_setting(&mut waiter), "2000ms");
+        assert_eq!(query(&mut waiter, "ROLLBACK").last().unwrap().1, [b'I']);
+        assert_eq!(query(&mut owner, "ROLLBACK").last().unwrap().1, [b'I']);
+        assert_eq!(query(&mut waiter, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(current_setting(&mut waiter), "2000ms");
+        let retried = bind_update(&mut waiter, "retry_portal");
+        assert_eq!(retried.last().unwrap().1, [b'T']);
+        assert!(retried
+            .iter()
+            .any(|(kind, body)| *kind == b'C' && cstr(body) == Some("UPDATE 2")));
+        assert_eq!(query(&mut waiter, "COMMIT").last().unwrap().1, [b'I']);
+
+        owner.shutdown(std::net::Shutdown::Both).unwrap();
+        waiter.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        let table = qdb_storage::open_table(&root, "wire_extended_timeout").unwrap();
+        assert_eq!(table.columns[0], vec![Scalar::Long(1), Scalar::Long(2)]);
+        assert_eq!(table.columns[1], vec![Scalar::Long(99), Scalar::Long(99)]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2840,10 +8532,16 @@ mod tests {
         let rejected = read_until_ready(&mut client);
         assert!(rejected.iter().any(|(kind, _)| *kind == b'E'));
         let error = rejected.iter().find(|(kind, _)| *kind == b'E').unwrap();
-        assert!(error
-            .1
-            .windows(b"C23503\0".len())
-            .any(|field| field == b"C23503\0"));
+        assert!(
+            error
+                .1
+                .windows(b"C23503\0".len())
+                .any(|field| field == b"C23503\0")
+                || error
+                    .1
+                    .windows(b"C23505\0".len())
+                    .any(|field| field == b"C23505\0")
+        );
         assert_eq!(rejected.last().unwrap().1, [b'E']);
 
         let mut rollback = Vec::new();
@@ -2889,6 +8587,1419 @@ mod tests {
         assert_eq!(children.row_count(), 1);
         assert_eq!(children.columns[0], vec![Scalar::Long(11)]);
         assert_eq!(children.columns[1], vec![Scalar::Long(1)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn simple_query_composite_match_full_commits_and_rolls_back_over_wire() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-pg-match-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_root = root.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            connection_loop(&mut stream, &server_root).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut startup = Vec::new();
+        put_i32(&mut startup, PROTOCOL_V3);
+        startup.extend_from_slice(b"user\0qdb\0database\0qdb\0\0");
+        let mut packet = Vec::new();
+        put_i32(&mut packet, startup.len() as i32 + 4);
+        packet.extend_from_slice(&startup);
+        client.write_all(&packet).unwrap();
+        read_until_ready(&mut client);
+
+        let query = |client: &mut TcpStream, sql: &str| {
+            let mut body = Vec::new();
+            put_cstr(&mut body, sql);
+            send_message(client, b'Q', &body).unwrap();
+            read_until_ready(client)
+        };
+        for sql in [
+            "CREATE TABLE wire_match_full_parents (a bigint, b bigint, PRIMARY KEY (a, b))",
+            "INSERT INTO wire_match_full_parents VALUES (1, 10)",
+            "CREATE TABLE wire_match_full_children (id bigint PRIMARY KEY, x bigint, y bigint, CONSTRAINT wire_match_full_fk FOREIGN KEY (x, y) REFERENCES wire_match_full_parents(a, b) MATCH FULL DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TABLE wire_all_constraints_parents (id bigint PRIMARY KEY)",
+            "INSERT INTO wire_all_constraints_parents VALUES (1)",
+            "CREATE TABLE wire_all_constraints_children (id bigint PRIMARY KEY, parent_id bigint, CONSTRAINT wire_all_constraints_fk FOREIGN KEY (parent_id) REFERENCES wire_all_constraints_parents(id) DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TABLE wire_all_constraints_unique (id bigint PRIMARY KEY, code bigint, CONSTRAINT wire_all_constraints_unique_code_key UNIQUE (code) DEFERRABLE INITIALLY DEFERRED)",
+            "INSERT INTO wire_all_constraints_unique VALUES (1, 100)",
+            "CREATE TABLE wire_initially_immediate_unique (id bigint PRIMARY KEY, code bigint, CONSTRAINT wire_initially_immediate_unique_code_key UNIQUE (code) DEFERRABLE INITIALLY IMMEDIATE)",
+            "INSERT INTO wire_initially_immediate_unique VALUES (1, 100)",
+            "CREATE TABLE wire_not_deferrable_constraint (id bigint, CONSTRAINT wire_not_deferrable_constraint_pk PRIMARY KEY (id))",
+            "INSERT INTO wire_not_deferrable_constraint VALUES (1)",
+        ] {
+            let messages = query(&mut client, sql);
+            assert!(!messages.iter().any(|(kind, _)| *kind == b'E'), "{sql}");
+            assert_eq!(messages.last().unwrap().1, [b'I']);
+        }
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let unknown_constraint = query(
+            &mut client,
+            "SET CONSTRAINTS wire_missing_constraint DEFERRED",
+        );
+        let error = unknown_constraint
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C42704\0".len())
+            .any(|field| field == b"C42704\0"));
+        assert!(error
+            .1
+            .windows(b"constraint \"wire_missing_constraint\" does not exist".len())
+            .any(|field| field == b"constraint \"wire_missing_constraint\" does not exist"));
+        assert_eq!(unknown_constraint.last().unwrap().1, [b'E']);
+        let aborted_unknown_constraint = query(&mut client, "SELECT 1");
+        let error = aborted_unknown_constraint
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C25P02\0".len())
+            .any(|field| field == b"C25P02\0"));
+        assert_eq!(aborted_unknown_constraint.last().unwrap().1, [b'E']);
+        assert_eq!(query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let non_deferrable_constraint = query(
+            &mut client,
+            "SET CONSTRAINTS wire_not_deferrable_constraint_pk DEFERRED",
+        );
+        let error = non_deferrable_constraint
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C42809\0".len())
+            .any(|field| field == b"C42809\0"));
+        assert!(error
+            .1
+            .windows(b"constraint \"wire_not_deferrable_constraint_pk\" is not deferrable".len())
+            .any(|field| field
+                == b"constraint \"wire_not_deferrable_constraint_pk\" is not deferrable"));
+        assert_eq!(non_deferrable_constraint.last().unwrap().1, [b'E']);
+        let aborted_non_deferrable = query(&mut client, "SELECT 1");
+        let error = aborted_non_deferrable
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C25P02\0".len())
+            .any(|field| field == b"C25P02\0"));
+        assert_eq!(aborted_non_deferrable.last().unwrap().1, [b'E']);
+        assert_eq!(query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let non_deferrable_immediate = query(
+            &mut client,
+            "SET CONSTRAINTS wire_not_deferrable_constraint_pk IMMEDIATE",
+        );
+        assert!(!non_deferrable_immediate
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(non_deferrable_immediate.last().unwrap().1, [b'T']);
+        let recovered_constraint_insert = query(
+            &mut client,
+            "INSERT INTO wire_not_deferrable_constraint VALUES (2)",
+        );
+        assert!(!recovered_constraint_insert
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(recovered_constraint_insert.last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        let initially_immediate_error = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (2, 100)",
+        );
+        let error = initially_immediate_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(initially_immediate_error.last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let defer_initially_immediate = query(&mut client, "SET CONSTRAINTS ALL DEFERRED");
+        assert!(!defer_initially_immediate
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(defer_initially_immediate.last().unwrap().1, [b'T']);
+        let deferred_unique_duplicates = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (2, 200), (3, 200)",
+        );
+        assert!(!deferred_unique_duplicates
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(deferred_unique_duplicates.last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT before_initially_immediate_check")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let deferred_unique_error = query(&mut client, "SET CONSTRAINTS ALL IMMEDIATE");
+        let error = deferred_unique_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(deferred_unique_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(
+                &mut client,
+                "ROLLBACK TO SAVEPOINT before_initially_immediate_check"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let remove_deferred_duplicate = query(
+            &mut client,
+            "DELETE FROM wire_initially_immediate_unique WHERE id = 3",
+        );
+        assert!(!remove_deferred_duplicate
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(remove_deferred_duplicate.last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT before_deferred_mode")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert!(!query(&mut client, "SET CONSTRAINTS ALL DEFERRED")
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        let rolled_back_mode_duplicates = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (8, 800), (9, 800)",
+        );
+        assert!(!rolled_back_mode_duplicates
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(rolled_back_mode_duplicates.last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "ROLLBACK TO SAVEPOINT before_deferred_mode")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let restored_immediate_error = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (10, 100)",
+        );
+        let error = restored_immediate_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(restored_immediate_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(&mut client, "ROLLBACK TO SAVEPOINT before_deferred_mode")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let after_restored_mode_recovery = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (11, 900)",
+        );
+        assert!(!after_restored_mode_recovery
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(after_restored_mode_recovery.last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let after_commit_immediate_error = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (4, 200)",
+        );
+        let error = after_commit_immediate_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(after_commit_immediate_error.last().unwrap().1, [b'E']);
+        assert_eq!(query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let defer_before_rollback = query(&mut client, "SET CONSTRAINTS ALL DEFERRED");
+        assert!(!defer_before_rollback.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(defer_before_rollback.last().unwrap().1, [b'T']);
+        let rollback_unique_duplicates = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (5, 300), (6, 300)",
+        );
+        assert!(!rollback_unique_duplicates
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(rollback_unique_duplicates.last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let after_rollback_immediate_error = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (7, 100)",
+        );
+        let error = after_rollback_immediate_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(after_rollback_immediate_error.last().unwrap().1, [b'E']);
+        assert_eq!(query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT before_mixed_constraint_resolution")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let mixed_constraint_resolution = query(
+            &mut client,
+            "SET CONSTRAINTS wire_initially_immediate_unique_code_key, wire_missing_constraint DEFERRED",
+        );
+        let error = mixed_constraint_resolution
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C42704\0".len())
+            .any(|field| field == b"C42704\0"));
+        assert_eq!(mixed_constraint_resolution.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(
+                &mut client,
+                "ROLLBACK TO SAVEPOINT before_mixed_constraint_resolution"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let mode_restored_immediate_error = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (13, 100)",
+        );
+        let error = mode_restored_immediate_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(mode_restored_immediate_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(
+                &mut client,
+                "ROLLBACK TO SAVEPOINT before_mixed_constraint_resolution"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let recovered_constraint_insert = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (12, 1200)",
+        );
+        assert!(!recovered_constraint_insert
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(recovered_constraint_insert.last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT before_non_deferrable_resolution")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let non_deferrable_resolution = query(
+            &mut client,
+            "SET CONSTRAINTS wire_initially_immediate_unique_code_key, wire_not_deferrable_constraint_pk DEFERRED",
+        );
+        let error = non_deferrable_resolution
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C42809\0".len())
+            .any(|field| field == b"C42809\0"));
+        assert!(error
+            .1
+            .windows(b"constraint \"wire_not_deferrable_constraint_pk\" is not deferrable".len())
+            .any(|field| field
+                == b"constraint \"wire_not_deferrable_constraint_pk\" is not deferrable"));
+        assert_eq!(non_deferrable_resolution.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(
+                &mut client,
+                "ROLLBACK TO SAVEPOINT before_non_deferrable_resolution"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let non_deferrable_mode_restored_error = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (15, 100)",
+        );
+        let error = non_deferrable_mode_restored_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(non_deferrable_mode_restored_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(
+                &mut client,
+                "ROLLBACK TO SAVEPOINT before_non_deferrable_resolution"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let recovered_non_deferrable_constraint = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (14, 1400)",
+        );
+        assert!(!recovered_non_deferrable_constraint
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(
+            recovered_non_deferrable_constraint.last().unwrap().1,
+            [b'T']
+        );
+        assert_eq!(query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT before_non_deferrable_first")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let reversed_non_deferrable_resolution = query(
+            &mut client,
+            "SET CONSTRAINTS wire_not_deferrable_constraint_pk, wire_initially_immediate_unique_code_key DEFERRED",
+        );
+        let error = reversed_non_deferrable_resolution
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C42809\0".len())
+            .any(|field| field == b"C42809\0"));
+        assert_eq!(reversed_non_deferrable_resolution.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(
+                &mut client,
+                "ROLLBACK TO SAVEPOINT before_non_deferrable_first"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let reversed_order_mode_restored_error = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (17, 100)",
+        );
+        let error = reversed_order_mode_restored_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(reversed_order_mode_restored_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(
+                &mut client,
+                "ROLLBACK TO SAVEPOINT before_non_deferrable_first"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let recovered_reversed_order = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (16, 1600)",
+        );
+        assert!(!recovered_reversed_order
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(recovered_reversed_order.last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT before_outer_defer")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert!(!query(
+            &mut client,
+            "SET CONSTRAINTS wire_initially_immediate_unique_code_key DEFERRED"
+        )
+        .iter()
+        .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(
+            query(&mut client, "SAVEPOINT before_inner_constraint_error")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let nested_non_deferrable_resolution = query(
+            &mut client,
+            "SET CONSTRAINTS wire_not_deferrable_constraint_pk, wire_initially_immediate_unique_code_key DEFERRED",
+        );
+        let error = nested_non_deferrable_resolution
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C42809\0".len())
+            .any(|field| field == b"C42809\0"));
+        assert_eq!(nested_non_deferrable_resolution.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(
+                &mut client,
+                "ROLLBACK TO SAVEPOINT before_inner_constraint_error"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let nested_deferred_duplicates = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (18, 1800), (19, 1800)",
+        );
+        assert!(!nested_deferred_duplicates
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(nested_deferred_duplicates.last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT before_named_immediate_check")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let nested_immediate_check = query(
+            &mut client,
+            "SET CONSTRAINTS wire_initially_immediate_unique_code_key IMMEDIATE",
+        );
+        let error = nested_immediate_check
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(nested_immediate_check.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(
+                &mut client,
+                "ROLLBACK TO SAVEPOINT before_named_immediate_check"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let deferred_after_nested_immediate_error = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (22, 1800)",
+        );
+        assert!(!deferred_after_nested_immediate_error
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(
+            deferred_after_nested_immediate_error.last().unwrap().1,
+            [b'T']
+        );
+        let remove_nested_duplicates = query(
+            &mut client,
+            "DELETE FROM wire_initially_immediate_unique WHERE id IN (19, 22)",
+        );
+        assert!(!remove_nested_duplicates
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(remove_nested_duplicates.last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT before_named_successful_immediate")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let successful_named_immediate = query(
+            &mut client,
+            "SET CONSTRAINTS wire_initially_immediate_unique_code_key IMMEDIATE",
+        );
+        assert!(!successful_named_immediate
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(successful_named_immediate.last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(
+                &mut client,
+                "RELEASE SAVEPOINT before_named_successful_immediate"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let released_savepoint_immediate_error = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (23, 1800)",
+        );
+        let error = released_savepoint_immediate_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(released_savepoint_immediate_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(&mut client, "ROLLBACK TO SAVEPOINT before_outer_defer")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let deferred_after_outer_rollback = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (24, 2400), (25, 2400)",
+        );
+        let error = deferred_after_outer_rollback
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(deferred_after_outer_rollback.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(&mut client, "ROLLBACK TO SAVEPOINT before_outer_defer")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let outer_mode_restored_error = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (21, 100)",
+        );
+        let error = outer_mode_restored_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(outer_mode_restored_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(&mut client, "ROLLBACK TO SAVEPOINT before_outer_defer")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let nested_recovery_insert = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (20, 2000)",
+        );
+        assert!(!nested_recovery_insert.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(nested_recovery_insert.last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let defer_before_outer_savepoint = query(
+            &mut client,
+            "SET CONSTRAINTS wire_initially_immediate_unique_code_key DEFERRED",
+        );
+        assert!(!defer_before_outer_savepoint
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(defer_before_outer_savepoint.last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT before_outer_defer_release")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        assert_eq!(
+            query(&mut client, "SAVEPOINT before_inner_immediate_release")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let immediate_before_release = query(
+            &mut client,
+            "SET CONSTRAINTS wire_initially_immediate_unique_code_key IMMEDIATE",
+        );
+        assert!(!immediate_before_release
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(immediate_before_release.last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(
+                &mut client,
+                "RELEASE SAVEPOINT before_inner_immediate_release"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let immediate_after_release_error = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (26, 2000)",
+        );
+        let error = immediate_after_release_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(immediate_after_release_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(
+                &mut client,
+                "ROLLBACK TO SAVEPOINT before_outer_defer_release"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let deferred_after_outer_release_rollback = query(
+            &mut client,
+            "INSERT INTO wire_initially_immediate_unique VALUES (27, 2700), (28, 2700)",
+        );
+        assert!(!deferred_after_outer_release_rollback
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(
+            deferred_after_outer_release_rollback.last().unwrap().1,
+            [b'T']
+        );
+        assert_eq!(query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let inserted_partial = query(
+            &mut client,
+            "INSERT INTO wire_match_full_children VALUES (1, NULL, 10)",
+        );
+        assert!(!inserted_partial.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(inserted_partial.last().unwrap().1, [b'T']);
+        let failed_commit = query(&mut client, "COMMIT");
+        let commit_error = failed_commit
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(commit_error
+            .1
+            .windows(b"C23503\0".len())
+            .any(|field| field == b"C23503\0"));
+        assert_eq!(failed_commit.last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let inserted_partial = query(
+            &mut client,
+            "INSERT INTO wire_match_full_children VALUES (2, NULL, 10)",
+        );
+        assert!(!inserted_partial.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(inserted_partial.last().unwrap().1, [b'T']);
+        let immediate_error = query(&mut client, "SET CONSTRAINTS wire_match_full_fk IMMEDIATE");
+        let error = immediate_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23503\0".len())
+            .any(|field| field == b"C23503\0"));
+        assert_eq!(immediate_error.last().unwrap().1, [b'E']);
+        assert_eq!(query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let inserted_partial = query(
+            &mut client,
+            "INSERT INTO wire_match_full_children VALUES (5, NULL, 10)",
+        );
+        assert!(!inserted_partial.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(inserted_partial.last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT before_immediate_check")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let immediate_error = query(&mut client, "SET CONSTRAINTS wire_match_full_fk IMMEDIATE");
+        let error = immediate_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23503\0".len())
+            .any(|field| field == b"C23503\0"));
+        assert_eq!(immediate_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(&mut client, "ROLLBACK TO SAVEPOINT before_immediate_check")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let deferred_insert = query(
+            &mut client,
+            "INSERT INTO wire_match_full_children VALUES (6, NULL, 10)",
+        );
+        assert!(!deferred_insert.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(deferred_insert.last().unwrap().1, [b'T']);
+        for id in [5, 6] {
+            let repair = query(
+                &mut client,
+                &format!("UPDATE wire_match_full_children SET x = 1, y = 10 WHERE id = {id}"),
+            );
+            assert!(!repair.iter().any(|(kind, _)| *kind == b'E'));
+            assert_eq!(repair.last().unwrap().1, [b'T']);
+        }
+        assert_eq!(query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let valid_rows = query(
+            &mut client,
+            "INSERT INTO wire_match_full_children VALUES (3, 1, 10), (4, NULL, NULL)",
+        );
+        assert!(!valid_rows.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(valid_rows.last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        for sql in [
+            "INSERT INTO wire_match_full_children VALUES (7, NULL, 10)",
+            "INSERT INTO wire_all_constraints_children VALUES (7, 99)",
+        ] {
+            let inserted = query(&mut client, sql);
+            assert!(!inserted.iter().any(|(kind, _)| *kind == b'E'), "{sql}");
+            assert_eq!(inserted.last().unwrap().1, [b'T']);
+        }
+        let deferred_duplicates = query(
+            &mut client,
+            "INSERT INTO wire_all_constraints_unique VALUES (2, 200), (3, 200)",
+        );
+        assert!(!deferred_duplicates.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(deferred_duplicates.last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT before_all_immediate")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+
+        let all_immediate_error = query(&mut client, "SET CONSTRAINTS ALL IMMEDIATE");
+        let error = all_immediate_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(
+            error
+                .1
+                .windows(b"C23503\0".len())
+                .any(|field| field == b"C23503\0")
+                || error
+                    .1
+                    .windows(b"C23505\0".len())
+                    .any(|field| field == b"C23505\0")
+        );
+        assert_eq!(all_immediate_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(&mut client, "ROLLBACK TO SAVEPOINT before_all_immediate")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+
+        let repair_match_full = query(
+            &mut client,
+            "UPDATE wire_match_full_children SET x = 1, y = 10 WHERE id = 7",
+        );
+        assert!(!repair_match_full.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(repair_match_full.last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT after_match_full_repair")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let other_fk_error = query(&mut client, "SET CONSTRAINTS ALL IMMEDIATE");
+        let error = other_fk_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(
+            error
+                .1
+                .windows(b"C23503\0".len())
+                .any(|field| field == b"C23503\0")
+                || error
+                    .1
+                    .windows(b"C23505\0".len())
+                    .any(|field| field == b"C23505\0")
+        );
+        assert_eq!(other_fk_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(&mut client, "ROLLBACK TO SAVEPOINT after_match_full_repair")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+
+        let repair_other_fk = query(
+            &mut client,
+            "UPDATE wire_all_constraints_children SET parent_id = 1 WHERE id = 7",
+        );
+        assert!(!repair_other_fk.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(repair_other_fk.last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT after_fk_repairs")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let match_full_error = query(&mut client, "SET CONSTRAINTS ALL IMMEDIATE");
+        let error = match_full_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(match_full_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(&mut client, "ROLLBACK TO SAVEPOINT after_fk_repairs")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let remove_duplicate = query(
+            &mut client,
+            "DELETE FROM wire_all_constraints_unique WHERE id = 3",
+        );
+        assert!(!remove_duplicate.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(remove_duplicate.last().unwrap().1, [b'T']);
+        let all_immediate = query(&mut client, "SET CONSTRAINTS ALL IMMEDIATE");
+        assert!(!all_immediate.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(all_immediate.last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "SAVEPOINT after_all_immediate")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+
+        for sql in [
+            "INSERT INTO wire_match_full_children VALUES (8, NULL, 10)",
+            "INSERT INTO wire_all_constraints_children VALUES (8, 99)",
+        ] {
+            let immediate_error = query(&mut client, sql);
+            let error = immediate_error
+                .iter()
+                .find(|(kind, _)| *kind == b'E')
+                .unwrap();
+            assert!(
+                error
+                    .1
+                    .windows(b"C23503\0".len())
+                    .any(|field| field == b"C23503\0"),
+                "{sql}"
+            );
+            assert_eq!(immediate_error.last().unwrap().1, [b'E']);
+            assert_eq!(
+                query(&mut client, "ROLLBACK TO SAVEPOINT after_all_immediate")
+                    .last()
+                    .unwrap()
+                    .1,
+                [b'T']
+            );
+        }
+        let immediate_unique_error = query(
+            &mut client,
+            "INSERT INTO wire_all_constraints_unique VALUES (4, 300), (5, 300)",
+        );
+        let error = immediate_unique_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(immediate_unique_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(&mut client, "ROLLBACK TO SAVEPOINT after_all_immediate")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+
+        let all_deferred = query(&mut client, "SET CONSTRAINTS ALL DEFERRED");
+        assert!(!all_deferred.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(all_deferred.last().unwrap().1, [b'T']);
+        for sql in [
+            "INSERT INTO wire_match_full_children VALUES (9, NULL, 10)",
+            "INSERT INTO wire_all_constraints_children VALUES (9, 99)",
+        ] {
+            let deferred_insert = query(&mut client, sql);
+            assert!(
+                !deferred_insert.iter().any(|(kind, _)| *kind == b'E'),
+                "{sql}"
+            );
+            assert_eq!(deferred_insert.last().unwrap().1, [b'T']);
+        }
+        let deferred_unique_duplicates = query(
+            &mut client,
+            "INSERT INTO wire_all_constraints_unique VALUES (4, 300), (5, 300)",
+        );
+        assert!(!deferred_unique_duplicates
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(deferred_unique_duplicates.last().unwrap().1, [b'T']);
+        assert_eq!(
+            query(&mut client, "ROLLBACK TO SAVEPOINT after_all_immediate")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        for sql in [
+            "INSERT INTO wire_match_full_children VALUES (10, NULL, 10)",
+            "INSERT INTO wire_all_constraints_children VALUES (10, 99)",
+        ] {
+            let immediate_error = query(&mut client, sql);
+            let error = immediate_error
+                .iter()
+                .find(|(kind, _)| *kind == b'E')
+                .unwrap();
+            assert!(
+                error
+                    .1
+                    .windows(b"C23503\0".len())
+                    .any(|field| field == b"C23503\0"),
+                "{sql}"
+            );
+            assert_eq!(immediate_error.last().unwrap().1, [b'E']);
+            assert_eq!(
+                query(&mut client, "ROLLBACK TO SAVEPOINT after_all_immediate")
+                    .last()
+                    .unwrap()
+                    .1,
+                [b'T']
+            );
+        }
+        let immediate_unique_error = query(
+            &mut client,
+            "INSERT INTO wire_all_constraints_unique VALUES (6, 350), (7, 350)",
+        );
+        let error = immediate_unique_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(immediate_unique_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(&mut client, "ROLLBACK TO SAVEPOINT after_all_immediate")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+
+        let all_deferred = query(&mut client, "SET CONSTRAINTS ALL DEFERRED");
+        assert!(!all_deferred.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(all_deferred.last().unwrap().1, [b'T']);
+        for sql in [
+            "INSERT INTO wire_match_full_children VALUES (11, NULL, 10)",
+            "INSERT INTO wire_all_constraints_children VALUES (11, 99)",
+        ] {
+            let deferred_insert = query(&mut client, sql);
+            assert!(
+                !deferred_insert.iter().any(|(kind, _)| *kind == b'E'),
+                "{sql}"
+            );
+            assert_eq!(deferred_insert.last().unwrap().1, [b'T']);
+        }
+        let deferred_unique_duplicates = query(
+            &mut client,
+            "INSERT INTO wire_all_constraints_unique VALUES (8, 400), (9, 400)",
+        );
+        assert!(!deferred_unique_duplicates
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(deferred_unique_duplicates.last().unwrap().1, [b'T']);
+        for sql in [
+            "UPDATE wire_match_full_children SET x = 1, y = 10 WHERE id = 11",
+            "UPDATE wire_all_constraints_children SET parent_id = 1 WHERE id = 11",
+        ] {
+            let repair = query(&mut client, sql);
+            assert!(!repair.iter().any(|(kind, _)| *kind == b'E'), "{sql}");
+            assert_eq!(repair.last().unwrap().1, [b'T']);
+        }
+        let repair_unique = query(
+            &mut client,
+            "DELETE FROM wire_all_constraints_unique WHERE id = 9",
+        );
+        assert!(!repair_unique.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(repair_unique.last().unwrap().1, [b'T']);
+        let final_immediate = query(&mut client, "SET CONSTRAINTS ALL IMMEDIATE");
+        assert!(!final_immediate.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(final_immediate.last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        for sql in [
+            "INSERT INTO wire_match_full_children VALUES (12, NULL, 10)",
+            "INSERT INTO wire_all_constraints_children VALUES (12, 99)",
+        ] {
+            let initially_deferred_insert = query(&mut client, sql);
+            assert!(
+                !initially_deferred_insert
+                    .iter()
+                    .any(|(kind, _)| *kind == b'E'),
+                "{sql}"
+            );
+            assert_eq!(initially_deferred_insert.last().unwrap().1, [b'T']);
+        }
+        let initially_deferred_unique_duplicates = query(
+            &mut client,
+            "INSERT INTO wire_all_constraints_unique VALUES (10, 500), (11, 500)",
+        );
+        assert!(!initially_deferred_unique_duplicates
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(
+            initially_deferred_unique_duplicates.last().unwrap().1,
+            [b'T']
+        );
+        assert_eq!(
+            query(&mut client, "SAVEPOINT new_transaction_initial_mode")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let new_transaction_immediate_error = query(&mut client, "SET CONSTRAINTS ALL IMMEDIATE");
+        let error = new_transaction_immediate_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(
+            error
+                .1
+                .windows(b"C23503\0".len())
+                .any(|field| field == b"C23503\0")
+                || error
+                    .1
+                    .windows(b"C23505\0".len())
+                    .any(|field| field == b"C23505\0")
+        );
+        assert_eq!(new_transaction_immediate_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(
+                &mut client,
+                "ROLLBACK TO SAVEPOINT new_transaction_initial_mode"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        for sql in [
+            "UPDATE wire_match_full_children SET x = 1, y = 10 WHERE id = 12",
+            "UPDATE wire_all_constraints_children SET parent_id = 1 WHERE id = 12",
+        ] {
+            let repair = query(&mut client, sql);
+            assert!(!repair.iter().any(|(kind, _)| *kind == b'E'), "{sql}");
+            assert_eq!(repair.last().unwrap().1, [b'T']);
+        }
+        assert_eq!(
+            query(&mut client, "SAVEPOINT after_new_transaction_fk_repairs")
+                .last()
+                .unwrap()
+                .1,
+            [b'T']
+        );
+        let new_transaction_unique_error = query(&mut client, "SET CONSTRAINTS ALL IMMEDIATE");
+        let error = new_transaction_unique_error
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap();
+        assert!(error
+            .1
+            .windows(b"C23505\0".len())
+            .any(|field| field == b"C23505\0"));
+        assert_eq!(new_transaction_unique_error.last().unwrap().1, [b'E']);
+        assert_eq!(
+            query(
+                &mut client,
+                "ROLLBACK TO SAVEPOINT after_new_transaction_fk_repairs"
+            )
+            .last()
+            .unwrap()
+            .1,
+            [b'T']
+        );
+        let repair_unique = query(
+            &mut client,
+            "DELETE FROM wire_all_constraints_unique WHERE id = 11",
+        );
+        assert!(!repair_unique.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(repair_unique.last().unwrap().1, [b'T']);
+        let all_immediate = query(&mut client, "SET CONSTRAINTS ALL IMMEDIATE");
+        assert!(!all_immediate.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(all_immediate.last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        let all_immediate = query(&mut client, "SET CONSTRAINTS ALL IMMEDIATE");
+        assert!(!all_immediate.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(all_immediate.last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut client, "ROLLBACK").last().unwrap().1, [b'I']);
+
+        assert_eq!(query(&mut client, "BEGIN").last().unwrap().1, [b'T']);
+        for sql in [
+            "INSERT INTO wire_match_full_children VALUES (13, NULL, 10)",
+            "INSERT INTO wire_all_constraints_children VALUES (13, 99)",
+        ] {
+            let initially_deferred_insert = query(&mut client, sql);
+            assert!(
+                !initially_deferred_insert
+                    .iter()
+                    .any(|(kind, _)| *kind == b'E'),
+                "{sql}"
+            );
+            assert_eq!(initially_deferred_insert.last().unwrap().1, [b'T']);
+        }
+        let initially_deferred_unique_duplicates = query(
+            &mut client,
+            "INSERT INTO wire_all_constraints_unique VALUES (12, 600), (13, 600)",
+        );
+        assert!(!initially_deferred_unique_duplicates
+            .iter()
+            .any(|(kind, _)| *kind == b'E'));
+        assert_eq!(
+            initially_deferred_unique_duplicates.last().unwrap().1,
+            [b'T']
+        );
+        for sql in [
+            "UPDATE wire_match_full_children SET x = 1, y = 10 WHERE id = 13",
+            "UPDATE wire_all_constraints_children SET parent_id = 1 WHERE id = 13",
+        ] {
+            let repair = query(&mut client, sql);
+            assert!(!repair.iter().any(|(kind, _)| *kind == b'E'), "{sql}");
+            assert_eq!(repair.last().unwrap().1, [b'T']);
+        }
+        let repair_unique = query(
+            &mut client,
+            "DELETE FROM wire_all_constraints_unique WHERE id = 13",
+        );
+        assert!(!repair_unique.iter().any(|(kind, _)| *kind == b'E'));
+        assert_eq!(repair_unique.last().unwrap().1, [b'T']);
+        assert_eq!(query(&mut client, "COMMIT").last().unwrap().1, [b'I']);
+
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        let children = qdb_storage::open_table(&root, "wire_match_full_children").unwrap();
+        assert_eq!(children.row_count(), 8);
+        let as_optional_long = |value: &Scalar| match value {
+            Scalar::Long(value) => Some(*value),
+            Scalar::Null => None,
+            other => panic!("expected LONG or NULL, got {other:?}"),
+        };
+        let mut persisted_match_full_rows: Vec<_> = (0..children.row_count())
+            .map(|row| {
+                (
+                    as_optional_long(&children.columns[0][row]).unwrap(),
+                    as_optional_long(&children.columns[1][row]),
+                    as_optional_long(&children.columns[2][row]),
+                )
+            })
+            .collect();
+        persisted_match_full_rows.sort_unstable_by_key(|row| row.0);
+        assert_eq!(
+            persisted_match_full_rows,
+            vec![
+                (3, Some(1), Some(10)),
+                (4, None, None),
+                (5, Some(1), Some(10)),
+                (6, Some(1), Some(10)),
+                (7, Some(1), Some(10)),
+                (11, Some(1), Some(10)),
+                (12, Some(1), Some(10)),
+                (13, Some(1), Some(10)),
+            ]
+        );
+        let other_children =
+            qdb_storage::open_table(&root, "wire_all_constraints_children").unwrap();
+        assert_eq!(other_children.row_count(), 4);
+        assert_eq!(
+            other_children.columns[0],
+            vec![
+                Scalar::Long(7),
+                Scalar::Long(11),
+                Scalar::Long(12),
+                Scalar::Long(13)
+            ]
+        );
+        assert_eq!(
+            other_children.columns[1],
+            vec![
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(1),
+                Scalar::Long(1)
+            ]
+        );
+        let unique_rows = qdb_storage::open_table(&root, "wire_all_constraints_unique").unwrap();
+        assert_eq!(unique_rows.row_count(), 5);
+        assert_eq!(
+            unique_rows.columns[0],
+            vec![
+                Scalar::Long(1),
+                Scalar::Long(2),
+                Scalar::Long(8),
+                Scalar::Long(10),
+                Scalar::Long(12)
+            ]
+        );
+        assert_eq!(
+            unique_rows.columns[1],
+            vec![
+                Scalar::Long(100),
+                Scalar::Long(200),
+                Scalar::Long(400),
+                Scalar::Long(500),
+                Scalar::Long(600)
+            ]
+        );
+        let initially_immediate_rows =
+            qdb_storage::open_table(&root, "wire_initially_immediate_unique").unwrap();
+        assert_eq!(initially_immediate_rows.row_count(), 7);
+        assert_eq!(
+            initially_immediate_rows.columns[0],
+            vec![
+                Scalar::Long(1),
+                Scalar::Long(2),
+                Scalar::Long(11),
+                Scalar::Long(12),
+                Scalar::Long(14),
+                Scalar::Long(16),
+                Scalar::Long(20)
+            ]
+        );
+        assert_eq!(
+            initially_immediate_rows.columns[1],
+            vec![
+                Scalar::Long(100),
+                Scalar::Long(200),
+                Scalar::Long(900),
+                Scalar::Long(1200),
+                Scalar::Long(1400),
+                Scalar::Long(1600),
+                Scalar::Long(2000)
+            ]
+        );
+        let non_deferrable_rows =
+            qdb_storage::open_table(&root, "wire_not_deferrable_constraint").unwrap();
+        assert_eq!(
+            non_deferrable_rows.columns[0],
+            vec![Scalar::Long(1), Scalar::Long(2)]
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

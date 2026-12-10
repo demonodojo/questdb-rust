@@ -10,8 +10,16 @@ pub const METADATA_VERSION_10_1_0: i32 = 426;
 
 /// `PartitionBy.DAY`.
 pub const PARTITION_BY_DAY: i32 = 0;
+/// `PartitionBy.MONTH`.
+pub const PARTITION_BY_MONTH: i32 = 1;
+/// `PartitionBy.YEAR`.
+pub const PARTITION_BY_YEAR: i32 = 2;
 /// `PartitionBy.NONE`.
 pub const PARTITION_BY_NONE: i32 = 3;
+/// `PartitionBy.HOUR`.
+pub const PARTITION_BY_HOUR: i32 = 4;
+/// `PartitionBy.WEEK`.
+pub const PARTITION_BY_WEEK: i32 = 5;
 
 /// `TableUtils.NULL_LEN`.
 pub const NULL_STRING_LEN: i32 = -1;
@@ -34,6 +42,7 @@ pub const TAG_FLOAT: i32 = 9;
 pub const TAG_DOUBLE: i32 = 10;
 pub const TAG_STRING: i32 = 11;
 pub const TAG_SYMBOL: i32 = 12;
+pub const TAG_LONG256: i32 = 13;
 pub const TAG_IPV4: i32 = 25;
 pub const TAG_VARCHAR: i32 = 26;
 
@@ -63,6 +72,7 @@ pub fn type_name(tag: i32) -> &'static str {
         TAG_DOUBLE => "DOUBLE",
         TAG_STRING => "STRING",
         TAG_SYMBOL => "SYMBOL",
+        TAG_LONG256 => "LONG256",
         TAG_IPV4 => "IPv4",
         TAG_VARCHAR => "VARCHAR",
         _ => "UNSUPPORTED",
@@ -88,6 +98,8 @@ pub enum Scalar {
     Timestamp(i64),
     /// STRING, SYMBOL or VARCHAR text. Empty string is not null.
     Text(String),
+    /// LONG256 stored as four little-endian words. `[LONG_NULL; 4]` is NULL.
+    Long256([i64; 4]),
 }
 
 impl PartialEq for Scalar {
@@ -105,6 +117,7 @@ impl PartialEq for Scalar {
             (Self::Date(a), Self::Date(b)) => a == b,
             (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Long256(a), Self::Long256(b)) => a == b,
             _ => false,
         }
     }
@@ -137,8 +150,55 @@ impl fmt::Display for Scalar {
             Self::Date(v) => write!(f, "{}", format_date_millis(*v)),
             Self::Timestamp(v) => write!(f, "{}", format_timestamp_micros(*v)),
             Self::Text(v) => f.write_str(v),
+            Self::Long256(v) => f.write_str(&format_long256(*v)),
         }
     }
+}
+
+/// Formats a LONG256 the way `Numbers.appendLong256` does: `0x` followed by
+/// the highest non-zero word unpadded and every lower word padded to 16 digits.
+/// The all-`LONG_NULL` value renders as an empty string, matching QuestDB's NULL.
+pub fn format_long256(words: [i64; 4]) -> String {
+    if words == [LONG_NULL; 4] {
+        return String::new();
+    }
+    let mut out = String::from("0x");
+    let mut started = false;
+    for word in words.iter().rev() {
+        if started {
+            out.push_str(&format!("{:016x}", *word as u64));
+        } else if *word != 0 {
+            out.push_str(&format!("{:x}", *word as u64));
+            started = true;
+        }
+    }
+    if !started {
+        out.push('0');
+    }
+    out
+}
+
+/// Parses `0x`-prefixed hexadecimal into four little-endian words.
+pub fn parse_long256(text: &str) -> Option<[i64; 4]> {
+    let digits = text
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| text.trim().strip_prefix("0X"))?;
+    if digits.is_empty()
+        || digits.len() > 64
+        || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let mut words = [0_i64; 4];
+    let mut shift = 0_u32;
+    for chunk in digits.as_bytes().rchunks(16) {
+        let chunk = std::str::from_utf8(chunk).ok()?;
+        let value = u64::from_str_radix(chunk, 16).ok()?;
+        words[(shift / 64) as usize] = value as i64;
+        shift += 64;
+    }
+    Some(words)
 }
 
 pub fn format_f64(v: f64) -> String {
@@ -289,6 +349,72 @@ fn parse_utc_scaled(text: &str, scale: i64) -> Option<i64> {
     seconds.checked_mul(scale)?.checked_add(frac_units)
 }
 
+/// QuestDB `PartitionBy.toString` spelling of a partition unit.
+pub fn partition_by_name(partition_by: i32) -> &'static str {
+    match partition_by {
+        PARTITION_BY_DAY => "DAY",
+        PARTITION_BY_MONTH => "MONTH",
+        PARTITION_BY_YEAR => "YEAR",
+        PARTITION_BY_NONE => "NONE",
+        PARTITION_BY_HOUR => "HOUR",
+        PARTITION_BY_WEEK => "WEEK",
+        _ => "UNKNOWN",
+    }
+}
+
+const MICROS_PER_HOUR: i64 = 3_600 * 1_000_000;
+const MICROS_PER_DAY: i64 = 86_400 * 1_000_000;
+
+/// Start of the partition that contains `timestamp`, in UTC microseconds.
+pub fn partition_start(partition_by: i32, timestamp: i64) -> Option<i64> {
+    Some(match partition_by {
+        PARTITION_BY_HOUR => timestamp.div_euclid(MICROS_PER_HOUR) * MICROS_PER_HOUR,
+        PARTITION_BY_DAY => timestamp.div_euclid(MICROS_PER_DAY) * MICROS_PER_DAY,
+        PARTITION_BY_WEEK => {
+            // QuestDB's partitionFloorWW clamps the designated timestamp at the epoch.
+            let days = timestamp.max(0).div_euclid(MICROS_PER_DAY);
+            let monday = days - (days + 3).rem_euclid(7);
+            monday.checked_mul(MICROS_PER_DAY)?
+        }
+        PARTITION_BY_MONTH | PARTITION_BY_YEAR => {
+            let days = timestamp.div_euclid(MICROS_PER_DAY);
+            let (year, month, _) = civil_from_unix_days(days);
+            let month = if partition_by == PARTITION_BY_YEAR {
+                1
+            } else {
+                month
+            };
+            unix_days_from_civil(year, month, 1)?.checked_mul(MICROS_PER_DAY)?
+        }
+        _ => return None,
+    })
+}
+
+/// QuestDB partition directory name for the partition that contains `timestamp`.
+pub fn partition_dir_name(partition_by: i32, timestamp: i64) -> Option<String> {
+    let start = partition_start(partition_by, timestamp)?;
+    let days = start.div_euclid(MICROS_PER_DAY);
+    let (year, month, day) = civil_from_unix_days(days);
+    Some(match partition_by {
+        PARTITION_BY_YEAR => format!("{year:04}"),
+        PARTITION_BY_MONTH => format!("{year:04}-{month:02}"),
+        PARTITION_BY_DAY => format!("{year:04}-{month:02}-{day:02}"),
+        PARTITION_BY_HOUR => {
+            let hour = start.rem_euclid(MICROS_PER_DAY) / MICROS_PER_HOUR;
+            format!("{year:04}-{month:02}-{day:02}T{hour:02}")
+        }
+        PARTITION_BY_WEEK => {
+            let monday_days = start.div_euclid(MICROS_PER_DAY);
+            let iso_year = civil_from_unix_days(monday_days + 3).0;
+            let jan4 = unix_days_from_civil(iso_year, 1, 4)?;
+            let first_monday = jan4 - (jan4 + 3).rem_euclid(7);
+            let week = (monday_days - first_monday).div_euclid(7) + 1;
+            format!("{iso_year:04}-W{week:02}")
+        }
+        _ => return None,
+    })
+}
+
 pub fn unix_days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
     if month == 0 || month > 12 || day == 0 || day > 31 {
         return None;
@@ -369,6 +495,71 @@ mod tests {
         assert_eq!(format_f64(0.0), "0.0");
         assert_eq!(format_f64(1.5), "1.5");
         assert_eq!(format_f32(1.25), "1.25");
+    }
+
+    #[test]
+    fn long256_formats_and_parses_like_questdb() {
+        assert_eq!(format_long256([0, 0, 0, 0]), "0x0");
+        assert_eq!(format_long256([0x0102, 0, 0, 0]), "0x102");
+        assert_eq!(
+            format_long256([0x0102, 0x0304, 0, 0]),
+            "0x3040000000000000102"
+        );
+        assert_eq!(format_long256([LONG_NULL; 4]), "");
+        assert_eq!(parse_long256("0x102"), Some([0x0102, 0, 0, 0]));
+        assert_eq!(
+            parse_long256("0x3040000000000000102"),
+            Some([0x0102, 0x0304, 0, 0])
+        );
+        assert_eq!(parse_long256("102"), None);
+        assert_eq!(parse_long256("0xzz"), None);
+    }
+
+    #[test]
+    fn partition_dirs_match_questdb_boundaries() {
+        let ts = 1_577_934_245_000_000; // 2020-01-02T03:04:05Z
+        assert_eq!(
+            partition_dir_name(PARTITION_BY_HOUR, ts).as_deref(),
+            Some("2020-01-02T03")
+        );
+        assert_eq!(
+            partition_dir_name(PARTITION_BY_DAY, ts).as_deref(),
+            Some("2020-01-02")
+        );
+        assert_eq!(
+            partition_dir_name(PARTITION_BY_MONTH, ts).as_deref(),
+            Some("2020-01")
+        );
+        assert_eq!(
+            partition_dir_name(PARTITION_BY_YEAR, ts).as_deref(),
+            Some("2020")
+        );
+        assert_eq!(
+            partition_dir_name(PARTITION_BY_WEEK, ts).as_deref(),
+            Some("2020-W01")
+        );
+        let boundary = parse_timestamp_micros("2021-01-04T00:00:00Z").unwrap();
+        assert_eq!(
+            partition_dir_name(PARTITION_BY_WEEK, boundary - 1).as_deref(),
+            Some("2020-W53")
+        );
+        assert_eq!(
+            partition_dir_name(PARTITION_BY_WEEK, boundary).as_deref(),
+            Some("2021-W01")
+        );
+        assert_eq!(
+            partition_start(PARTITION_BY_WEEK, boundary + MICROS_PER_DAY),
+            Some(boundary)
+        );
+        assert_eq!(
+            partition_dir_name(PARTITION_BY_WEEK, -1).as_deref(),
+            Some("1970-W01")
+        );
+        assert_eq!(
+            partition_start(PARTITION_BY_MONTH, ts),
+            Some(1_577_836_800_000_000)
+        );
+        assert_eq!(partition_dir_name(PARTITION_BY_NONE, ts), None);
     }
 
     #[test]

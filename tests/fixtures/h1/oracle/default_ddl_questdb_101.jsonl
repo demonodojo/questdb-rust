@@ -1,0 +1,2 @@
+{"query":"CREATE TABLE default_expr_probe (id INT, i INT DEFAULT (2 + 3), d DOUBLE DEFAULT (1.5 + 2.25))","error":"found [tok='DEFAULT', len=7] ',' or ')' expected","position":47}
+{"query":"CREATE TABLE default_literal_probe (id INT, i INT DEFAULT 5, d DOUBLE DEFAULT 3.75)","error":"found [tok='DEFAULT', len=7] ',' or ')' expected","position":50}

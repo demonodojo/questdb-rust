@@ -42,7 +42,7 @@ Las salidas de `h1` y de `h2` se capturaron con el servidor vivo, desde `GET /ex
 ## Limitaciones
 
 - `PARTITION BY NONE` y `DAY`, WAL desactivado, `_meta` versión 426, ficheros de columna sin sufijo de txn.
-- HOUR, MONTH, YEAR, WEEK, Parquet y particiones composite se rechazan.
+- Parquet y particiones composite se rechazan.
 - La última partición usa `transient_row_count`. El tamaño guardado en su registro puede ser 0.
 - `LIMIT`, `ORDER BY`, `JOIN`, `LEFT JOIN`, `RIGHT JOIN`, `FULL JOIN`, `CROSS JOIN`, `AS`, `count()`, `min()`, `max()`, `sum()`, `avg()`, `first()`, `last()`, `count_distinct()`, `concat()`, `||`, `length()`, `lower()`, `upper()`, `left()`, `right()`, `substring()`, `trim()`, `ltrim()`, `rtrim()`, `replace()`, `starts_with()`, `strpos()`, `position()`, `split_part()`, `to_lowercase()`, `to_uppercase()`, `lpad()`, `rpad()`, `quote_ident()`, `length_bytes()`, `size_pretty()`, `abs()`, `round()`, `floor()`, `ceil()`, `ceiling()`, `sign()`, `sqrt()`, `power()`, `ln()`, `log()`, `exp()`, `pi()`, `greatest()`, `least()`, `round_down()`, `round_up()`, `round_half_even()`, `coalesce()`, `nullif()`, `cast()`, `dateadd()`, `datediff()`, `year()`, `month()`, `day()`, `hour()`, `minute()`, `second()`, `millis()`, `micros()`, `nanos()`, `to_utc()`, `to_timezone()`, `to_pg_date()`, `current_schema()`, `current_database()`, `current_user()`, `session_user()`, `current_catalog()`, `version()`, `pg_is_in_recovery()`, `format_type()`, `regexp_replace()`, `current_setting()`, `pg_get_partkeydef()`, `pg_get_expr()`, `netmask()`, `geo_distance_meters()`, `geo_within_radius_latlon()`, `within_radius()`, `within_box()`, `make_geohash()`, `to_uuid()`, `json_extract()`, `to_char()`, `pg_catalog.version()`, `pg_catalog.pg_get_userbyid()`, `pg_catalog.pg_table_is_visible()`, `pg_catalog.age()`, `pg_catalog.current_schema()`, `pg_catalog.current_database()`, `pg_catalog.pg_is_in_recovery()`, `pg_catalog.pg_get_partkeydef()`, `pg_catalog.pg_get_expr()`, `long_sequence()`, `generate_series()`, `day_of_week()`, `week_of_year()`, `date_trunc()`, `timestamp_floor()`, `timestamp_ceil()`, `is_leap_year()`, `days_in_month()`, `to_str()`, `is_end_of_month()`, `day_of_week_sunday_first()`, `to_timestamp()` de un texto numérico o con un patrón constante, `extract()`, `to_date()`, `md5()`, `sha1()`, `sha256()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `degrees()`, `radians()`, `cot()`, `typeof()`, `not()`, `stddev()`, `variance()`, `var_pop()`, `stddev_pop()`, `ksum()`, `nsum()`, `approx_count_distinct()`, `string_agg()`, `covar_pop()`, `covar_samp()`, `corr()`, `regr_slope()`, `regr_intercept()`, `regr_r2()`, `stddev_samp()`, `var_samp()`, `bool_and()`, `bool_or()`, `first_not_null()`, `last_not_null()`, `bit_and()`, `bit_or()`, `bit_xor()`, `geomean()`, `skewness()`, `mode()`, `approx_median()`, `approx_percentile()`, `arg_max()`, `arg_min()`, `string_distinct_agg()`, `kurtosis_pop()`, `kurtosis_samp()`, `kurtosis()`, `skewness_pop()`, `vwap()`, `twap()`, `sparkline()`, `weighted_avg()`, `weighted_stddev()`, `weighted_stddev_rel()`, `weighted_stddev_freq()`, `isOrdered()`, `percentile_disc()`, `percentile_cont()`, `skewness_samp()`, `quantile_cont()`, `quantile_disc()`, `glob()`, `ilike()`, `like()`, `switch()`, `bar()`, `haversine_dist_deg()`, `timestamp_sequence()`, `mid()`, `spread()`, `spread_bps()`, `wmid()`, `between()`, `in`, `=`, `<>`, `<`, `>`, `>=`, `<=`, `+`, `-`, `*`, `/`, `%`, `-value`, `~value`, `and`, `or`, `||`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `NOT BETWEEN`, `LIKE`, `NOT LIKE`, `ILIKE`, `NOT ILIKE`, `~`, `!~`, `&`, `|`, `^`, `=`, `<>`, `!=`, `<`, `>`, `>=`, `<=`, `::string`, `::long`, `::int`, `::double`, `::float`, `::boolean`, `::byte`, `::short`, `::char`, `::symbol`, `::varchar`, `::date`, `::timestamp` y `GROUP BY` de una columna están verificados. Un `SELECT` admite un solo agregado. El resto de SQL no.
 - Sin escritura, sin red, sin el resto de tipos ni de SQL.
@@ -2761,3 +2761,623 @@ Las ramas DNF que combinan rangos textuales con rangos numéricos, DATE/TIMESTAM
 ## 2026-12-02 — rangos mixtos texto + reales en SSI de heap
 
 La firma compuesta tipada cubre ahora también ciclos SSI que combinan texto, FLOAT y DOUBLE. `serializable_mixed_text_real_ranges_track_heap_phantoms` verifica un phantom coincidente y que quedar fuera del intervalo textual, FLOAT o DOUBLE permite confirmar. Los valores FLOAT se comparan tras la conversión a precisión de 32 bits que usa su comparador; los límites no finitos siguen sin convertirse en rangos precisos. `cargo test -p qdb-server serializable_mixed_text_real_ranges_track_heap_phantoms` y `tools/check.sh` pasaron: 130 tests de servidor + 2 HTTP + 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; formato y diff-check pasaron.
+
+
+## 2026-12-03 — UPDATE/DELETE disjuntos con COMMIT invertido por PostgreSQL Wire
+
+`pgwire::tests::disjoint_update_and_delete_commit_in_reverse_order_over_postgres_wire` abre dos sesiones Wire y comienza ambas transacciones antes de modificar filas distintas. Una ejecuta UPDATE parametrizado; la otra hace DELETE parametrizado. La transacción del DELETE confirma primero y la del UPDATE después. Tras cerrar ambas conexiones y reabrir la tabla nativa, el UPDATE aparece, la fila borrada falta y la fila restante no cambió. La prueba focalizada y `RUST_TEST_THREADS=1 tools/check.sh` pasaron con 186 pruebas de servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; formato y `git diff --check` pasaron. Próxima unidad: conflicto concurrente UNIQUE sobre PostgreSQL Wire.
+
+
+## 2026-12-03 — conflicto concurrente UNIQUE por PostgreSQL Wire
+
+`pgwire::tests::concurrent_unique_insert_waits_over_wire_until_owner_commit_or_rollback` prueba dos sesiones que insertan la misma clave UNIQUE: la sesión en espera recibe `23505` tras COMMIT del dueño, o continúa y confirma después de su ROLLBACK. La reapertura confirma las filas persistidas. `RUST_TEST_THREADS=1 tools/check.sh` pasó con 187 pruebas de servidor y las suites HTTP, CLI, SQL, storage, types y Clippy; formato y diff-check pasaron. Próxima unidad: UPDATE frente a INSERT sobre una clave UNIQUE.
+
+
+## 2026-12-03 — UPDATE e INSERT concurrentes sobre clave UNIQUE por PostgreSQL Wire
+
+`pgwire::tests::unique_update_conflicts_with_concurrent_insert_over_postgres_wire` comprueba la espera de un INSERT por la clave reservada por UPDATE: el COMMIT del UPDATE produce `23505`; su ROLLBACK libera la clave para el INSERT. La tabla se reabre y verifica los valores. `RUST_TEST_THREADS=1 tools/check.sh` pasó con 188 pruebas de servidor y el resto de suites en verde; formato y diff-check pasaron. Próxima unidad: DELETE frente a reutilización concurrente de clave UNIQUE.
+
+
+## 2026-12-03 — DELETE e INSERT concurrentes sobre clave UNIQUE por PostgreSQL Wire
+
+`pgwire::tests::unique_delete_coordinates_with_concurrent_key_reuse_over_postgres_wire` comprueba que INSERT espera mientras otra transacción borra la fila con esa clave. DELETE confirmado permite reutilizarla; DELETE revertido hace que INSERT falle con `23505`. La reapertura comprueba la fila nueva y la fila restaurada sin asumir orden físico. `RUST_TEST_THREADS=1 tools/check.sh` pasó con 189 pruebas de servidor y el resto de suites en verde; formato y diff-check pasaron. Próxima unidad: timeout `lock_timeout` al esperar una clave UNIQUE.
+
+
+## 2026-12-03 — `lock_timeout` de clave UNIQUE por PostgreSQL Wire
+
+`pgwire::tests::unique_key_lock_timeout_aborts_wire_transaction_until_rollback` configura `lock_timeout = '20ms'` por Wire frente a una clave que otra sesión mantiene reservada. El INSERT recibe `55P03`; otra sentencia devuelve `25P02` hasta ROLLBACK. Tras revertir el dueño, la sesión recuperada inserta y confirma; la reapertura verifica la fila persistida. `RUST_TEST_THREADS=1 tools/check.sh` pasó con 190 pruebas de servidor; formato y diff-check pasaron. Próxima unidad: `SET LOCAL lock_timeout` con savepoints.
+
+
+## 2026-12-03 — alcance de `SET LOCAL lock_timeout` y savepoints por PostgreSQL Wire
+
+`pgwire::tests::local_lock_timeout_follows_savepoint_scope_over_postgres_wire` comprueba `current_setting` con savepoints anidados: 1000ms, 2000ms, restauración a 1000ms y después a 20ms tras `ROLLBACK TO`. Un `SET LOCAL` sobrevive a RELEASE, mientras COMMIT y ROLLBACK restauran el valor de sesión. `RUST_TEST_THREADS=1 tools/check.sh` pasó con 191 pruebas de servidor; formato y diff-check pasaron. Próxima unidad: timeout de UPDATE esperando un lock de fila.
+
+
+## 2026-12-03 — timeout de lock de fila en UPDATE por PostgreSQL Wire
+
+`pgwire::tests::row_update_lock_timeout_is_atomic_and_recovers_over_postgres_wire` ejecuta un UPDATE multirregistro mientras otra sesión conserva uno de sus locks de fila. Recibe `55P03`, luego `25P02`; `ROLLBACK TO SAVEPOINT` recupera la transacción y una consulta comprueba que el UPDATE fallido no dejó cambios parciales. Tras revertir el dueño, el reintento confirma las dos filas. `RUST_TEST_THREADS=1 tools/check.sh` pasó con 192 pruebas de servidor; formato y diff-check pasaron. Próxima unidad: el mismo timeout mediante Parse/Bind/Execute.
+
+
+## 2026-12-03 — timeout de fila en Parse/Bind/Execute por PostgreSQL Wire
+
+`pgwire::tests::extended_query_row_lock_timeout_aborts_until_sync_and_rollback` prepara un UPDATE parametrizado y fuerza el timeout mientras otra sesión conserva el lock. Execute devuelve `55P03`, mensajes posteriores del pipeline se descartan hasta Sync y la transacción queda fallida. Tras `ROLLBACK TO SAVEPOINT`, `current_setting` confirma que `SET LOCAL` restaurado sigue en 20ms; al volver al savepoint exterior retorna a 2000ms. El statement se reejecuta después de liberar el lock, confirma ambas filas y sobrevive a la reapertura. `RUST_TEST_THREADS=1 tools/check.sh` pasó con 193 pruebas de servidor; formato y diff-check pasaron. Próxima unidad: reevaluación de predicado READ COMMITTED tras espera Wire.
+
+
+## 2026-12-03 — reevaluación READ COMMITTED de UPDATE concurrente por PostgreSQL Wire
+
+`pgwire::tests::read_committed_update_reevaluates_predicate_after_wire_wait` comprueba dos desenlaces para un UPDATE que espera una fila: después del COMMIT del dueño, el cambio hace que el predicado ya no coincida y devuelve `UPDATE 0`; después de su ROLLBACK, la fila sigue coincidiendo y devuelve `UPDATE 1`. La reapertura verifica los valores finales 10 y 20. La prueba focalizada y `RUST_TEST_THREADS=1 tools/check.sh` pasaron con 194 pruebas de servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; `cargo fmt --all -- --check` y `git diff --check` pasaron. Próxima unidad: probar por Wire un UPDATE concurrente bajo REPEATABLE READ, que tras esperar detecte el cambio confirmado, devuelva `40001`, mantenga la transacción fallida hasta ROLLBACK y deje verificadas las filas tras reapertura; no avanzar a WAL.
+
+
+## 2026-12-03 — fallo de serialización REPEATABLE READ por PostgreSQL Wire
+
+`pgwire::tests::repeatable_read_update_wait_returns_serialization_failure_over_wire` comprueba que un UPDATE espera el lock, y tras el COMMIT del dueño detecta que la fila cambió desde su snapshot y responde `40001`. La sesión queda fallida (`25P02`) hasta ROLLBACK; después observa el valor confirmado, actualiza en una transacción nueva y la reapertura conserva el resultado. Prueba focalizada y `RUST_TEST_THREADS=1 tools/check.sh` pasaron con 195 pruebas de servidor; las suites HTTP, CLI, SQL, storage y types y Clippy también pasaron. `cargo fmt --all -- --check` y `git diff --check` pasaron. Próxima unidad: probar por Wire un DELETE concurrente bajo REPEATABLE READ cuando la fila objetivo desaparece; no avanzar a WAL.
+
+
+## 2026-12-03 — fallo de serialización REPEATABLE READ en DELETE por PostgreSQL Wire
+
+`pgwire::tests::repeatable_read_delete_wait_returns_serialization_failure_over_wire` toma el snapshot antes de que otra sesión elimine la fila. El DELETE concurrente espera y, tras el COMMIT, devuelve SQLSTATE `40001`; la transacción requiere ROLLBACK (`25P02` en el intento intermedio). Después, el snapshot nuevo ve cero filas, el reintento responde `DELETE 0` y la reapertura de la tabla nativa confirma que la fila sigue ausente. La regresión focalizada pasó; el chequeo inicial del estado previo pasó con 195 pruebas de servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: ampliar cobertura de DELETE concurrente en `REPEATABLE READ` con una fila que cambia pero sigue coincidiendo con el predicado; no avanzar a WAL.
+
+## 2026-12-03 — fallo de serialización REPEATABLE READ si la fila del DELETE cambió por Wire
+
+`pgwire::tests::repeatable_read_delete_wait_fails_if_target_changed_over_wire` conserva un snapshot donde `value=0`; otra transacción cambia el valor a 10 y confirma. El DELETE bloqueado usa `value >= 0`, por lo que la fila todavía satisface el predicado actualizado, pero la diferencia respecto al snapshot devuelve `40001`. La sesión queda fallida hasta ROLLBACK; el valor 10 sigue visible, un DELETE nuevo elimina la fila y la reapertura confirma el resultado. La prueba focalizada pasó. `RUST_TEST_THREADS=1 tools/check.sh` pasó con 197 pruebas de servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; `cargo fmt --all -- --check` y `git diff --check` pasaron. Próxima unidad: cubrir por Wire la reevaluación de un DELETE en READ COMMITTED después de esperar el lock, en los desenlaces de COMMIT y ROLLBACK del dueño; no avanzar a WAL.
+
+## 2026-12-03 — reevaluación READ COMMITTED de DELETE concurrente por PostgreSQL Wire
+
+`pgwire::tests::read_committed_delete_reevaluates_predicate_after_wire_wait` verifica ambos desenlaces de un DELETE bloqueado: si el dueño confirma `value=10`, el predicado `value=0` ya no coincide y la sentencia devuelve `DELETE 0`; si el dueño revierte, devuelve `DELETE 1`. La reapertura confirma que queda la fila confirmada por el dueño en el primer caso y ninguna fila en el segundo. La prueba focalizada pasó. `RUST_TEST_THREADS=1 tools/check.sh` pasó con 198 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; `cargo fmt --all -- --check` y `git diff --check` pasaron. Próxima unidad: ejercitar por Wire un DELETE de varias filas con una espera concurrente, confirmando que el conjunto afectado se limita a los objetivos originales y no absorbe filas insertadas después; no avanzar a WAL.
+
+## 2026-12-03 — DELETE READ COMMITTED multirregistro excluye inserciones concurrentes por Wire
+
+`pgwire::tests::read_committed_multirow_delete_wait_excludes_later_matching_insert_over_wire` bloquea un DELETE cuyo predicado original selecciona dos filas; el dueño actualiza la primera y agrega una tercera fila que también satisface el predicado. Al confirmar el dueño, el DELETE reevaluado elimina solo la segunda fila original (`DELETE 1`) y la reapertura conserva la fila actualizada y la inserción nueva. El caso descubrió que el registro de identidad calculaba filas eliminadas usando un SELECT del SQL reescrito —que el parser no admitía consistentemente— y que podía incluir filas ajenas. Ahora alinea los IDs comparando las filas pre y post mutación, y al refrescar objetivos usa la identidad nativa de respaldo cuando el merge renueva IDs transaccionales. Pasaron las pruebas focalizadas del nuevo caso, el DELETE de rango compuesto y las escrituras append-only; `RUST_TEST_THREADS=1 tools/check.sh` pasó con 199 pruebas de servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. `cargo fmt --all -- --check` y `git diff --check` pasaron. Próxima unidad: ampliar cobertura de `DELETE ... RETURNING` concurrente por Wire para validar las filas devueltas además del contador; no avanzar a WAL.
+
+## 2026-12-03 — RETURNING en DELETE multirregistro tras espera Wire
+
+Amplié `pgwire::tests::read_committed_multirow_delete_returning_wait_excludes_later_insert_over_wire` para enviar `DELETE ... WHERE value = 0 RETURNING id` en el caso concurrente de varias filas. La sesión dueña actualiza id=1 e inserta id=3 con el predicado coincidente; tras su COMMIT, la sentencia bloqueada devuelve `DELETE 1` y exactamente la fila id=2. La tabla reabierta conserva id=1 actualizado e id=3 insertado, confirmando que RETURNING y la mutación comparten el conjunto original de objetivos. Pasaron la prueba focalizada y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; formato y diff-check pasaron. Próxima unidad: comprobar `DELETE ... RETURNING` por Wire cuando el dueño revierte el cambio que bloqueaba la fila, incluida la fila retornada y persistencia; no avanzar a WAL.
+
+## 2026-12-03 — RETURNING tras COMMIT y ROLLBACK concurrentes en DELETE por Wire
+
+Amplié `pgwire::tests::read_committed_delete_returning_wait_orders_composite_rows_across_transactions_over_wire` con dos desenlaces. Si el dueño confirma el cambio de la primera fila e inserta otra coincidencia, el DELETE bloqueado devuelve solo id=2 y deja intacta la inserción id=3. Si el dueño revierte el cambio que retenía el lock, `DELETE ... RETURNING id` elimina y devuelve id=3. La reapertura confirma el estado persistido después de ambos commits. La prueba focalizada y el chequeo final pasaron: `RUST_TEST_THREADS=1 tools/check.sh` ejecutó 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: ejercitar `DELETE ... RETURNING` con múltiples columnas y una clave compuesta para validar la forma de las filas retornadas; no avanzar a WAL.
+
+## 2026-12-03 — RETURNING multicolumna con clave compuesta en DELETE concurrente Wire
+
+Amplié `pgwire::tests::read_committed_delete_returning_wait_orders_composite_rows_across_transactions_over_wire` para usar la clave primaria compuesta `(tenant_id, id)` y comprobar los tres campos de `RETURNING` en los dos desenlaces. Tras el COMMIT, retorna `(1, 2, 0)` y excluye la inserción concurrente; tras el ROLLBACK, retorna `(1, 3, 0)`. La reapertura confirma que solo quedan `(1, 1, 10)` y las escrituras tienen el resultado esperado. La prueba focalizada pasó. `RUST_TEST_THREADS=1 tools/check.sh` pasó en la revisión final con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; también pasaron formato y diff-check. Próxima unidad: comprobar `DELETE ... RETURNING` de una clave compuesta cuando dos filas originales coinciden pero solo una permanece tras reevaluar; no avanzar a WAL.
+
+
+## 2026-12-03 — RETURNING vacío cuando ningún objetivo original sigue coincidiendo
+
+La cobertura pendiente de reevaluar dos filas originales ya estaba probada en `pgwire::tests::read_committed_delete_returning_wait_orders_composite_rows_across_transactions_over_wire`: empieza con id=1 e id=2 coincidentes, el dueño cambia id=1 e inserta id=3, y RETURNING contiene solo `(1, 2, 0)`. Amplié ese mismo test con un desenlace adicional en una tabla de PK compuesta. El DELETE bloquea dos filas originales; el dueño actualiza ambas para que ya no coincidan e inserta una tercera que sí coincide. Tras COMMIT, la sentencia devuelve `DELETE 0` y cero DataRow; la inserción queda persistida y excluida de RETURNING. La prueba focalizada pasó. `RUST_TEST_THREADS=1 tools/check.sh` pasó en la revisión final con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; también pasaron formato y diff-check. Próxima unidad: comprobar el orden de varias filas en `DELETE ... RETURNING` con clave compuesta y espera concurrente; no avanzar a WAL.
+
+## 2026-12-03 — orden de varias filas en RETURNING tras espera concurrente
+
+Amplié `pgwire::tests::read_committed_delete_returning_wait_orders_composite_rows_across_transactions_over_wire` con un caso donde tres objetivos originales de PK compuesta coinciden y el dueño cambia uno antes de confirmar. El DELETE reevaluado devuelve `DELETE 2` y las filas `(1, 8, 0)`, `(1, 9, 0)` en orden de almacenamiento; la fila actualizada queda y ambas eliminadas no aparecen tras reabrir la tabla nativa. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh`: 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: ampliar `DELETE ... RETURNING` concurrente bajo REPEATABLE READ y verificar su error de serialización y recuperación; no avanzar a WAL.
+
+## 2026-12-03 — REPEATABLE READ aborta DELETE RETURNING multirregistro atómicamente
+
+Amplié `pgwire::tests::repeatable_read_multirow_delete_returning_wait_is_atomic_over_wire` para cubrir ambos desenlaces del dueño. Si confirma el borrado de uno de los dos objetivos originales, `DELETE ... RETURNING` falla con `40001`, no emite DataRow ni borra el otro; tras ROLLBACK, la sesión recupera y borra la fila restante. Si el dueño revierte, el waiter termina con `DELETE 2` y devuelve ambas filas en orden. La prueba focalizada pasó. `RUST_TEST_THREADS=1 tools/check.sh` pasó en la revisión final con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; también pasaron `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: cubrir concurrencia multirregistro de `UPDATE ... RETURNING` bajo REPEATABLE READ y verificar su atomicidad si uno de los objetivos cambió; no avanzar a WAL.
+
+## 2026-12-03 — UPDATE RETURNING multirregistro atómico en REPEATABLE READ
+
+Amplié `pgwire::tests::repeatable_read_multirow_update_returning_wait_is_atomic_over_wire` a dos objetivos y ambos desenlaces del dueño. Si confirma el cambio de id=1 a 10, el waiter intenta cambiar ids 1 y 2 a 20 con `RETURNING id, value`; la sentencia responde `40001` sin DataRow y no cambia id=2. Tras ROLLBACK, la sesión ve id=1 con 10 e id=2 con 0; en una transacción nueva actualiza id=2, devuelve `(2, 20)` y confirma. Si el dueño revierte su cambio, el waiter completa con `UPDATE 2` y devuelve `(1,20)`, `(2,20)` en orden. La reapertura nativa verifica finalmente ambos valores en 20. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y el chequeo final `RUST_TEST_THREADS=1 tools/check.sh`: 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: extender la cobertura concurrente a restricciones únicas durante `UPDATE ... RETURNING` multirregistro, verificando rollback atómico; no avanzar a WAL.
+
+## 2026-12-03 — conflicto UNIQUE en UPDATE RETURNING multirregistro concurrente
+
+Extendí `pgwire::tests::unique_update_conflicts_with_concurrent_insert_over_postgres_wire`. En la tabla con UNIQUE simple, el dueño reserva code=45 al actualizar id=7; el waiter intenta asignar ese valor a ids 5 y 6 con `RETURNING id, code`. Tras el COMMIT del dueño, la sentencia devuelve `23505` sin DataRows. `ROLLBACK TO SAVEPOINT` recupera la transacción, verifica que ambos códigos siguen intactos y permite una actualización posterior con RETURNING. Añadí una tabla con UNIQUE compuesta `(tenant_id, code)`: el conflicto de COMMIT vuelve a fallar atómicamente; cuando el dueño revierte una segunda reserva, el waiter actualiza los dos objetivos y devuelve `(1,5,46)` y `(2,6,46)` en orden. La reapertura confirma todos los valores. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas de servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: verificar `UPDATE ... RETURNING` multirregistro con constraint UNIQUE diferible y fallo al COMMIT, preservando la atomicidad; no avanzar a WAL.
+
+
+## 2026-12-03 — fallo y reparación de UNIQUE diferible en UPDATE RETURNING
+
+Amplié `pgwire::tests::unique_update_conflicts_with_concurrent_insert_over_postgres_wire` con una tabla cuya clave UNIQUE es `DEFERRABLE INITIALLY DEFERRED`. El UPDATE de dos filas a la misma clave devuelve `UPDATE 2` y ambas filas en `RETURNING`; COMMIT detecta la duplicidad con SQLSTATE `23505`, revierte la transacción y no publica cambios. Consultas posteriores por Wire y la reapertura nativa confirman que siguen los códigos originales. Luego, en otra transacción, el UPDATE multirregistro vuelve a introducir el duplicado; una segunda sentencia corrige uno de los valores antes del COMMIT, que confirma los dos cambios. Wire y la reapertura verifican los valores 9 y 10. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: comprobar actualización de claves UNIQUE diferibles en una permutación multirregistro que intercambia claves existentes; no avanzar a WAL.
+
+
+## 2026-12-03 — intercambio de claves UNIQUE diferibles con UPDATE RETURNING
+
+Amplié `pgwire::tests::unique_update_conflicts_with_concurrent_insert_over_postgres_wire` para intercambiar code=9 y code=10 en la tabla `DEFERRABLE INITIALLY DEFERRED`. En una misma transacción, el primer UPDATE crea temporalmente el duplicado y devuelve `(1,10)`; el segundo completa el intercambio y devuelve `(2,9)`. COMMIT valida el estado final, y las consultas por Wire y la reapertura confirman las claves intercambiadas. Pasaron la prueba focalizada, `cargo fmt --all -- --check` y `git diff --check`. El chequeo inicial, antes de esta ampliación, pasó con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: verificar que `SET CONSTRAINTS ... IMMEDIATE` comprueba una duplicidad diferida en una transacción con UPDATE RETURNING; no avanzar a WAL.
+
+
+## 2026-12-03 — SET CONSTRAINTS IMMEDIATE detecta duplicado diferible en Wire
+
+Amplié `pgwire::tests::unique_update_conflicts_with_concurrent_insert_over_postgres_wire`. En la transacción, un UPDATE con `RETURNING` lleva ambas filas al mismo code bajo UNIQUE diferida; `SET CONSTRAINTS wire_deferred_unique_update_code_key IMMEDIATE` detecta la duplicidad con `23505`. `ROLLBACK TO SAVEPOINT` restaura las claves del intercambio anterior y permite COMMIT. Las consultas y la reapertura confirman que los valores 10 y 9 siguen persistidos. En el siguiente escenario, `SET CONSTRAINTS ... IMMEDIATE` valida un intercambio correcto, y dos UPDATE posteriores que crearían el duplicado fallan con `23505`; el error persiste tras `ROLLBACK TO SAVEPOINT` a un savepoint creado después del cambio de modo. La consulta y reapertura confirman que los códigos permanecen 10 y 9. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. También amplié `pgwire::tests::simple_query_composite_match_full_commits_and_rolls_back_over_wire`: después de que `SET CONSTRAINTS ... IMMEDIATE` falle retroactivamente, `ROLLBACK TO SAVEPOINT` restaura el estado transaccional y el modo inicialmente diferido. Una segunda inserción parcialmente nula se acepta, ambas filas se reparan y COMMIT persiste el resultado, verificado al reabrir la tabla. Pasó el test focalizado. Amplié `pgwire::tests::simple_query_composite_match_full_commits_and_rolls_back_over_wire` con dos FK diferibles en tablas distintas. `SET CONSTRAINTS ALL IMMEDIATE` falla retroactivamente primero con ambas pendientes; tras volver al savepoint, corregir por separado cada tabla hace que la llamada falle por la otra constraint aún inválida, demostrando que ambas se revalidan. Corregidas ambas, ALL IMMEDIATE pasa y las dos constraints rechazan nuevas filas inválidas en la sentencia; los savepoints recuperan la sesión y la reapertura confirma las filas válidas de ambas tablas. Pasó el test focalizado. También verifiqué `SET CONSTRAINTS ALL DEFERRED` en Wire: después de ALL IMMEDIATE, las dos FK aceptan temporalmente filas inválidas y se reparan antes de COMMIT. `ROLLBACK TO SAVEPOINT` al punto previo a la transición elimina las escrituras diferidas y restaura el modo inmediato para ambas constraints; las nuevas filas inválidas fallan en la sentencia. Una segunda transición a diferido permite reparar ambas filas y confirmar. La prueba focalizada pasó. Añadí una segunda transacción tras confirmar la primera en modo ALL IMMEDIATE. Las dos FK, declaradas INITIALLY DEFERRED, aceptan primero filas inválidas; SET CONSTRAINTS ALL IMMEDIATE las detecta retroactivamente, y ROLLBACK TO SAVEPOINT vuelve al modo diferido inicial para reparar ambas y confirmar. La reapertura confirma las dos filas nuevas reparadas. Así se comprueba que el modo inmediato de una transacción no se filtra a la siguiente. Pasó el test focalizado. Añadí también el desenlace de ROLLBACK completo: una transacción ejecuta `SET CONSTRAINTS ALL IMMEDIATE` y revierte; en la siguiente, ambas FK `INITIALLY DEFERRED` aceptan filas inválidas, que se reparan antes del COMMIT. La reapertura confirma las filas. Así se verifica que ROLLBACK descarta el modo transaccional inmediato y conserva el modo inicial de las constraints. Pasó el test focalizado. Amplié `pgwire::tests::simple_query_composite_match_full_commits_and_rolls_back_over_wire` con una UNIQUE `DEFERRABLE INITIALLY DEFERRED`. En la misma transacción quedan pendientes violaciones de UNIQUE y de dos FK; `SET CONSTRAINTS ALL IMMEDIATE` detecta el estado inválido. Tras reparar ambas FK, vuelve a fallar con `23505` hasta eliminar el duplicado; una vez corregido, el comando pasa. Nuevas violaciones UNIQUE y FK fallan inmediatamente, y la reapertura confirma solo las filas válidas de las tres tablas. Pasó el test focalizado. `SET CONSTRAINTS ALL DEFERRED` también incluye la UNIQUE: inserta temporalmente un par duplicado sin error; volver al savepoint previo revierte esas filas y restaura el modo inmediato, por lo que un nuevo par falla en la sentencia con `23505`. Otra transición diferida permite reparar el duplicado eliminando una fila; COMMIT y reapertura confirman solo los códigos únicos válidos junto a las filas FK reparadas. Pasó el test focalizado. Amplié `pgwire::tests::simple_query_composite_match_full_commits_and_rolls_back_over_wire` para comprobar la UNIQUE en ambas fronteras. Después de COMMIT en modo ALL IMMEDIATE, la transacción siguiente acepta un duplicado temporal bajo INITIALLY DEFERRED; al revalidar, repara las FK, obtiene `23505` por la UNIQUE y la corrige antes de confirmar. Después de ROLLBACK de una transacción ALL IMMEDIATE, otra transacción también acepta y repara un duplicado antes de COMMIT. La reapertura confirma solo códigos únicos. Pasó el test focalizado. Añadí una constraint `UNIQUE DEFERRABLE INITIALLY IMMEDIATE` en la prueba de Wire. Un duplicado falla por sentencia con `23505`; tras `SET CONSTRAINTS ALL DEFERRED`, se insertan dos duplicados, `SET CONSTRAINTS ALL IMMEDIATE` detecta retroactivamente `23505`, y ROLLBACK TO SAVEPOINT permite retirar una fila y confirmar. Después de COMMIT, una transacción nueva vuelve a rechazar duplicados por sentencia; tras ROLLBACK de una transacción que difirió la constraint, la siguiente también inicia inmediata. La reapertura confirma solo los valores únicos. Pasó el test focalizado. Próxima unidad: comprobar que ROLLBACK TO SAVEPOINT revierte `SET CONSTRAINTS ALL DEFERRED` a INITIALLY IMMEDIATE para una UNIQUE y que el error puede recuperarse; no avanzar a WAL.
+
+## 2026-12-03 — ROLLBACK TO restaura INITIALLY IMMEDIATE para UNIQUE
+
+Amplié `pgwire::tests::simple_query_composite_match_full_commits_and_rolls_back_over_wire`: el savepoint se crea antes de `SET CONSTRAINTS ALL DEFERRED`, se insertan duplicados temporalmente y `ROLLBACK TO` elimina las filas y restaura el modo inicial inmediato. Un nuevo duplicado devuelve `23505`; volver al savepoint recupera la transacción, que confirma una fila válida. La reapertura confirma las tres filas esperadas. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: comprobar los errores de `SET CONSTRAINTS` para nombres desconocidos y constraints no diferibles, incluida la recuperación de la transacción; no avanzar a WAL.
+
+## 2026-12-03 — errores y recuperación de SET CONSTRAINTS por nombre
+
+Amplié `pgwire::tests::simple_query_composite_match_full_commits_and_rolls_back_over_wire` para cubrir un nombre de constraint desconocido y una clave primaria no diferible. Ambos comandos producen ErrorResponse con el mensaje actual `does not exist or is not deferrable`, marcan la transacción como fallida y hacen que el siguiente SELECT devuelva `25P02`. Tras ROLLBACK, la sesión abre otra transacción, inserta y confirma correctamente; la reapertura verifica ambas filas. La prueba focalizada pasó. QuestDB 10.1.0 no implementa esta extensión; la referencia local no contiene una implementación que permita atribuirle estos resultados. `RUST_TEST_THREADS=1 tools/check.sh` pasó en la verificación final con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy; también pasaron `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: decidir y probar SQLSTATE y mensajes distintos para constraint inexistente y constraint existente no diferible, antes de ampliar otros casos de SET CONSTRAINTS.
+
+
+## 2026-12-03 — SQLSTATE de SET CONSTRAINTS por nombre
+
+`set_constraint_timing` ahora distingue constraints inexistentes (`42704`, `constraint "name" does not exist`) de constraints existentes no diferibles solicitadas como DEFERRED (`42809`, `constraint "name" is not deferrable`). IMMEDIATE sobre una constraint no diferible se acepta sin cambiar su modo. La prueba Wire comprueba los códigos y mensajes, que los errores abortan la transacción (`25P02` en el siguiente comando), ROLLBACK y una inserción confirmada en una transacción nueva. La prueba focalizada pasó; `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` pasaron con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. La referencia de QuestDB 10.1.0 no implementa `SET CONSTRAINTS`; el comportamiento de error se alinea con la semántica PostgreSQL de esta extensión ([documentación](https://www.postgresql.org/docs/16/sql-set-constraints.html), [implementación](https://github.com/postgres/postgres/blob/master/src/backend/commands/trigger.c)). Próxima unidad: recuperar el error de SET CONSTRAINTS mediante ROLLBACK TO SAVEPOINT y verificar que el modo de las constraints vuelve al estado del savepoint; no avanzar a WAL.
+
+
+## 2026-12-03 — recuperación de SET CONSTRAINTS con ROLLBACK TO SAVEPOINT
+
+Amplié `pgwire::tests::simple_query_composite_match_full_commits_and_rolls_back_over_wire`: tras crear un savepoint, `SET CONSTRAINTS` difiere una UNIQUE válida y luego falla al resolver un nombre inexistente (`42704`). `ROLLBACK TO` recupera la transacción y restaura el modo inicialmente inmediato; un duplicado falla con `23505`. Otro rollback al mismo punto permite insertar y confirmar un valor válido, verificado al reabrir la tabla. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: ejercitar el mismo rollback tras `SET CONSTRAINTS ... DEFERRED` fallar por una constraint existente no diferible, con otra constraint diferible válida delante; comprobar el SQLSTATE `42809`, la restauración del modo y la persistencia tras recuperación. No avanzar a WAL.
+
+
+## 2026-12-03 — ROLLBACK TO recupera SET CONSTRAINTS con error 42809
+
+Amplié `pgwire::tests::simple_query_composite_match_full_commits_and_rolls_back_over_wire`: tras un savepoint, la lista `SET CONSTRAINTS` difiere una UNIQUE válida y luego encuentra una clave primaria no diferible, por lo que responde `42809`. `ROLLBACK TO` recupera la transacción y restaura el modo inmediato; el duplicado recibe `23505`. Otro rollback permite insertar y confirmar un valor válido, verificado al reabrir la tabla. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: comprobar el orden inverso de la lista, con la constraint no diferible antes de la diferible, y que el error no deja cambios de modo tras `ROLLBACK TO`; no avanzar a WAL.
+
+
+## 2026-12-03 — orden inverso de SET CONSTRAINTS no diferible y diferible
+
+Amplié `pgwire::tests::simple_query_composite_match_full_commits_and_rolls_back_over_wire` con el orden inverso: la clave primaria no diferible aparece antes de la UNIQUE diferible en la lista. El comando devuelve `42809`; `ROLLBACK TO` recupera la transacción y restaura el modo inmediato, demostrado por un duplicado que devuelve `23505`. Otro rollback permite insertar y confirmar una fila válida, verificada tras reabrir la tabla. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: comprobar en una transacción que un error `42809` con savepoint anidado recupera el savepoint interno sin alterar el estado de constraints anterior al savepoint externo; no avanzar a WAL.
+
+
+## 2026-12-03 — SET CONSTRAINTS y rollback con savepoints anidados
+
+Amplié `pgwire::tests::simple_query_composite_match_full_commits_and_rolls_back_over_wire`: tras un savepoint externo, `SET CONSTRAINTS ALL DEFERRED` establece el modo diferido; un savepoint interno precede al error `42809` de una lista con constraint no diferible y UNIQUE diferible. `ROLLBACK TO` el punto interno recupera la transacción y conserva el modo diferido externo, demostrado al aceptar duplicados temporalmente. `ROLLBACK TO` el externo elimina esas escrituras y restaura el modo inicialmente inmediato, demostrado por un duplicado que falla con `23505`; otro rollback permite confirmar una fila válida, verificada tras reabrir la tabla. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: repetir la recuperación anidada usando `SET CONSTRAINTS <nombre> DEFERRED` en el savepoint externo en lugar de `ALL`, para verificar restauración de un modo dirigido a una constraint; no avanzar a WAL.
+
+
+## 2026-12-03 — savepoints anidados con SET CONSTRAINTS por nombre
+
+Amplié `pgwire::tests::simple_query_composite_match_full_commits_and_rolls_back_over_wire`: el savepoint externo ahora aplica `SET CONSTRAINTS wire_initially_immediate_unique_code_key DEFERRED`. Tras un error `42809` en el savepoint interno, `ROLLBACK TO` este punto conserva el modo diferido dirigido y acepta duplicados temporales; `ROLLBACK TO` el externo elimina esas escrituras y restaura el modo inmediato, que vuelve a producir `23505` para un duplicado. Otro rollback permite confirmar una fila válida, verificada al reabrir la tabla. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: cubrir savepoints anidados donde el modo dirigido se cambia de DEFERRED a IMMEDIATE después del savepoint interno, falla la revalidación UNIQUE y el rollback recupera la transacción y el modo diferido del savepoint; no avanzar a WAL.
+
+
+## 2026-12-03 — revalidación UNIQUE fallida con savepoints anidados
+
+Amplié `pgwire::tests::simple_query_composite_match_full_commits_and_rolls_back_over_wire`: después de diferir por nombre la UNIQUE externa y crear duplicados, un savepoint interno precede a `SET CONSTRAINTS ... IMMEDIATE`. La revalidación retroactiva falla con `23505`; `ROLLBACK TO` el savepoint interno recupera la transacción y conserva el modo diferido, demostrado al aceptar otro duplicado. El rollback al savepoint externo elimina todas las escrituras y restaura el modo inicialmente inmediato; un duplicado falla y un rollback posterior permite confirmar una fila válida, persistida tras reabrir la tabla. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: comprobar que una transición nombrada a IMMEDIATE exitosa, seguida de `ROLLBACK TO` un savepoint, restaura el modo diferido específico y permite volver a aplazar duplicados; no avanzar a WAL.
+
+
+## 2026-12-03 — rollback restaura modo nombrado tras SET IMMEDIATE exitoso
+
+Amplié `pgwire::tests::simple_query_composite_match_full_commits_and_rolls_back_over_wire`: después de fallar y recuperarse de una revalidación retroactiva, reparé los duplicados; `SET CONSTRAINTS wire_initially_immediate_unique_code_key IMMEDIATE` pasó correctamente. `ROLLBACK TO` el savepoint anterior a esa transición restauró el modo diferido dirigido y permitió aceptar temporalmente otro duplicado. El rollback al savepoint externo eliminó las escrituras y restauró el modo inicialmente inmediato; una fila válida posterior se confirmó y persistió al reabrir la tabla. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: verificar que RELEASE de un savepoint interno conserva una transición nombrada a IMMEDIATE, mientras ROLLBACK TO un savepoint externo aún restaura el modo diferido; no avanzar a WAL.
+
+
+## 2026-12-04 — ROLLBACK TO con tres savepoints de nombre repetido
+
+Amplié `pgwire::tests::extended_query_savepoint_restores_update_delete_and_release_commits_changes` con tres savepoints `three_repeated`, separados por cambios distintos, y un savepoint descendiente adicional. ROLLBACK TO selecciona el más reciente, elimina el descendiente y recupera el valor de su snapshot; otro rollback conserva y vuelve a resolver el mismo objetivo. Tras liberar cada instancia más reciente, los rollbacks alcanzan sucesivamente los savepoints B y A y restauran sus snapshots respectivos. La ausencia del descendiente y ReadyForQuery en estado abortado tras consultarlo se verifican por wire; ROLLBACK total evita publicar los cambios. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: revisar el estado transaccional después de RELEASE repetido y ROLLBACK TO sucesivos cuando un statement falla entre ellos; no avanzar a WAL.
+
+
+## 2026-12-04 — error entre RELEASE y ROLLBACK TO repetidos
+
+La prueba `pgwire::tests::extended_query_savepoint_restores_update_delete_and_release_commits_changes` cubre tres savepoints `repeated_failure`. RELEASE quita el interno; una UPDATE que viola UNIQUE (`23505`) aborta la transacción. ROLLBACK TO el nombre resuelve el nivel medio, restaura `failure_outer` y recupera ReadyForQuery `T`. Otro error `23505` entre rollbacks vuelve a abortar; repetir ROLLBACK TO conserva el savepoint medio y restaura el mismo snapshot. Finalmente RELEASE del nivel medio permite alcanzar el externo, cuyo rollback recupera `kept`; ROLLBACK completo no publica los cambios. Pasaron la prueba focalizada, `cargo fmt --all -- --check`, `git diff --check` y `RUST_TEST_THREADS=1 tools/check.sh` con 199 pruebas del servidor, 2 HTTP, 2 CLI, 422 SQL, 19 storage, 3 types y Clippy. Próxima unidad: ejercitar `ROLLBACK TO` sobre un savepoint repetido tras errores en sentencias de distintos tipos (violación UNIQUE y error de análisis/ejecución), y confirmar recuperación y snapshot; no avanzar a WAL.
+
+
+## 2026-12-04 — error UNIQUE y error de sintaxis con savepoint repetido
+
+Amplié `pgwire::tests::extended_query_savepoint_restores_update_delete_and_release_commits_changes`: tras RELEASE del savepoint interno, un UPDATE con UNIQUE duplicada falla con `23505`; ROLLBACK TO recupera el nivel medio y restaura `failure_outer`. Antes del rollback siguiente, una sentencia `SELEC` mal formada falla con el SQLSTATE genérico QuestDB `00000`; otro ROLLBACK TO recupera la transacción y el mismo snapshot. Un nuevo `23505` y rollback prueban que el savepoint medio sigue activo; RELEASE permite luego alcanzar el externo y recuperar `kept`. Pasaron la prueba focalizada, `cargo fmt --all -- --check` y `git diff --check`; el chequeo completo se repetirá sobre esta versión. Próxima unidad: ejercitar un fallo de ejecución distinto de UNIQUE entre ROLLBACK TO consecutivos y verificar que no altera snapshots ni el estado de sesión; no avanzar a WAL.
+
+
+## 2026-12-04 — error NOT NULL entre rollbacks de savepoint repetido
+
+Amplié `pgwire::tests::extended_query_savepoint_restores_update_delete_and_release_commits_changes`: después de recuperar de `23505` y del error de sintaxis `00000`, una UPDATE que asigna NULL a la columna `value` falla con `23502`. ROLLBACK TO el savepoint repetido vuelve a recuperar el estado `T` y conserva `failure_outer`; el ciclo posterior de UNIQUE confirma que el punto sigue activo. Pasó la prueba focalizada y `cargo fmt --all -- --check`/`git diff --check`; el chequeo completo se ejecutará ahora sobre esta versión. Próxima unidad: comprobar un error de FK (`23503`) dentro de una secuencia equivalente de savepoints, seguido de recuperación y confirmación de persistencia válida; no avanzar a WAL.
+
+
+## 2026-12-04 — violación FK recuperada con savepoints repetidos
+
+Amplié `pgwire::tests::extended_query_savepoint_restores_update_delete_and_release_commits_changes` con tablas padre/hija nativas y FK inmediata. Bajo savepoints anidados `repeated_fk`, actualicé la fila en ambos niveles y liberé el interno; un INSERT con padre inexistente falla con `23503`. ROLLBACK TO el nombre resuelve el externo y restaura el valor original, deja la sesión activa y permite insertar una hija válida; COMMIT y reapertura verifican que las dos filas válidas persisten. Pasaron la prueba focalizada, `cargo fmt --all -- --check` y `git diff --check`; el chequeo completo se ejecutará ahora sobre esta versión. Próxima unidad: probar rollback de una violación FK diferida al ejecutar `SET CONSTRAINTS ... IMMEDIATE` dentro de savepoints repetidos y validar el commit recuperado; no avanzar a WAL.
+
+
+## 2026-12-04 — SET CONSTRAINTS IMMEDIATE falla y rollback recupera FK diferida
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically` con una FK `INITIALLY DEFERRED` y dos savepoints `repeated_deferred_fk`. Tras insertar una referencia inválida, `SET CONSTRAINTS ... IMMEDIATE` falla retroactivamente con `23503`; ROLLBACK TO recupera el savepoint interno, restaura el valor y el modo diferido, que se demuestra aceptando temporalmente otra referencia inválida. Reparadas ambas referencias, el mismo SET IMMEDIATE pasa; RELEASE de los dos niveles y COMMIT persisten las dos filas válidas, comprobadas tras reabrir la tabla nativa. Pasaron la prueba focalizada, `cargo fmt --all -- --check` y `git diff --check`; el chequeo completo se ejecutará ahora sobre esta versión. Próxima unidad: comprobar un segundo ROLLBACK TO al mismo savepoint tras otro fallo retroactivo de SET CONSTRAINTS, y confirmar que restaura nuevamente el modo diferido; no avanzar a WAL.
+
+
+## 2026-12-04 — segundo rollback recupera el modo FK diferido
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically`: después del primer `ROLLBACK TO` al savepoint repetido, una segunda fila inválida se acepta en modo diferido; `SET CONSTRAINTS ... IMMEDIATE` vuelve a fallar con `23503`; el segundo rollback al mismo savepoint elimina esa fila y restaura otra vez el modo diferido. Reinsertar el mismo id 2 con otra referencia inválida demuestra tanto la reversión del snapshot como la restauración del modo. Reparar ambas filas permite validar en IMMEDIATE, liberar los dos savepoints, confirmar y comprobar los valores persistidos tras reabrir la tabla. La prueba focalizada pasó. Próxima unidad: verificar por PostgreSQL Wire el fallo de COMMIT por una FK diferida con savepoints activos, la ausencia de publicación de filas inválidas y la recuperación de la sesión; no avanzar a WAL.
+
+
+## 2026-12-04 — COMMIT FK diferido falla con savepoints y recupera la sesión
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically`: con dos savepoints activos, el COMMIT de una hija con referencia inexistente devuelve `23503` y ReadyForQuery `I`, terminando la transacción fallida. En la misma conexión, una transacción nueva reutiliza el id 3 con una FK válida y confirma; la reapertura muestra solo la hija válida para ese id junto a las filas confirmadas anteriores, por lo que la inserción huérfana no se publicó. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar que una violación UNIQUE diferida al COMMIT con savepoints activos tampoco publica cambios y deja la sesión lista para una transacción nueva; no avanzar a WAL.
+
+
+## 2026-12-04 — COMMIT UNIQUE diferida falla con savepoints y recupera la sesión
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically` con una tabla `UNIQUE DEFERRABLE INITIALLY DEFERRED`. Inserta dos filas con clave duplicada bajo dos savepoints del mismo nombre; COMMIT devuelve `23505` y ReadyForQuery `I`. En la misma conexión, una transacción nueva reutiliza ambos ids con claves distintas y confirma; la reapertura contiene únicamente las filas válidas (77 y 78), demostrando que el lote duplicado no se publicó y que la sesión se recuperó. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar en una misma transacción el fallo de COMMIT cuando quedan pendientes violaciones diferidas de FK y UNIQUE, verificar que no se publique ninguna tabla y que la conexión pueda iniciar una transacción válida; no avanzar a WAL.
+
+
+## 2026-12-04 — COMMIT combinado de FK y UNIQUE diferidas es atómico
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically`: una transacción con dos savepoints activos inserta, sin error inmediato, una hija con FK inválida y una fila que duplica una UNIQUE diferida existente. COMMIT falla con SQLSTATE de constraint (`23503` o `23505`) y ReadyForQuery `I`. En la misma conexión, una transacción nueva reutiliza los ids fallidos en ambas tablas con valores válidos y confirma; la reapertura muestra solo las filas reparadas, sin publicar parcialmente ninguna de las dos inserciones originales. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar con datos preexistentes que el mismo fallo combinado tampoco publica UPDATE/DELETE hechos antes del COMMIT; no avanzar a WAL.
+
+
+## 2026-12-04 — COMMIT diferido fallido no publica UPDATE ni DELETE
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically`: antes de mantener simultáneamente una FK huérfana y una UNIQUE duplicada bajo dos savepoints activos, la transacción cambia el texto de una hija existente y elimina una fila de la tabla UNIQUE. COMMIT falla con SQLSTATE de constraint y ReadyForQuery `I`. Una transacción posterior reutiliza ids de las inserciones rechazadas con valores válidos y confirma. La reapertura comprueba que la hija conserva el texto previo y la fila eliminada conserva su clave original, además de verificar las filas nuevas válidas; ningún INSERT, UPDATE o DELETE de la transacción fallida se publicó. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: verificar el desenlace de `COMMIT AND CHAIN` si la validación diferida falla, incluyendo estado de la sesión y ausencia de publicación; no avanzar a WAL.
+
+
+## 2026-12-04 — COMMIT AND CHAIN encadena tras fallo diferido
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically`. Una transacción REPEATABLE READ deja pendientes una FK huérfana y una UNIQUE duplicada; `COMMIT AND CHAIN` devuelve el error de constraint (`23503` o `23505`), revierte sin publicar y deja ReadyForQuery en `T`. `SHOW transaction_isolation` confirma que la transacción sucesora conserva REPEATABLE READ. Tras ROLLBACK de esa sucesora, la misma conexión reutiliza los dos ids fallidos con filas válidas y confirma; la reapertura comprueba que solo persisten esas filas. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Esto sigue la semántica documentada de `COMMIT AND CHAIN` de iniciar la transacción sucesora; QuestDB 10.1.0 no implementa `SET CONSTRAINTS`. Próxima unidad: verificar que `ROLLBACK AND CHAIN` elimina escrituras con constraints diferidas pendientes y que la transacción sucesora conserva sus características; no avanzar a WAL.
+
+
+## 2026-12-04 — ROLLBACK AND CHAIN descarta constraints diferidas
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically`. Una transacción SERIALIZABLE inserta una hija huérfana y una clave UNIQUE duplicada bajo constraints inicialmente diferidas; `ROLLBACK WORK AND CHAIN` descarta ambas, devuelve el tag ROLLBACK y deja ReadyForQuery en `T`. `SHOW transaction_isolation` confirma SERIALIZABLE en la sucesora. En esa nueva transacción se vuelven a aceptar temporalmente los mismos tipos de violación, se reparan (añadiendo el padre y cambiando la clave duplicada), y COMMIT tiene éxito. La reapertura confirma únicamente las filas reparadas. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar cómo `ROLLBACK AND CHAIN` interactúa con cambios explícitos de `SET CONSTRAINTS` realizados en la transacción que termina, y que la sucesora restaura el modo inicial de las constraints; no avanzar a WAL.
+
+
+## 2026-12-04 — ROLLBACK AND CHAIN restaura constraints INITIALLY DEFERRED
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically`: una transacción SERIALIZABLE ejecuta `SET CONSTRAINTS ALL IMMEDIATE` y luego `ROLLBACK AND CHAIN`. La sucesora conserva SERIALIZABLE, pero restablece el modo inicial diferido de FK y UNIQUE: acepta temporalmente una FK huérfana y una clave duplicada; tras insertar el padre y corregir la clave, COMMIT pasa. La reapertura confirma solo las filas válidas. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: repetir el caso cambiando a IMMEDIATE una constraint por nombre y verificar que ROLLBACK AND CHAIN restaura su modo inicial sin alterar el modo de las demás; no avanzar a WAL.
+
+
+## 2026-12-04 — ROLLBACK AND CHAIN restaura el modo de constraints nombradas
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically`: en una transacción SERIALIZABLE, `SET CONSTRAINTS savepoint_deferred_fk_children_parent_fk IMMEDIATE` hace inmediata solo la FK; una inserción con UNIQUE duplicada sigue aceptándose por quedar diferida. `ROLLBACK AND CHAIN` devuelve ROLLBACK y mantiene la sucesora activa en SERIALIZABLE. En ella, una FK huérfana y otra UNIQUE duplicada se aceptan temporalmente, demostrando que la FK nombrada volvió a INITIALLY DEFERRED y la UNIQUE conservó/restauró su modo inicial. Reparar ambas permite COMMIT y la reapertura confirma solo las filas válidas. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar el reset tras cambiar una constraint INITIALLY IMMEDIATE a DEFERRED por nombre, sin modificar constraints INITIALLY DEFERRED; no avanzar a WAL.
+
+
+## 2026-12-04 — ROLLBACK AND CHAIN restaura INITIALLY IMMEDIATE
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically`: `SET CONSTRAINTS savepoint_fk_children_parent_fk DEFERRED` permite temporalmente una FK inválida en una constraint INITIALLY IMMEDIATE; `ROLLBACK AND CHAIN` descarta esa escritura y mantiene la sucesora SERIALIZABLE. Un savepoint permite comprobar que la misma FK vuelve a fallar inmediatamente con `23503` y recuperar la sesión; una fila válida se confirma. En paralelo, una FK distinta INITIALLY DEFERRED sigue aceptando una referencia temporal, reparada antes del COMMIT. La reapertura comprueba únicamente las filas válidas. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: probar `SET CONSTRAINTS ALL DEFERRED` y su restauración al modo inicial mediante `ROLLBACK AND CHAIN`; no avanzar a WAL.
+
+
+## 2026-12-04 — ALL DEFERRED se revierte al modo inicial con ROLLBACK AND CHAIN
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically`: `SET CONSTRAINTS ALL DEFERRED` permite una FK huérfana en una constraint INITIALLY IMMEDIATE y una UNIQUE duplicada INITIALLY DEFERRED; `ROLLBACK AND CHAIN` descarta ambas escrituras y conserva SERIALIZABLE. En la sucesora, la FK inmediata vuelve a fallar con `23503` y el savepoint recupera la sesión; la FK y UNIQUE inicialmente diferidas aceptan temporalmente violaciones, que se reparan antes de confirmar. La reapertura verifica que no se publicó la fila UNIQUE de la transacción revertida y que sí se guardaron las filas reparadas. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: cubrir `COMMIT AND CHAIN` fallido por validación diferida tras `SET CONSTRAINTS ALL DEFERRED`, y verificar en la sucesora la restauración de los modos iniciales mixtos; no avanzar a WAL.
+
+
+## 2026-12-04 — COMMIT AND CHAIN fallido restaura modos mixtos tras ALL DEFERRED
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically`: tras `SET CONSTRAINTS ALL DEFERRED`, quedan pendientes una FK huérfana INITIALLY IMMEDIATE, otra FK INITIALLY DEFERRED y una UNIQUE INITIALLY DEFERRED. `COMMIT AND CHAIN` falla por validación diferida, descarta el lote y deja ReadyForQuery `T` en una sucesora SERIALIZABLE. En ella, un savepoint recupera la sesión tras confirmar que la FK inmediata volvió a fallar con `23503`; las otras constraints aceptan temporalmente violaciones y permiten reparar y confirmar. La reapertura verifica solo los valores válidos, incluidos los ids reutilizados que no se publicaron en el COMMIT fallido. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: probar `COMMIT AND CHAIN` exitoso conserva aislamiento pero restablece los modos iniciales de constraints; no avanzar a WAL.
+
+
+## 2026-12-04 — COMMIT AND CHAIN exitoso restaura modos mixtos
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically`: una transacción SERIALIZABLE cambia todas las constraints a IMMEDIATE, inserta una hija válida y ejecuta `COMMIT AND CHAIN`. La respuesta confirma COMMIT con ReadyForQuery `T`; `SHOW transaction_isolation` conserva SERIALIZABLE y la hija confirmada persiste al reabrir. En la sucesora, la FK INITIALLY IMMEDIATE rechaza una referencia inválida con `23503` y ROLLBACK TO recupera el savepoint; la FK y UNIQUE INITIALLY DEFERRED aceptan violaciones temporales. Un ROLLBACK completo descarta esas escrituras de la sucesora y deja persistida la hija confirmada por la transacción encadenada. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: desde una sucesora, ejecutar `ROLLBACK AND CHAIN`, comprobar que el siguiente bloque conserva SERIALIZABLE y que solo publica una escritura posterior confirmada; no avanzar a WAL.
+
+
+## 2026-12-04 — ROLLBACK AND CHAIN continúa desde una sucesora
+
+Amplié `pgwire::tests::extended_query_nested_savepoints_rollback_and_commit_atomically`: después de un `COMMIT AND CHAIN` exitoso y de escrituras diferidas en la sucesora, `ROLLBACK AND CHAIN` deja ReadyForQuery `T` y conserva SERIALIZABLE. La siguiente transacción restablece los modos iniciales: una FK INITIALLY IMMEDIATE vuelve a fallar con `23503`, mientras la FK/UNIQUE INITIALLY DEFERRED aceptan temporalmente referencias inválidas/duplicado. Tras reparar y confirmar, la reapertura muestra la hija de la primera cadena y solo las escrituras válidas de la cadena siguiente; no aparecen los ids del bloque revertido. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar un segundo `ROLLBACK AND CHAIN` consecutivo sin escrituras y que la sesión vuelve a quedar en una sucesora activa con el mismo aislamiento; no avanzar a WAL.
+
+
+## 2026-12-04 — ROLLBACK AND CHAIN consecutivo mantiene la sucesora activa
+
+Extendí el mismo test de PostgreSQL Wire para ejecutar `ROLLBACK AND CHAIN` dos veces consecutivas: la primera descarta las escrituras diferidas de la sucesora y la segunda, sin comandos intermedios, también devuelve ReadyForQuery `T`. `SHOW transaction_isolation` confirma SERIALIZABLE en la transacción que sigue; sus modos mixtos iniciales se comprueban al fallar inmediatamente la FK y aceptar temporalmente FK/UNIQUE diferidas. Una hija válida y violaciones reparadas se confirman; la reapertura muestra las escrituras previamente confirmadas más la transacción final, sin los ids de los dos bloques revertidos. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: probar `ROLLBACK AND CHAIN` bajo READ ONLY y confirmar que la sucesora preserva el modo y rechaza escrituras; no avanzar a WAL.
+
+
+## 2026-12-04 — ROLLBACK AND CHAIN conserva READ ONLY
+
+Amplié `pgwire::tests::simple_query_transaction_spans_commands_and_publishes_on_commit`: una transacción REPEATABLE READ READ ONLY ejecuta `ROLLBACK AND CHAIN`; BEGIN/ROLLBACK devuelven ReadyForQuery `T`. Un INSERT en la sucesora falla con SQLSTATE `25006`, mostrando que se conservó READ ONLY, y ROLLBACK la cierra con estado `I`. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar que `COMMIT AND CHAIN` conserva `SERIALIZABLE READ ONLY DEFERRABLE` y sigue rechazando escrituras; no avanzar a WAL.
+
+
+## 2026-12-04 — COMMIT AND CHAIN conserva SERIALIZABLE READ ONLY DEFERRABLE
+
+Amplié `pgwire::tests::simple_query_transaction_spans_commands_and_publishes_on_commit`: tras iniciar SERIALIZABLE READ ONLY DEFERRABLE, `COMMIT AND CHAIN` devuelve COMMIT y deja la sucesora activa (`T`). Los tres `SHOW` confirman aislamiento SERIALIZABLE, READ ONLY y DEFERRABLE. Un INSERT posterior falla con SQLSTATE `25006`, y ROLLBACK cierra la transacción con `I`. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (199 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: probar SELECT y snapshot en la sucesora SERIALIZABLE READ ONLY DEFERRABLE después de COMMIT AND CHAIN; no avanzar a WAL.
+
+
+## 2026-12-04 — SELECT en sucesora SERIALIZABLE READ ONLY DEFERRABLE tras COMMIT AND CHAIN
+
+Añadí `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot` con dos conexiones wire: la sesión SERIALIZABLE READ ONLY DEFERRABLE lee la fila 1; la segunda sesión confirma la fila 2; `COMMIT AND CHAIN` deja ReadyForQuery `T`, y el SELECT de la sucesora devuelve las filas 1 y 2, verificando que la sucesora captura un snapshot nuevo. SHOW confirma SERIALIZABLE/READ ONLY/DEFERRABLE; después otra sesión confirma la fila 3 y un segundo SELECT sigue devolviendo solo filas 1 y 2, lo que prueba la estabilidad de ese snapshot. ROLLBACK cierra la sucesora. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (200 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar el caso de rollback del writer concurrente durante la espera de COMMIT AND CHAIN y confirmar que la sucesora abre su snapshot sin la fila revertida; no avanzar a WAL.
+
+
+## 2026-12-04 — COMMIT AND CHAIN espera por transacción concurrente antes del snapshot DEFERRABLE
+
+Extendí `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: en la segunda cadena, otra sesión inicia una transacción y deja pendiente la fila 4. La petición `COMMIT AND CHAIN` se ejecuta en otro hilo y no termina mientras el writer sigue activo; después del COMMIT del writer, la cadena responde COMMIT con ReadyForQuery `T`, y el SELECT de la sucesora devuelve las filas 1–4. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (200 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: probar rollback del writer durante esa espera y verificar que la sucesora toma su snapshot sin la fila revertida; no avanzar a WAL.
+
+
+## 2026-12-04 — ROLLBACK del writer desbloquea COMMIT AND CHAIN DEFERRABLE
+
+Extendí `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: en otra cadena, un writer deja pendiente la fila 5 mientras COMMIT AND CHAIN espera; al hacer ROLLBACK, la petición se desbloquea, devuelve COMMIT y ReadyForQuery `T`, y el SELECT de la sucesora contiene solo las filas 1–4. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (200 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: probar que `current_timestamp` cambia entre una transacción y su sucesora encadenada, pero permanece estable dentro de cada una; no avanzar a WAL.
+
+
+## 2026-12-04 — `current_timestamp` se renueva en la sucesora encadenada
+
+Amplié `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: en la primera transacción, SELECT `current_timestamp` y luego `now()` tras una pausa devuelven el mismo valor; tras COMMIT AND CHAIN, `current_timestamp` produce otro valor y `now()` permanece igual a ese nuevo instante dentro de la sucesora. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (200 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: confirmar el valor de `current_timestamp` en una sucesora creada por `ROLLBACK AND CHAIN`; no avanzar a WAL.
+
+
+## 2026-12-04 — `current_timestamp` se renueva en sucesora ROLLBACK AND CHAIN
+
+Extendí `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: en la sucesora tras COMMIT AND CHAIN se lee `current_timestamp`; después de una pausa, ROLLBACK AND CHAIN devuelve ReadyForQuery `T`, la siguiente transacción muestra un instante distinto y `now()` conserva ese instante tras otra pausa. ROLLBACK final la cierra con ReadyForQuery `I`. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (200 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar que `current_timestamp` también avanza a través de dos `COMMIT AND CHAIN` consecutivos, manteniendo el valor nuevo dentro de la última sucesora; no avanzar a WAL.
+
+
+## 2026-12-04 — dos COMMIT AND CHAIN consecutivos renuevan el reloj
+
+Amplié `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: después de la sucesora de ROLLBACK AND CHAIN, dos COMMIT AND CHAIN consecutivos dejan la sesión en `T`; el `current_timestamp` de la primera sucesora difiere del anterior, el de la segunda vuelve a cambiar, y `now()` tras una pausa conserva el instante de la segunda. ROLLBACK final deja `I`. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (200 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar que `transaction_timestamp` en una consulta con FROM coincide con el valor escalar sin FROM y se renueva en la sucesora; no avanzar a WAL.
+
+
+## 2026-12-04 — `current_timestamp` con FROM coincide con la transacción encadenada
+
+Extendí `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: en la transacción inicial y en la sucesora tras COMMIT AND CHAIN, `SELECT current_timestamp FROM wire_chain_snapshot LIMIT 1` devuelve el mismo valor que la consulta escalar sin FROM. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (200 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar la misma equivalencia entre current_timestamp escalar y con FROM en la sucesora después de ROLLBACK AND CHAIN; no avanzar a WAL.
+
+
+## 2026-12-04 — `current_timestamp` con FROM coincide tras ROLLBACK AND CHAIN
+
+Extendí `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: en la sucesora creada por ROLLBACK AND CHAIN, `SELECT current_timestamp FROM wire_chain_snapshot LIMIT 1` coincide con el valor escalar de `SELECT current_timestamp`. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (200 pruebas del servidor, 422 SQL, 19 storage, 2 HTTP/ILP, 2 CLI, 1 platform y 3 types; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar la misma equivalencia en la sucesora tras `COMMIT AND CHAIN` cuando su primer SELECT del reloj va seguido de una lectura de tabla modificada por otra sesión; no avanzar a WAL.
+
+
+## 2026-12-04 — `COMMIT AND CHAIN` conserva el reloj tras una escritura concurrente
+
+Reordené `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: el primer SELECT de la sucesora obtiene `current_timestamp` escalar; luego otra sesión confirma la fila 3 antes de la proyección `SELECT current_timestamp FROM wire_chain_snapshot`. El resultado con FROM coincide con el instante capturado y la lectura de IDs de la sucesora sigue mostrando solo las filas 1 y 2, verificando tanto la estabilidad del reloj como su snapshot. Próxima unidad: comprobar la misma relación de reloj y visibilidad ante una escritura concurrente dentro de la sucesora creada por `ROLLBACK AND CHAIN`; no avanzar a WAL.
+
+
+## 2026-12-04 — `ROLLBACK AND CHAIN` conserva reloj y snapshot ante inserción concurrente
+
+Extendí `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: en la sucesora de `ROLLBACK AND CHAIN`, el primer SELECT captura `current_timestamp`; otra sesión confirma la fila 6 y `SELECT current_timestamp FROM wire_chain_snapshot` sigue devolviendo el instante capturado. La sucesora tampoco ve la fila 6 en su lectura ordenada de IDs (solo aparecen 1–4). Próxima unidad: comprobar la misma propiedad en una sucesora de `ROLLBACK AND CHAIN` tras un writer concurrente que actualiza una fila existente; no avanzar a WAL.
+
+
+## 2026-12-04 — `ROLLBACK AND CHAIN` conserva snapshot ante UPDATE concurrente
+
+Amplié `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: después del primer SELECT escalar de reloj en la sucesora, otra sesión inserta la fila 6 y cambia la PK de 1 a 10. `SELECT current_timestamp FROM wire_chain_snapshot` conserva el instante de la transacción y la lectura de IDs sigue mostrando 1–4, sin 6 ni 10; así se verifica que el snapshot conserva tanto la versión anterior como la ausencia de la inserción. Próxima unidad: comprobar que la visibilidad de la versión antigua también se mantiene para una proyección de la columna actualizada; no avanzar a WAL.
+
+
+## 2026-12-04 — proyección puntual conserva la PK antigua tras `ROLLBACK AND CHAIN`
+
+Extendí `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: además del escaneo que conserva las IDs 1–4 tras insertar 6 y cambiar 1→10 desde otra sesión, la sucesora ejecuta `SELECT id FROM wire_chain_snapshot WHERE id = 1` y recibe la fila 1. Esto verifica la lectura de la versión antigua mediante un predicado puntual y su proyección. Pasaron la prueba focalizada y `RUST_TEST_THREADS=1 tools/check.sh` (200 pruebas del servidor, 422 SQL, 19 storage, HTTP/ILP y CLI; Clippy incluido); formato y diff se comprueban al cierre. Próxima unidad: comprobar la misma lectura puntual de la PK antigua en una sucesora de `COMMIT AND CHAIN`; no avanzar a WAL.
+
+
+## 2026-12-04 — proyección puntual conserva la PK antigua tras `COMMIT AND CHAIN`
+
+Extendí `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: en la sucesora de `COMMIT AND CHAIN`, el primer SELECT captura `current_timestamp`; otra sesión actualiza la PK 2→20 y `SELECT id FROM wire_chain_snapshot WHERE id = 2` devuelve la versión 2 del snapshot. Pasaron la prueba focalizada y `RUST_TEST_THREADS=1 tools/check.sh` (200 pruebas del servidor, 422 SQL, 19 storage, HTTP/ILP y CLI; Clippy incluido); formato y diff se comprueban al cierre. Próxima unidad: confirmar tras un nuevo COMMIT que una transacción sucesora recién encadenada sí observa la PK 20 publicada; no avanzar a WAL.
+
+
+## 2026-12-04 — una nueva sucesora ve la PK confirmada tras `COMMIT AND CHAIN`
+
+Extendí `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: después de que una sesión cambie y confirme la PK 2→20 mientras la sucesora anterior conserva el snapshot viejo, un segundo `COMMIT AND CHAIN` abre otra sucesora. Las consultas puntuales muestran `id = 20` y ningún resultado para `id = 2`, verificando el snapshot nuevo tras el encadenamiento. Pasaron la prueba focalizada y `RUST_TEST_THREADS=1 tools/check.sh` (200 pruebas del servidor, 422 SQL, 19 storage, HTTP/ILP y CLI; Clippy incluido); formato y diff se comprueban al cierre. Próxima unidad: confirmar los mismos IDs nuevos desde una transacción normal cerrada con COMMIT y un BEGIN posterior; no avanzar a WAL.
+
+
+## 2026-12-04 — BEGIN normal observa la PK confirmada
+
+Extendí `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot`: después de verificar que una sucesora de COMMIT AND CHAIN ve la PK 20, `COMMIT` cierra la transacción y un `BEGIN` normal abre otra; sus consultas puntuales encuentran 20 y no 2. ROLLBACK cierra esta transacción. Pasaron la prueba focalizada y `RUST_TEST_THREADS=1 tools/check.sh` (200 pruebas del servidor, 422 SQL, 19 storage, HTTP/ILP y CLI; Clippy incluido); formato y diff se comprueban al cierre. Próxima unidad: confirmar que la clave publicada también se mantiene al cerrar y reabrir la conexión wire; no avanzar a WAL.
+
+
+## 2026-12-04 — la PK confirmada persiste al reconectar por wire
+
+Amplié `pgwire::tests::commit_and_chain_deferrable_read_only_selects_from_a_fresh_snapshot` para que su servidor acepte una tercera conexión después del cierre de la lectora original. Tras desconectar la sesión, la conexión nueva consulta la tabla y encuentra `id = 20`, sin `id = 2`; queda comprobada la persistencia del cambio confirmado a través del ciclo de conexión. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: confirmar que la misma lectura de la PK se mantiene tras detener y arrancar de nuevo el servidor; no avanzar a WAL.
+
+
+## 2026-12-05 — la PK actualizada sobrevive al reinicio del proceso servidor
+
+Añadí `crates/qdb-server/tests/server_restart.rs::committed_primary_key_survives_server_restart`. Arranca el binario `qdb serve`, crea e inserta la fila 2, actualiza la PK a 20 dentro de BEGIN/COMMIT, detiene el proceso y lo vuelve a iniciar sobre el mismo directorio. La conexión wire nueva encuentra 20 y no 2. Pasaron la prueba focalizada de integración, `RUST_TEST_THREADS=1 tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar tras el reinicio la recuperación de una transacción abortada y que su PK no aparezca; no avanzar a WAL.
+
+
+## 2026-12-05 — rollback permanece ausente después del reinicio
+
+Amplié `committed_primary_key_survives_server_restart`: antes de detener el primer proceso, la sesión inserta `id = 30` en una transacción y ejecuta ROLLBACK; después del reinicio, la consulta puntual por 30 devuelve cero filas, mientras la PK 20 confirmada sigue presente y la 2 antigua ausente. Pasaron la prueba focalizada de integración, `RUST_TEST_THREADS=1 tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: confirmar tras reinicio la visibilidad de varias escrituras confirmadas en una sola transacción; no avanzar a WAL.
+
+
+## 2026-12-05 — varias escrituras confirmadas sobreviven al reinicio
+
+Amplié `committed_primary_key_survives_server_restart`: la misma transacción explícita actualiza la PK 2→20 e inserta la PK 21 antes del COMMIT. Tras detener y reiniciar `qdb serve`, la nueva sesión wire encuentra ambas filas; no encuentra la PK antigua 2 ni la inserción 30 revertida. Pasaron la prueba focalizada de integración, `RUST_TEST_THREADS=1 tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: confirmar tras reinicio la atomicidad del lote cuando una escritura falla y la transacción completa se revierte; no avanzar a WAL.
+
+
+## 2026-12-05 — la transacción abortada no deja filas tras el reinicio
+
+Amplié `committed_primary_key_survives_server_restart`: una transacción inserta `id = 40`, una segunda inserción duplicada falla con SQLSTATE `23505` y ReadyForQuery `E`; ROLLBACK la cierra. Tras el reinicio, la consulta puntual por 40 devuelve cero filas, junto con la verificación previa de 30 revertida. Pasaron la prueba focalizada de integración, `RUST_TEST_THREADS=1 tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar tras reinicio un UPDATE que falla por colisión UNIQUE/PK y verificar que no deja una versión parcial; no avanzar a WAL.
+
+
+## 2026-12-05 — UPDATE con colisión PK no cambia filas al reiniciar
+
+Amplié `committed_primary_key_survives_server_restart`: dentro de una transacción, UPDATE intenta cambiar `id = 20` a la PK existente 21 y falla con SQLSTATE `23505`, dejando ReadyForQuery `E`; ROLLBACK cierra el bloque. Tras reiniciar, las consultas wire siguen encontrando ambas PK confirmadas 20 y 21, sin versión parcial del UPDATE. Pasaron la prueba focalizada de integración, `RUST_TEST_THREADS=1 tools/check.sh`, `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: confirmar tras reinicio la atomicidad cuando un UPDATE multirregistro cambia varias filas y una colisiona; no avanzar a WAL.
+
+
+## 2026-12-05 — UPDATE multirregistro con colisión PK conserva el estado al reiniciar
+
+Amplié `committed_primary_key_survives_server_restart`: tras confirmar 20 y 21, intenta asignar 31 a ambas filas mientras ya existe la PK 31. El UPDATE falla con SQLSTATE `23505` y ReadyForQuery `E`; tras ROLLBACK y reinicio, siguen presentes 20, 21 y 31, mientras las filas revertidas 2, 30 y 40 siguen ausentes. Pasaron el test focalizado y `RUST_TEST_THREADS=1 tools/check.sh` (200 servidor, 422 SQL, 19 storage, HTTP/ILP, CLI y tipos; Clippy incluido), más formato y `git diff --check`. Próxima unidad: confirmar tras reinicio la atomicidad de un DELETE multirregistro fallido; no avanzar a WAL.
+
+
+## 2026-12-05 — DELETE multirregistro rechazado conserva filas al reiniciar
+
+Amplié `committed_primary_key_survives_server_restart` con dos padres (50, 51) y una hija que referencia 51 mediante FK `ON DELETE RESTRICT`. Un DELETE por ambos IDs falla por la referencia y deja ReadyForQuery `E`; tras ROLLBACK y reinicio, siguen presentes ambos padres y la hija. Pasaron el test focalizado y `RUST_TEST_THREADS=1 tools/check.sh` (200 servidor, 422 SQL, 19 storage, HTTP/ILP, CLI y tipos; Clippy incluido), más formato y `git diff --check`. Próxima unidad: confirmar tras reinicio la persistencia de un DELETE multirregistro confirmado; no avanzar a WAL.
+
+
+## 2026-12-05 — DELETE multirregistro confirmado persiste al reiniciar
+
+Amplié `committed_primary_key_survives_server_restart` con las PK 60 y 61: un DELETE dentro de BEGIN afecta exactamente dos filas, COMMIT finaliza la transacción y una nueva sesión tras reiniciar no encuentra ninguna. Pasaron el test focalizado, `RUST_TEST_THREADS=1 tools/check.sh` (200 servidor, 422 SQL, 19 storage, HTTP/ILP, CLI y tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: confirmar tras reinicio la persistencia de DELETE confirmado junto con otros cambios en una misma transacción; no avanzar a WAL.
+
+
+## 2026-12-05 — DELETE y otras escrituras co-confirmadas persisten tras reinicio
+
+Reorganicé `committed_primary_key_survives_server_restart` para que la misma transacción explícita actualice 2→20, inserte 21 y borre las PK 60 y 61; los tags `UPDATE 1`, `INSERT 0 1` y `DELETE 2` se observan antes del COMMIT. Tras reiniciar, las PK 20 y 21 siguen presentes y ambas borradas siguen ausentes. Pasaron el test focalizado, `RUST_TEST_THREADS=1 tools/check.sh` (200 servidor, 422 SQL, 19 storage, HTTP/ILP, CLI y tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: confirmar tras reinicio un UPDATE y un DELETE multirregistro confirmados juntos; no avanzar a WAL.
+
+
+## 2026-12-06 — UPDATE y DELETE multirregistro co-confirmados persisten
+
+Amplié `committed_primary_key_survives_server_restart`: además del UPDATE 2→20 y el INSERT 21, la transacción asigna `value = 7` a las PK 20 y 31 (`UPDATE 2`) y borra las PK 60 y 61 (`DELETE 2`) antes del mismo COMMIT. Tras reiniciar, la consulta ordenada devuelve 20 y 31 con `value = 7`, y la consulta IN de 60/61 no encuentra filas. Pasaron el test focalizado y `RUST_TEST_THREADS=1 tools/check.sh` (200 servidor, 422 SQL, 19 storage, HTTP/ILP, CLI y tipos; Clippy incluido), junto con `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: confirmar tras reinicio la atomicidad cuando un DELETE multirregistro falla después de una escritura previa en la misma transacción; no avanzar a WAL.
+
+
+## 2026-12-06 — DELETE multirregistro fallido revierte una escritura previa
+
+Amplié `committed_primary_key_survives_server_restart`: una transacción asigna `value = 9` a la PK 20 (`UPDATE 1`) y después intenta borrar los padres 50 y 51; la FK restrictiva de 51 rechaza el DELETE y ReadyForQuery queda en `E`. Tras ROLLBACK, detener y reiniciar el servidor, 20 conserva el value=7 confirmado previamente, value=9 no aparece, y se conservan ambos padres y la hija. Pasaron el test focalizado y `RUST_TEST_THREADS=1 tools/check.sh` (200 servidor, 422 SQL, 19 storage, HTTP/ILP, CLI y tipos; Clippy incluido), junto con formato y `git diff --check`. Próxima unidad: comprobar recuperación tras detener abruptamente el proceso mientras la transacción está fallida, sin enviar ROLLBACK; no avanzar a WAL.
+
+
+## 2026-12-06 — reinicio abrupto descarta la escritura de una transacción fallida
+
+En `committed_primary_key_survives_server_restart`, tras `UPDATE 1` de value 7→9 para la PK 20, el DELETE de padres 50 y 51 falla por la FK y deja ReadyForQuery `E`. Detengo el proceso servidor con la transacción aún abierta, sin enviar ROLLBACK, y lo reinicio sobre el mismo directorio. La PK 20 vuelve con value=7, value=9 no aparece y las filas padre 50/51 y la hija permanecen. Pasaron el test focalizado, `RUST_TEST_THREADS=1 tools/check.sh` (200 servidor, 422 SQL, 19 storage, HTTP/ILP, CLI y tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: confirmar que una transacción abierta sin error también descarta sus escrituras al matar abruptamente el servidor; no avanzar a WAL.
+
+
+## 2026-12-06 — reinicio abrupto descarta escrituras de transacciones abiertas
+
+Amplié `committed_primary_key_survives_server_restart` para mantener dos sesiones abiertas al matar el servidor: la primera, fallida tras UPDATE 20→value=9 y DELETE rechazado por FK; la segunda conserva un UPDATE 31→value=8 sin error ni COMMIT. Tras reiniciar el proceso, value=9 y value=8 no aparecen; 20 y 31 siguen con value=7 y sobreviven las filas padre/hija confirmadas. No se envió ROLLBACK ni COMMIT a ninguna sesión. Pasaron el test focalizado, `RUST_TEST_THREADS=1 tools/check.sh` (200 servidor, 422 SQL, 19 storage, HTTP/ILP, CLI y tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: confirmar tras reinicio el descarte de una inserción y un borrado sin error dejados abiertos en la misma transacción; no avanzar a WAL.
+
+
+## 2026-12-06 — reinicio abrupto descarta INSERT y DELETE abiertos
+
+Extendí la segunda transacción abierta de `committed_primary_key_survives_server_restart`: además de `UPDATE 1` a value=8, inserta la PK 80 (`INSERT 0 1`) y borra la PK 21 (`DELETE 1`), todo sin error ni COMMIT. Al matar el proceso, la primera sesión también sigue en estado fallido. Tras reiniciar, 80 no aparece, 21 sigue presente, value=8 no aparece y las filas confirmadas permanecen. Pasaron el test focalizado, `RUST_TEST_THREADS=1 tools/check.sh` (200 servidor, 422 SQL, 19 storage, HTTP/ILP, CLI y tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: confirmar que una tabla creada dentro de una transacción abierta tampoco aparece después de detener abruptamente el servidor; no avanzar a WAL.
+
+
+## 2026-12-06 — CREATE TABLE sin confirmar no sobrevive al reinicio abrupto
+
+En la sesión normal aún abierta de `committed_primary_key_survives_server_restart`, creo `restart_uncommitted` e inserto la PK 1 sin COMMIT. Al detener abruptamente el servidor y reiniciarlo sobre el mismo directorio, `SELECT id FROM restart_uncommitted` devuelve ErrorResponse y ReadyForQuery `I`: la tabla transaccional no quedó publicada. La misma prueba verifica el descarte de UPDATE/INSERT/DELETE abiertos y preserva los datos confirmados. Pasaron el test focalizado y `RUST_TEST_THREADS=1 tools/check.sh` (200 servidor, 422 SQL, 19 storage, HTTP/ILP, CLI y tipos; Clippy incluido), junto con `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: confirmar que un DROP TABLE sin confirmar tampoco elimina la tabla después del reinicio abrupto; no avanzar a WAL.
+
+
+## 2026-12-06 — DROP TABLE sin confirmar conserva la tabla al reiniciar
+
+En la sesión normal de `committed_primary_key_survives_server_restart`, ejecuto `DROP TABLE restart_drop_target` después de abrir la transacción con otros cambios sin confirmar. Detengo abruptamente el servidor sin COMMIT/ROLLBACK. Tras reiniciar, la consulta wire encuentra la fila confirmada 90 en esa tabla, así que el DROP no fue publicado; también pasa la verificación de CREATE TABLE no confirmado ausente y la recuperación de INSERT/DELETE/UPDATE. Pasaron el test focalizado, `RUST_TEST_THREADS=1 tools/check.sh` (200 servidor, 422 SQL, 19 storage, HTTP/ILP, CLI y tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: confirmar que un ALTER TABLE sin confirmar tampoco cambia el esquema visible después del reinicio abrupto; no avanzar a WAL.
+
+
+## 2026-12-06 — ALTER TABLE sin confirmar conserva el esquema al reiniciar
+
+Amplié `committed_primary_key_survives_server_restart`: dentro de la transacción normal que queda abierta ejecuto `ALTER TABLE restart_alter_target ADD COLUMN extra bigint`, luego detengo abruptamente el servidor sin COMMIT/ROLLBACK. Tras reiniciar, la tabla conserva su fila confirmada 91 y una consulta a `extra` devuelve error, por lo que la columna no se publicó. Pasaron el test focalizado y `RUST_TEST_THREADS=1 tools/check.sh` (200 pruebas de servidor, 2 HTTP/ILP, 2 CLI/fixture, 422 SQL, 19 storage y 3 tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar la recuperación de un `ALTER TABLE ... DROP COLUMN` sin confirmar; no avanzar a WAL.
+
+
+## 2026-12-06 — DROP COLUMN transaccional y recuperación tras reinicio
+
+La prueba wire reveló que `ALTER TABLE ... DROP COLUMN` todavía no estaba implementado (el dispatcher solo aceptaba `DROP CONSTRAINT`). Añadí la operación mediante reescritura staged de la tabla y del catálogo de esquema, preservando las filas y sus columnas restantes; se rechaza eliminar la única columna, columnas con NOT NULL/PK/UNIQUE/FK o columnas referenciadas por claves foráneas, y se admite `IF EXISTS`. `crud::tests::alter_drop_column_rewrites_rows_and_obeys_transaction_rollback` verifica rollback, datos, catálogo y errores. `committed_primary_key_survives_server_restart` borra una columna dentro de una transacción abierta, mata el servidor y comprueba tras el reinicio que el valor confirmado 910 sigue visible; también prueba el ADD COLUMN no confirmado. Pasaron el test focalizado, `RUST_TEST_THREADS=1 tools/check.sh` (201 servidor, 2 HTTP/ILP, 2 CLI/fixture, 422 SQL, 19 storage, 3 tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. No pude obtener evidencia viva del oráculo: el binario de referencia arranca pero el proceso termina al cerrar la invocación del comando, por lo que la compatibilidad upstream de `DROP COLUMN` queda sin afirmar. Próxima unidad: comprobar que `DROP COLUMN` conserva atómicamente las claves y restricciones de las columnas restantes tras COMMIT y reapertura; no avanzar a WAL.
+
+
+## 2026-12-06 — DROP COLUMN confirmado conserva la clave primaria tras reiniciar
+
+Amplié `committed_primary_key_survives_server_restart` con una tabla que conserva dos filas y una PK: `ALTER TABLE ... DROP COLUMN removable` se ejecuta en BEGIN/COMMIT; después de detener y reiniciar el servidor, se comprueba que la columna eliminada ya no existe, ambas filas y la columna PK permanecen, y una inserción con PK duplicada falla con SQLSTATE `23505`. Pasaron la regresión focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (201 servidor, 2 HTTP/ILP, 2 CLI/fixture, 422 SQL, 19 storage, 3 tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. El primer `tools/check.sh` sin serializar tuvo 8 fallos de timeout/interleaving en pruebas concurrentes; la repetición serial pasó completa. Al probar también una UNIQUE secundaria en la columna conservada, COMMIT falló con `native defaults table references a missing column`; no afirmo esa ruta como correcta. Próxima unidad: corregir y probar la actualización del catálogo de defaults/constraints al confirmar DROP COLUMN con una UNIQUE secundaria restante, y volver a verificar tras reinicio; no avanzar a WAL.
+
+
+## 2026-12-06 — DROP COLUMN conserva la UNIQUE secundaria tras COMMIT y reinicio
+
+La regresión con UNIQUE aisló un desfase al construir `metadata`: se eliminaba la opción de la columna retirada, pero se emparejaba el vector compacto con la lista original, asignando la constraint al nombre de columna equivocado. Ahora se filtra la columna retirada antes de emparejar opciones. `committed_primary_key_survives_server_restart` confirma DROP COLUMN dentro de BEGIN/COMMIT, reinicia el proceso y verifica que la columna retirada ya no existe, ambas filas permanecen y las PK y UNIQUE restantes siguen rechazando duplicados con `23505`. Pasaron la regresión focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (201 servidor, 2 HTTP/ILP, 2 CLI/fixture, 422 SQL, 19 storage y 3 tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad transaccional: comprobar ALTER TABLE DROP COLUMN con una FK restante/referida después de COMMIT y reapertura; no avanzar a WAL.
+
+
+## 2026-12-06 — DROP COLUMN conserva la FK después de COMMIT y reinicio
+
+Amplié `committed_primary_key_survives_server_restart`: una tabla hija conserva su FK `parent_id` mientras elimina otra columna dentro de BEGIN/COMMIT. Tras reiniciar, consultar la columna eliminada falla, la fila hija previamente confirmada sigue presente y una inserción con referencia huérfana se rechaza con SQLSTATE `23503`. Pasaron la regresión focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (201 servidor, 2 HTTP/ILP, 2 CLI/fixture, 422 SQL, 19 storage y 3 tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar que ROLLBACK de DROP COLUMN con una FK restante conserva tanto el esquema como la validación FK, y que puede confirmarse una escritura válida después; no avanzar a WAL.
+
+
+## 2026-12-06 — ROLLBACK de DROP COLUMN conserva la FK y permite seguir escribiendo
+
+Amplié `committed_primary_key_survives_server_restart` para que primero ejecute DROP COLUMN sobre la tabla hija y revierta la transacción. La columna y su dato confirmado vuelven a consultarse; una inserción huérfana sigue devolviendo `23503`, mientras que una hija con padre existente se puede insertar y borrar correctamente después del rollback. La prueba continúa cubriendo DROP COLUMN confirmado, reapertura y FK preservada. Pasaron la regresión focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (201 servidor, 2 HTTP/ILP, 2 CLI/fixture, 422 SQL, 19 storage y 3 tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: probar rollback de una transacción que combina DROP COLUMN con DML previo y posterior, verificando atomicidad tras reapertura; no avanzar a WAL.
+
+
+## 2026-12-06 — rollback de DROP COLUMN descarta DML previo y posterior
+
+Extendí la misma regresión wire con `INSERT` de una fila hija antes de DROP COLUMN, otro INSERT usando el esquema reducido después de DROP COLUMN y ROLLBACK. Tras el rollback, la columna y su valor original siguen visibles; los dos IDs insertados no existen ni antes ni después del reinicio posterior. Se conserva la comprobación de FK huérfana `23503` y de escritura válida después del rollback. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (201 servidor, 2 HTTP/ILP, 2 CLI/fixture, 422 SQL, 19 storage y 3 tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: verificar que DDL y DML co-confirmados en un solo COMMIT sobreviven juntos al reinicio; no avanzar a WAL.
+
+
+## 2026-12-06 — DDL y DML co-confirmados sobreviven juntos al reinicio
+
+En `committed_primary_key_survives_server_restart`, actualizo una fila antes de `ALTER TABLE ... DROP COLUMN` e inserto otra después, todo en la misma transacción. Tras COMMIT y reinicio, aparecen la actualización y la nueva fila, no la columna retirada; las PK y UNIQUE conservadas siguen rechazando duplicados con `23505`. Pasaron la prueba focalizada, `RUST_TEST_THREADS=1 tools/check.sh` (201 servidor, 2 HTTP/ILP, 2 CLI/fixture, 422 SQL, 19 storage y 3 tipos; Clippy incluido), `cargo fmt --all -- --check` y `git diff --check`. Próxima unidad: comprobar que un error DML posterior al DDL aborta la transacción completa y no deja ni el cambio de esquema ni DML parcial tras rollback y reinicio; no avanzar a WAL.
+
+
+## 2026-12-07 — fallo DML posterior a DROP COLUMN revierte la transacción tras reinicio
+
+Aislé el caso en `restart_failed_ddl`, para que una transacción posterior no vuelva a modificar el mismo esquema: cambia `parent_id`, elimina `removable` y luego intenta insertar una FK huérfana. El error `23503` deja la transacción abortada; ROLLBACK seguido de reinicio conserva `parent_id = 51` y `removable = 888`, y la fila fallida no existe. La suite serial `RUST_TEST_THREADS=1 tools/check.sh` pasa (201 servidor, 2 HTTP/ILP, 2 CLI/fixture y 422 SQL, además de storage/types y Clippy; el test de reinicio incluido pasa). La ejecución inicial paralela tuvo fallos de interleaving/sockets y no se toma como resultado válido. Próxima unidad: probar el mismo rollback tras fallo DML posterior a `ALTER TABLE ... ADD COLUMN`, con DML previo y ausencia de publicación de columna y filas después del reinicio; no avanzar a WAL.
+
+## 2026-12-09 — issues #1–#8 de GitHub
+
+Se atendieron los issues abiertos del repositorio:
+
+- #8: `boolean = 'false'` coacciona texto a BOOLEAN (`true/t/1`, `false/f/0`) en `cmp_bool`, incluidos parámetros de Bind.
+- #1/#2: `HAVING` se parsea y evalúa sobre los grupos; acepta agregados (`count(*) > 1`), alias de `SELECT` (`HAVING c > 1`), claves agrupadas, `AND`/`OR`/`NOT` y literales. Ya no se confunde con `GROUP BY`.
+- #4: `JOIN ... ON` acepta condiciones adicionales `AND a.x = b.x`; el ejecutor las resuelve contra ambos lados y conserva la semántica de `LEFT/RIGHT/FULL JOIN`. `OR` en `ON` devuelve un error explícito.
+- #6: `CREATE TABLE` acepta `LONG` (BIGINT), `SYMBOL` (texto) y da mensajes accionables para `LONG256`/`BYTEA`; el error genérico lista los tipos aceptados.
+- #3: `FROM (SELECT ...) alias` se detecta, materializa en memoria y se ejecuta el SELECT externo, incluidas referencias `alias.col`, `WHERE`, `ORDER BY` y `LIMIT`.
+- #7: `TIMESTAMP(col)` se acepta y se persiste en `_meta` con un registro de partición vacío; `PARTITION BY NONE` queda admitido; `PARTITION BY DAY/MONTH/YEAR/HOUR` y CTAS dan errores explícitos de no implementado.
+- #5: para `IN (SELECT ...)` numérico sobre PGWire se devuelve un mensaje accionable ("subqueries are not supported...") en lugar de filtrar el tipo interno `CURSOR`. La ejecución real de subconsultas numéricas sigue pendiente para no romper las capturas diferenciales del oráculo.
+
+Regresiones nuevas en `qdb-server`: `boolean_column_compares_against_text_literal`, `having_filters_aggregates_and_select_aliases`, `join_on_accepts_multiple_equality_conditions`, `create_table_accepts_questdb_type_names`, `derived_table_is_queryable_through_its_alias`, `create_table_accepts_designated_timestamp_and_reports_missing_clauses`, `numeric_in_subquery_reports_an_actionable_error`.
+
+Verificación: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `qdb-sql` 422 tests, `qdb-storage` 19 tests y `qdb-server` 208 tests en serial. `tools/check.sh` pasa ahora con `RUST_TEST_THREADS=1` por defecto: las pruebas de locks concurrentes comparten `TABLE_LOCK` global y aserciones de tiempo real, por lo que el interleaving paralelo no es determinista (los fallos cambiaban de test entre ejecuciones).
+
+Limitaciones que siguen abiertas: ejecutar de verdad `IN (SELECT ...)` numérico; `PARTITION BY DAY/MONTH/YEAR/HOUR` y CTAS; `OR` en `ON`; `JOIN` sobre tablas derivadas; `ALTER` sobre tablas con timestamp designado (la reescritura de esquema aún exige `timestamp_index = -1`).
+
+Próxima unidad: implementar `IN (SELECT ...)` numérico preservando las capturas del oráculo o, alternativamente, ampliar el mensaje explícito a todas las rutas; no avanzar a WAL.
+
+## 2026-12-09 — ejecución real de `IN (SELECT ...)` numérico sobre PGWire
+
+`qdb_sql::execute_numeric_in_subqueries` ejecuta la subconsulta interna y sustituye el cursor por una lista literal `IN (v1, v2, ...)` antes de evaluar el `WHERE` o la proyección. Reutiliza la misma detección de operando izquierdo y el mismo manejo de lista vacía (`false` para `IN`, `true` para `NOT IN`), `NULL` como miembro y `NOT IN` que el camino SYMBOL. La expansión cubre operandos `BYTE`, `SHORT`, `INT`, `LONG`, `FLOAT` y `DOUBLE`, tanto columnas directas como expresiones escalares numéricas, y miembros numéricos con `NULL`.
+
+El motor de fixtures (`execute`) conserva intacta la semántica y los mensajes capturados de QuestDB 10.1.0, de modo que las capturas diferenciales (`where_in_subquery_rejected_outer_types_oracle.jsonl`, `where_in_subquery_remaining_outer_types_oracle.jsonl`, `where_in_cursor_*`) siguen cotejando. La ruta PGWire (`crud::execute_select`) opta por la nueva función; un cursor no numérico o no textual sigue devolviendo el mensaje accionable con el detalle del motor. El endpoint HTTP `/exec` y el binario `qdb query` mantienen el modo oráculo para las pruebas diferenciales.
+
+Regresión: `crud::tests::numeric_in_subquery_executes_with_literal_expansion` cubre `IN`, `NOT IN`, miembros `DOUBLE`, cursor numérico vacío y su negación. Verificación: `qdb-sql` 422 tests, la prueba focalizada de `qdb-server`, `cargo fmt --all -- --check` y Clippy sin avisos.
+
+Próxima unidad: `PARTITION BY DAY/MONTH/YEAR/HOUR` y CTAS en el escritor nativo; no avanzar a WAL.
+
+## 2026-12-09 — issues #9–#18 de GitHub
+
+Se atendieron los issues 9 a 18:
+
+- #9: `SELECT` sin `FROM` evalúa literales (`SELECT 1`, `SELECT 'x'`), booleanos, `NULL`, alias `AS` y funciones escalares (`SELECT version()`), usadas por clientes PostgreSQL como sonda de conexión.
+- #10: `SELECT DISTINCT` deduplica las filas y `count(DISTINCT x)` se traduce a `count_distinct(x)`.
+- #11: una lista de `SELECT` puede combinar varios agregados (`min`, `max`, `sum`, `avg`, `count`, ...). Sigue rechazándose mezclar agregados con columnas sin `GROUP BY`.
+- #12: se acepta `OFFSET n` sin `LIMIT`, `LIMIT n OFFSET m` y `ORDER BY <posición>`.
+- #13: `UNION` deduplica y `UNION ALL` concatena dos resultados con el mismo número de columnas.
+- #14: `EXISTS (subconsulta)` no correlacionado se evalúa una vez; el correlacionado por una igualdad se reescribe a `IN (SELECT ...)`.
+- #15: `UPDATE ... SET col = <expresión>` evalúa columnas, literales, aritmética, unario `-`, y funciones `upper`, `lower`, `trim`, `length`, `abs`, `round`, `coalesce` contra la fila anterior.
+- #16: `INSERT ... SELECT` materializa el `SELECT` y lo inserta por la ruta VALUES; `ON CONFLICT DO NOTHING` omite filas que chocan con PK/UNIQUE no diferidas.
+- #17: `CREATE [UNIQUE] INDEX` es un no-op; `TRUNCATE` y `ALTER TABLE RENAME COLUMN/TO` reconstruyen y publican la tabla nativa.
+- #18: `expr = ANY(ARRAY[...])` se reescribe a `expr IN (...)` antes de parsear.
+
+Regresiones nuevas en `qdb-server`: `select_without_from_projects_literals_and_version`, `distinct_deduplicates_rows_and_count_distinct_counts`, `multiple_aggregates_in_one_select_list`, `offset_without_limit_and_positional_order_by`, `any_array_is_rewritten_to_in_list`, `update_set_evaluates_expressions_against_the_old_row`, `create_index_truncate_and_rename_are_supported`, `exists_subquery_filters_non_correlated_and_correlated`, `union_and_union_all_combine_result_sets` e `insert_select_and_on_conflict_do_nothing`.
+
+Verificación: `tools/check.sh` (fmt, Clippy con `-D warnings`, `qdb-sql` 422 pruebas, `qdb-server` serial, `qdb-storage` 19, `qdb-types` 3) termina con exit 0. La prueba de captura `min_max_matches_captured_exec` se actualizó porque QuestDB 10.1.0 rechaza varios agregados y el port ahora los ejecuta a propósito (issue #11). El resto de capturas diferenciales no cambió.
+
+Limitaciones nuevas: `DISTINCT` deduplica después de `ORDER BY`/`LIMIT`; `UNION` solo cubre la forma binaria de nivel superior; `EXISTS` solo reconoce una igualdad de correlación; `= ANY` no admite parámetros; `ON CONFLICT` solo `DO NOTHING`; `TRUNCATE`/`RENAME` heredan la restricción de reescritura a `PARTITION BY NONE`, sin WAL ni timestamp designado; `CREATE INDEX` no crea índices reales.
+
+Próxima unidad: `PARTITION BY DAY/MONTH/YEAR/HOUR` y CTAS en el escritor nativo; no avanzar a WAL.
+
+## 2026-12-09 — LONG256 y BYTEA en CREATE TABLE y escritor nativo
+
+Se completó el alcance pendiente del issue #6:
+
+- `LONG256` se representa como `Scalar::Long256([i64; 4])`, ocupa 32 bytes fijos en `.d` y usa el sentinel nativo de QuestDB: cuatro `LONG_NULL` (`i64::MIN`) para NULL. El lector lo decodifica y el escritor lo serializa en little-endian.
+- El formato textual sigue `Numbers.appendLong256`: `0x` con la palabra alta sin relleno y las bajas a 16 dígitos; el valor nulo se muestra vacío. `parse_long256` acepta `0x`/`0X` hexadecimal de hasta 64 dígitos.
+- `BYTEA` se acepta como alias de `STRING`, que es exactamente lo que hace `ColumnType.nameTypeMap` en QuestDB 10.1.0; no se introduce un tipo binario nuevo.
+- `CREATE TABLE` mapea `long256` a `TAG_LONG256` y `bytea` a `TAG_STRING`; `INSERT` acepta literales hexadecimales sin comillas (`0x...`) y textos entrecomillados que se coaccionan a LONG256. `_meta`, la validación del escritor y la lectura de columnas incluyen el nuevo tag.
+- `postgres_data_type` informa `long256` para el tag 13.
+
+Regresiones: `crud::tests::create_table_accepts_questdb_type_names` (CREATE/INSERT/SELECT de `long256` y `bytea`), `create::tests::creates_and_appends_long256_columns` (dos filas, valor y NULL, bytes en disco) y `tests::long256_formats_and_parses_like_questdb` (formato y parseo).
+
+Verificación: `tools/check.sh` completo con exit 0 (fmt, Clippy `-D warnings`, `qdb-sql` 422, `qdb-server` serial, `qdb-storage` 20 y `qdb-types` 4).
+
+Próxima unidad: `PARTITION BY DAY/MONTH/YEAR/HOUR` y CTAS en el escritor nativo; no avanzar a WAL.
+
+## 2026-12-09 — `PARTITION BY HOUR/DAY/MONTH/YEAR` (issue #7)
+
+Se completó la parte de particionado del issue #7 y se verificó contra el oráculo:
+
+- `qdb-types` define `PARTITION_BY_MONTH/YEAR/HOUR` y `partition_start`/`partition_dir_name`, que replican `PartitionBy` de QuestDB: `YYYY`, `YYYY-MM`, `YYYY-MM-DD` y `YYYY-MM-DDTHH` en UTC, con aritmética euclídea para fechas previas a 1970.
+- `_meta` acepta los cuatro esquemas y el lector los interpreta sumando las filas de cada partición. Se comprobó con tablas creadas por el binario QuestDB 10.1.0 (`oref_day`, `oref_month`, `oref_year`, `oref_hour`) y filas repartidas entre límites: las cuatro consultas devuelven las filas y timestamps esperados.
+- `CREATE TABLE ... TIMESTAMP(ts) PARTITION BY <unidad>` ya se acepta. Una tabla particionada nace sin directorios ni registros de partición, como en el oráculo. `PARTITION BY` sin timestamp designado se rechaza con el mensaje del oráculo ("partitioning is possible only on tables with designated timestamps").
+- El escritor nativo crea el directorio de la partición destino con sus columnas vacías y enruta cada append. Al cruzar un límite cierra la partición anterior (`stored_row_count`) y abre la siguiente; publica el nuevo `_txn` A/B en un fichero temporal sincronizado y lo renombra, de modo que un fallo antes del rename conserva la transacción anterior (el intent de append sigue bloqueando escrituras).
+- `INSERT` multirregistro en tablas con timestamp designado ahora hace appends ordenados en lugar de reescribir la tabla.
+- Limitaciones deliberadas: sin O3 (una fila con timestamp menor que el máximo se rechaza), sin `PARTITION BY WEEK`, sin CTAS. El error de CTAS sigue siendo explícito.
+
+Regresiones: `create::tests::creates_and_appends_day_partitioned_timestamps` (tabla DAY vacía, tres filas repartidas en dos días, recuentos `fixed`/`transient`, directorios en disco y rechazo de una fila fuera de orden), `tests::partition_dirs_match_questdb_boundaries` y la ampliación de `crud::tests::create_table_accepts_designated_timestamp_and_reports_missing_clauses` (DDL + INSERT + SELECT de una tabla DAY y rechazo de particionar sin timestamp).
+
+Verificación: `tools/check.sh` con exit 0 (fmt, Clippy `-D warnings`, `qdb-sql` 422, `qdb-server` serial, `qdb-storage` 21 y `qdb-types` 5).
+
+Próxima unidad: CTAS o `PARTITION BY WEEK`; no avanzar a WAL.
+
+## 2026-12-09 — Cierre de issues #19, #20 y #21
+
+- #19: HAVING ahora se evalúa en SELECT sin agregados (ruta `execute_group_key_items`) y acepta columnas agrupadas cualificadas (`t."user_id"`) mediante normalización de nombres.
+- #20: subconsultas correlacionadas se rechazan con `correlated subqueries are not supported` cuando la reescritura no puede ejecutarlas; las correlaciones numéricas existentes siguen funcionando.
+- #21: `SELECT 1` aceptado en tablas derivadas; `t.*` aceptado en listas de selección de subconsultas; error de `GROUP BY` con `*` clarificado.
+
+Comprobaciones: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo test -p qdb-sql` (422 ok), `cargo test -p qdb-storage` (21 ok), `cargo test -p qdb-types` (5 ok), `cargo test -p qdb-server --bin qdb` (218 ok tras reejecución individual de los 4 casos inicialmente rojos por paralelismo).
+
+## 2026-12-09 — Cierre de issue #22
+
+- #22: `SELECT DISTINCT ON (...)` se rechaza explícitamente con `unsupported: DISTINCT ON` en lugar de `unknown column distinct`; `SELECT DISTINCT` ordinario sigue funcionando.
+
+Comprobaciones: `cargo build -p qdb-server` OK y repro PGWire devuelve el error esperado.
+
+## 2026-12-09 — Soporte real de `DISTINCT ON`
+
+- `SELECT DISTINCT ON (expr [, ...])` ahora se ejecuta: reescribe a `SELECT exprs, ...`, deduplica por las claves y proyecta el resultado original.
+- Claves cualificadas (`tabla.columna`) se normalizan a su columna.
+- Probado con uno y varios predicados, con y sin `ORDER BY`.
+
+Comprobaciones: build OK y repro PGWire (casos 1-3 y multi-clave) OK.
+
+## 2026-12-10 — IN/EXISTS correlacionado por fila
+
+- Las subconsultas `IN`/`NOT IN`/`EXISTS` correlacionadas ya no se rechazan con `correlated subqueries are not supported`: se evalúan por fila externa (`Filter::InSubquery`/`Filter::ExistsSubquery` en el parser) sustituyendo `tabla.columna`/`alias.columna` por el literal SQL de la fila (`scalar_sql_literal`), con contexto de ejecución por hilo (`ExecContext` + pila `CORRELATED_ROWS`) para `data_dir`, modo numérico y alias.
+- `expand_symbol_cursor` difiere la expansión cuando la subconsulta tiene referencias no pertenecientes a su propio `FROM` y no hay fila externa activa; al evaluar por fila, la expansión/sustitución se aplica con esa fila. `rewrite_exists` solo reescribe a `IN` cuando la proyección es la columna correlacionada (`exists_rewrite_applies`); el resto queda para la evaluación por fila.
+- `Query` conserva `table_alias` para resolver `alias.columna` externo; la pertenencia se compara con `compare_columns` (`correlated_value_matches`).
+
+Comprobaciones: `correlated_in_and_exists_text_execute_and_numeric_in_correlated_substitutes_outer_row`, `exists_subquery_filters_non_correlated_and_correlated` y `numeric_in_subquery_executes_with_literal_expansion` en verde; `tools/check.sh` con exit 0 (`qdb-sql` 422, `qdb-storage` 21, `qdb-types` 5).
+
+## 2026-12-10 — rollback tras DML fallido posterior a `ADD COLUMN`
+
+Amplié `committed_primary_key_survives_server_restart` con una tabla aislada `restart_failed_add`: dentro de BEGIN se cambia una FK, se añade `extra`, y un INSERT con FK huérfana falla con `23503`. Tras ROLLBACK y reinicio, `extra` no existe, el valor original de FK sigue siendo 51 y la fila fallida no aparece. Pasó la regresión focalizada y la suite serial completa del siguiente cambio (219 pruebas servidor, 2 HTTP/ILP, 2 CLI/fixture, 422 SQL, 22 storage y 5 types; Clippy incluido).
+
+
+## 2026-12-10 — particiones semanales ISO
+
+`qdb-types` implementa `PARTITION_BY_WEEK = 5`, inicio de partición en lunes UTC y directorios `YYYY-Www`, incluyendo el cambio de año ISO (2020-W53 → 2021-W01). `_meta`, lector, creador, parser SQL y escritor admiten WEEK; el test storage escribe y reabre tres filas en dos particiones, y la regresión CRUD verifica DDL, INSERT y SELECT. QuestDB 10.1.0 contiene el enum WEEK y `IsoWeekPartitionFormat`; el intento vivo no fue verificable porque `tools/run_reference.sh` terminó el proceso al cerrar la invocación y `/exec` rechazó la conexión. No afirmo apertura cruzada con una tabla WEEK del oráculo.
+
+Pasaron `cargo test -p qdb-types partition_dirs_match_questdb_boundaries`, `cargo test -p qdb-storage creates_and_appends_iso_week_partitions_across_year_boundary`, `cargo test -p qdb-server --bin qdb crud::tests::create_table_accepts_designated_timestamp_and_reports_missing_clauses -- --exact`, `RUST_TEST_THREADS=1 tools/check.sh` (219 servidor, 2 HTTP/ILP, 2 CLI/fixture, 422 SQL, 22 storage, 5 types y Clippy), `cargo fmt --all -- --check` y `git diff --check`. Tras la suite completa, se añadió la coincidencia del clamp pre-epoch de QuestDB para WEEK; volvió a pasar la prueba de límites de `qdb-types`, junto con formato y diff.
+
+Siguiente unidad: CTAS en el escritor nativo; no avanzar a WAL.
+
+## Issue #23 — alias repetido en `IN` correlacionado
+
+La consulta del informe fallaba porque la sustitución de referencias externas también reemplazaba `t.id` del SELECT interno cuando las dos consultas declaraban el alias `t`. La sustitución conserva ahora los calificadores del FROM interno y sigue resolviendo `v_articles.user_id` contra la fila externa. La regresión reproduce la consulta del informe y verifica también `NOT IN` con `AS t` y `EXISTS` a través de PostgreSQL Wire. Pasaron `cargo test -p qdb-server --bin qdb correlated_` y `cargo test -p qdb-server --test server_restart correlated_in_with_reused_alias_over_postgres_wire`. La evidencia corresponde al port y sus cursores numéricos por PGWire.
+
+Pasó también `RUST_TEST_THREADS=1 tools/check.sh` con 220 pruebas del servidor, dos de integración en `server_restart.rs` y 422 de SQL, además de las pruebas de almacenamiento, tipos, CLI y HTTP/ILP.
+
+Siguiente unidad del transaccional: CTAS en el escritor nativo.

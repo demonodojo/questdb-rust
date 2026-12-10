@@ -1,0 +1,7 @@
+{"query":"SELECT CAST(16777216 AS FLOAT) NOT IN (16777217)","columns":[{"name":"not(16777216::FLOAT in 16777217)","type":"BOOLEAN"}],"timestamp":-1,"dataset":[[true]],"count":1}
+{"query":"SELECT CAST(16777218 AS FLOAT) NOT IN (16777217)","columns":[{"name":"not(16777218::FLOAT in 16777217)","type":"BOOLEAN"}],"timestamp":-1,"dataset":[[true]],"count":1}
+{"query":"SELECT CAST(9007199254740992 AS DOUBLE) NOT IN (9007199254740993)","columns":[{"name":"not(9007199254740992::DOUBLE in 9007199254740993)","type":"BOOLEAN"}],"timestamp":-1,"dataset":[[false]],"count":1}
+{"query":"SELECT CAST(9007199254740994 AS DOUBLE) NOT IN (9007199254740993)","columns":[{"name":"not(9007199254740994::DOUBLE in 9007199254740993)","type":"BOOLEAN"}],"timestamp":-1,"dataset":[[true]],"count":1}
+{"query":"SELECT CAST(0 AS FLOAT) NOT IN (1e-50)","columns":[{"name":"not(0::FLOAT in 1e-50)","type":"BOOLEAN"}],"timestamp":-1,"dataset":[[false]],"count":1}
+{"query":"SELECT CAST(0 AS FLOAT) NOT IN (1e100)","columns":[{"name":"not(0::FLOAT in 1e100)","type":"BOOLEAN"}],"timestamp":-1,"dataset":[[true]],"count":1}
+{"query":"SELECT CAST(0 AS DOUBLE) NOT IN (9223372036854775807)","columns":[{"name":"not(0::DOUBLE in 9223372036854775807)","type":"BOOLEAN"}],"timestamp":-1,"dataset":[[true]],"count":1}

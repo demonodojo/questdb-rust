@@ -1,13 +1,16 @@
 //! Initial PostgreSQL DDL/INSERT path over QuestDB-native table files.
 
-use qdb_sql::{execute as execute_sql, parse_query, CmpOp, ConcatArg, Filter, QueryResult};
+use qdb_sql::{
+    execute as execute_sql, execute_numeric_in_subqueries, parse_query, CmpOp, ConcatArg, Filter,
+    QueryResult,
+};
 use qdb_storage::{
-    append_fixed_row, create_table, drop_table, open_table, replace_table_rows,
-    replace_table_schema, ColumnDefinition, ColumnMeta, Table,
+    append_fixed_row, create_table, create_table_with_layout, drop_table, open_table,
+    replace_table_rows, replace_table_schema, ColumnDefinition, ColumnMeta, Table,
 };
 use qdb_types::{
-    Error, Scalar, TAG_BYTE, TAG_CHAR, TAG_DATE, TAG_DOUBLE, TAG_FLOAT, TAG_INT, TAG_LONG,
-    TAG_SHORT, TAG_STRING, TAG_SYMBOL, TAG_TIMESTAMP, TAG_VARCHAR,
+    Error, Scalar, TAG_BOOLEAN, TAG_BYTE, TAG_CHAR, TAG_DATE, TAG_DOUBLE, TAG_FLOAT, TAG_INT,
+    TAG_LONG, TAG_SHORT, TAG_STRING, TAG_SYMBOL, TAG_TIMESTAMP, TAG_VARCHAR,
 };
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -54,6 +57,7 @@ struct RowIdentityVersionCache {
 const MAX_CACHED_TRANSACTION_ROW_IDS: usize = 1_000_000;
 const MAX_CACHED_TRANSACTION_ROW_VERSIONS: usize = 8192;
 const MAX_CACHED_TRANSACTION_ROW_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SERIALIZABLE_POINT_TARGETS: usize = 65_536;
 static ROW_IDENTITY_VERSIONS: LazyLock<Mutex<RowIdentityVersionCache>> = LazyLock::new(|| {
     Mutex::new(RowIdentityVersionCache {
         versions: HashMap::new(),
@@ -394,6 +398,42 @@ fn serializable_row_keys_conflict(
                 });
             }
         }
+        if let CascadeValueKey::PredicateColumnNull(column, is_null) = &read_key[0] {
+            if let [CascadeValueKey::PredicateRow(values)] = write_key.as_slice() {
+                return values
+                    .iter()
+                    .find(|(candidate, _)| candidate == column)
+                    .is_some_and(|(_, value)| {
+                        (matches!(value, CascadeValueKey::Null)) == *is_null
+                    });
+            }
+        }
+        if let CascadeValueKey::PredicateColumnEquality(left, right, tag) = &read_key[0] {
+            if let [CascadeValueKey::PredicateRow(values)] = write_key.as_slice() {
+                let left = values
+                    .iter()
+                    .find(|(column, _)| column == left)
+                    .map(|(_, value)| value);
+                let right = values
+                    .iter()
+                    .find(|(column, _)| column == right)
+                    .map(|(_, value)| value);
+                return matches!((left, right), (Some(left), Some(right)) if serializable_column_comparison(left, right, *tag, PredicateComparisonOp::Eq));
+            }
+        }
+        if let CascadeValueKey::PredicateColumnOrder(left, right, op, tag) = &read_key[0] {
+            if let [CascadeValueKey::PredicateRow(values)] = write_key.as_slice() {
+                let left = values
+                    .iter()
+                    .find(|(column, _)| column == left)
+                    .map(|(_, value)| value);
+                let right = values
+                    .iter()
+                    .find(|(column, _)| column == right)
+                    .map(|(_, value)| value);
+                return matches!((left, right), (Some(left), Some(right)) if serializable_column_comparison(left, right, *tag, *op));
+            }
+        }
         if let CascadeValueKey::PredicateCompositeIntegerRange {
             prefix,
             column,
@@ -555,6 +595,7 @@ fn serializable_row_keys_conflict(
         }
         if let CascadeValueKey::PredicateTextRange {
             column,
+            tag,
             lower,
             upper,
         } = &read_key[0]
@@ -568,9 +609,13 @@ fn serializable_row_keys_conflict(
                     return false;
                 };
                 return lower.as_ref().is_none_or(|(bound, inclusive)| {
-                    value > bound || (*inclusive && value == bound)
+                    let ordering = serializable_text_cmp(value, bound, *tag);
+                    ordering == std::cmp::Ordering::Greater
+                        || (*inclusive && ordering == std::cmp::Ordering::Equal)
                 }) && upper.as_ref().is_none_or(|(bound, inclusive)| {
-                    value < bound || (*inclusive && value == bound)
+                    let ordering = serializable_text_cmp(value, bound, *tag);
+                    ordering == std::cmp::Ordering::Less
+                        || (*inclusive && ordering == std::cmp::Ordering::Equal)
                 });
             }
         }
@@ -640,6 +685,50 @@ fn serializable_row_keys_conflict(
     after_lower && before_upper
 }
 
+fn serializable_column_comparison(
+    left: &CascadeValueKey,
+    right: &CascadeValueKey,
+    tag: i32,
+    op: PredicateComparisonOp,
+) -> bool {
+    let left_null = matches!(left, CascadeValueKey::Null);
+    let right_null = matches!(right, CascadeValueKey::Null);
+    if left_null || right_null {
+        if left_null && right_null {
+            return matches!(
+                op,
+                PredicateComparisonOp::Eq
+                    | PredicateComparisonOp::LtEq
+                    | PredicateComparisonOp::GtEq
+            );
+        }
+        return op == PredicateComparisonOp::Ne;
+    }
+
+    let ordering = if matches!(tag, TAG_FLOAT | TAG_DOUBLE) {
+        let (Some(left), Some(right)) = (serializable_real_key(left), serializable_real_key(right))
+        else {
+            return false;
+        };
+        let Some(ordering) = left.partial_cmp(&right) else {
+            // The SQL comparison reports an error for NaN; retain the read
+            // dependency conservatively when the written version is NaN.
+            return true;
+        };
+        ordering
+    } else {
+        left.cmp(right)
+    };
+    match op {
+        PredicateComparisonOp::Eq => ordering == std::cmp::Ordering::Equal,
+        PredicateComparisonOp::Ne => ordering != std::cmp::Ordering::Equal,
+        PredicateComparisonOp::Lt => ordering == std::cmp::Ordering::Less,
+        PredicateComparisonOp::LtEq => ordering != std::cmp::Ordering::Greater,
+        PredicateComparisonOp::Gt => ordering == std::cmp::Ordering::Greater,
+        PredicateComparisonOp::GtEq => ordering != std::cmp::Ordering::Less,
+    }
+}
+
 fn serializable_integer_key(value: &CascadeValueKey) -> Option<i128> {
     match value {
         CascadeValueKey::Byte(value) => Some(i128::from(*value)),
@@ -661,6 +750,14 @@ fn serializable_integer_in_range(
 ) -> bool {
     lower.is_none_or(|(bound, inclusive)| value > bound || (inclusive && value == bound))
         && upper.is_none_or(|(bound, inclusive)| value < bound || (inclusive && value == bound))
+}
+
+fn serializable_text_cmp(left: &str, right: &str, tag: i32) -> std::cmp::Ordering {
+    if tag == TAG_VARCHAR {
+        left.cmp(right)
+    } else {
+        left.encode_utf16().cmp(right.encode_utf16())
+    }
 }
 
 fn serializable_real_key(value: &CascadeValueKey) -> Option<f64> {
@@ -690,6 +787,11 @@ fn serializable_filter_composite_integer_ranges(
 ) -> Option<HashSet<SerializableRowKey>> {
     if key_columns.len() < 2 {
         return None;
+    }
+    // Keep a large OR of ranges on the final key component as a union of
+    // intervals instead of expanding one DNF branch per alternative.
+    if let Some(ranges) = serializable_filter_composite_prefix_integer_ranges(filter, key_columns) {
+        return Some(ranges);
     }
     fn dnf(filter: &Filter) -> Option<Vec<Vec<Filter>>> {
         match filter {
@@ -1028,7 +1130,10 @@ fn serializable_filter_composite_prefix_integer_ranges(
     let mut prefixes = HashSet::from([Vec::new()]);
     for values in prefix_values {
         let capacity = prefixes.len().checked_mul(values.len())?;
-        if capacity.checked_mul(ranges.len())? > 4096 {
+        let target_count = capacity.checked_mul(ranges.len())?;
+        if target_count > MAX_SERIALIZABLE_POINT_TARGETS
+            || (prefixes.len() > 1 && values.len() > 1 && target_count > 4096)
+        {
             return None;
         }
         let mut expanded = HashSet::with_capacity(capacity);
@@ -1242,8 +1347,15 @@ struct SchemaOptions {
     unique_deferred: bool,
     reference: Option<String>,
     reference_name: Option<String>,
+    reference_match_full: bool,
     on_delete_cascade: bool,
+    on_delete_set_null: bool,
+    on_delete_set_default: bool,
+    on_delete_restrict: bool,
     on_update_cascade: bool,
+    on_update_set_null: bool,
+    on_update_set_default: bool,
+    on_update_restrict: bool,
     reference_deferrable: bool,
     reference_initially_deferred: bool,
     reference_deferred: bool,
@@ -1265,8 +1377,15 @@ impl SchemaOptions {
             && !self.unique_deferred
             && self.reference.is_none()
             && self.reference_name.is_none()
+            && !self.reference_match_full
             && !self.on_delete_cascade
+            && !self.on_delete_set_null
+            && !self.on_delete_set_default
+            && !self.on_delete_restrict
             && !self.on_update_cascade
+            && !self.on_update_set_null
+            && !self.on_update_set_default
+            && !self.on_update_restrict
             && !self.reference_deferrable
             && !self.reference_initially_deferred
             && !self.reference_deferred
@@ -1275,8 +1394,15 @@ impl SchemaOptions {
 
 struct ReferenceDefinition {
     target: String,
+    match_full: bool,
     on_delete_cascade: bool,
+    on_delete_set_null: bool,
+    on_delete_set_default: bool,
+    on_delete_restrict: bool,
     on_update_cascade: bool,
+    on_update_set_null: bool,
+    on_update_set_default: bool,
+    on_update_restrict: bool,
     deferrable: bool,
     initially_deferred: bool,
 }
@@ -1405,6 +1531,7 @@ fn parse_transaction_begin(sql: &str) -> Option<TransactionOptions> {
                         index += 1;
                         false
                     }
+
                     _ => return None,
                 });
                 access_seen = true;
@@ -2130,6 +2257,9 @@ fn execute_unlocked_at(
 
 fn execute_select(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     let normalized = normalize_quoted_identifiers(sql)?;
+    if let Some(result) = execute_constant_select(data_dir, &normalized) {
+        return result;
+    }
     if let Some(from_at) = select_one_from_position(&normalized) {
         let scan_sql = format!("SELECT * {}", &normalized[from_at..]);
         let mut result = execute_sql(data_dir, &scan_sql)?;
@@ -2139,7 +2269,147 @@ fn execute_select(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         result.rows = result.rows.iter().map(|_| vec![Scalar::Int(1)]).collect();
         return Ok(result);
     }
-    execute_sql(data_dir, &normalized)
+    match execute_numeric_in_subqueries(data_dir, &normalized) {
+        Err(mut error) if error.message.contains("with type CURSOR") => {
+            // The fixture-oriented engine mirrors QuestDB's upstream wording.
+            // Over PGWire give the user an actionable message instead of the
+            // internal CURSOR type name.
+            error.message = format!(
+                "subqueries are not supported in this IN comparison; only text SYMBOL/VARCHAR/STRING and numeric cursors are expanded ({})",
+                error.message
+            );
+            Err(error)
+        }
+        other => other,
+    }
+}
+
+/// Evaluates a `SELECT` without `FROM`, which PostgreSQL clients use for
+/// connection probes (`SELECT 1`, `SELECT version()`). Literal items are built
+/// directly; anything else is evaluated through the normal engine on a
+/// one-row `long_sequence(1)` cursor.
+fn execute_constant_select(data_dir: &Path, sql: &str) -> Option<Result<QueryResult, Error>> {
+    let statement = sql.trim().trim_end_matches(';').trim();
+    let lower = statement.to_ascii_lowercase();
+    if !lower.starts_with("select") {
+        return None;
+    }
+    if find_keyword_outside(statement, 6, "from").is_some() {
+        return None;
+    }
+    if find_keyword_outside(statement, 6, "where").is_some()
+        || find_keyword_outside(statement, 6, "group").is_some()
+        || find_keyword_outside(statement, 6, "order").is_some()
+        || find_keyword_outside(statement, 6, "limit").is_some()
+    {
+        return None;
+    }
+    let projection = statement[6..].trim();
+    if projection.is_empty() {
+        return None;
+    }
+    let items = match split_top_level(projection, b',') {
+        Ok(items) => items,
+        Err(error) => return Some(Err(error)),
+    };
+    let mut columns = Vec::with_capacity(items.len());
+    let mut column_types = Vec::with_capacity(items.len());
+    let mut row = Vec::with_capacity(items.len());
+    for item in items {
+        let (expression, alias) = constant_select_item_parts(item);
+        let expression = expression.trim();
+        if expression.is_empty() {
+            return Some(Err(Error::new("unsupported: empty SELECT item")));
+        }
+        let (value, tag, label) = match constant_literal(expression) {
+            Some(Ok((value, tag))) => {
+                let label = alias
+                    .map(str::to_string)
+                    .unwrap_or_else(|| expression.to_string());
+                (value, tag, label)
+            }
+            Some(Err(error)) => return Some(Err(error)),
+            None => {
+                let wrapped = format!("SELECT {expression} FROM long_sequence(1)");
+                match execute_sql(data_dir, &wrapped) {
+                    Ok(result) => {
+                        let value = result
+                            .rows
+                            .first()
+                            .and_then(|row| row.first())
+                            .cloned()
+                            .unwrap_or(Scalar::Null);
+                        let tag = result.column_types.first().copied().unwrap_or(TAG_STRING);
+                        let label = alias.map(str::to_string).unwrap_or_else(|| {
+                            result
+                                .columns
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| expression.to_string())
+                        });
+                        (value, tag, label)
+                    }
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        };
+        columns.push(label);
+        column_types.push(tag);
+        row.push(value);
+    }
+    Some(Ok(QueryResult {
+        columns,
+        column_types,
+        timestamp_index: -1,
+        rows: vec![row],
+    }))
+}
+
+/// Splits one constant `SELECT` item into its expression and an optional
+/// `AS alias` suffix.
+fn constant_select_item_parts(item: &str) -> (&str, Option<&str>) {
+    if let Some(at) = find_keyword_outside(item, 0, "as") {
+        let alias = item[at + 2..].trim();
+        if !alias.is_empty() {
+            return (item[..at].trim(), Some(alias));
+        }
+    }
+    (item.trim(), None)
+}
+
+fn constant_literal(expression: &str) -> Option<Result<(Scalar, i32), Error>> {
+    let trimmed = expression.trim();
+    if trimmed.eq_ignore_ascii_case("true") {
+        return Some(Ok((Scalar::Boolean(true), qdb_types::TAG_BOOLEAN)));
+    }
+    if trimmed.eq_ignore_ascii_case("false") {
+        return Some(Ok((Scalar::Boolean(false), qdb_types::TAG_BOOLEAN)));
+    }
+    if trimmed.eq_ignore_ascii_case("null") {
+        return Some(Ok((Scalar::Null, qdb_types::TAG_STRING)));
+    }
+    if let Some(text) = trimmed
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
+        return Some(Ok((
+            Scalar::Text(text.replace("''", "'")),
+            qdb_types::TAG_STRING,
+        )));
+    }
+    if let Ok(value) = trimmed.parse::<i64>() {
+        return Some(match i32::try_from(value) {
+            Ok(value) => Ok((Scalar::Int(value), qdb_types::TAG_INT)),
+            Err(_) => Ok((Scalar::Long(value), qdb_types::TAG_LONG)),
+        });
+    }
+    if trimmed.contains(['.', 'e', 'E']) && trimmed.parse::<f64>().is_ok() {
+        return Some(Ok((
+            Scalar::Double(trimmed.parse::<f64>().unwrap()),
+            qdb_types::TAG_DOUBLE,
+        )));
+    }
+    None
 }
 
 fn serializable_filter_point_keys(
@@ -2170,7 +2440,9 @@ fn serializable_filter_point_keys(
                 return Some(HashSet::new());
             }
             let capacity = points.len().checked_mul(values.len())?;
-            if capacity > 4096 {
+            if capacity > MAX_SERIALIZABLE_POINT_TARGETS
+                || (points.len() > 1 && values.len() > 1 && capacity > 4096)
+            {
                 return None;
             }
             let mut expanded = HashSet::with_capacity(capacity);
@@ -2242,7 +2514,11 @@ fn serializable_filter_point_keys(
                 let left = full_points(collect(left, primary_keys)?, primary_keys.len())?;
                 let right = full_points(collect(right, primary_keys)?, primary_keys.len())?;
                 let mut points = HashMap::<usize, HashSet<CascadeValueKey>>::new();
-                for point in left.union(&right) {
+                let union = left.union(&right).collect::<HashSet<_>>();
+                if union.len() > MAX_SERIALIZABLE_POINT_TARGETS {
+                    return None;
+                }
+                for point in union {
                     for (index, value) in point.iter().enumerate() {
                         points.entry(index).or_default().insert(value.clone());
                     }
@@ -2496,6 +2772,475 @@ fn serializable_filter_column_points(filter: &Filter) -> Option<HashSet<Serializ
     (!result.is_empty()).then_some(result)
 }
 
+fn serializable_filter_column_equalities(
+    filter: &Filter,
+    table: &Table,
+) -> Option<HashSet<SerializableRowKey>> {
+    fn collect(
+        filter: &Filter,
+        table: &Table,
+        out: &mut HashSet<SerializableRowKey>,
+    ) -> Option<()> {
+        match filter {
+            Filter::CompareColumns {
+                left,
+                op: CmpOp::Eq,
+                right,
+            } => {
+                let left = left.rsplit('.').next()?.to_ascii_lowercase();
+                let right = right.rsplit('.').next()?.to_ascii_lowercase();
+                let left_index = table.column_index(&left)?;
+                let right_index = table.column_index(&right)?;
+                let tag = table.meta.columns[left_index].tag;
+                if tag != table.meta.columns[right_index].tag
+                    || !matches!(
+                        tag,
+                        TAG_BOOLEAN
+                            | TAG_BYTE
+                            | TAG_SHORT
+                            | TAG_CHAR
+                            | TAG_INT
+                            | TAG_LONG
+                            | TAG_FLOAT
+                            | TAG_DOUBLE
+                            | TAG_DATE
+                            | TAG_TIMESTAMP
+                            | TAG_STRING
+                            | TAG_SYMBOL
+                            | TAG_VARCHAR
+                    )
+                {
+                    return None;
+                }
+                out.insert(vec![CascadeValueKey::PredicateColumnEquality(
+                    left, right, tag,
+                )]);
+                Some(())
+            }
+            Filter::And(left, right) => {
+                let mut left_keys = HashSet::new();
+                let mut right_keys = HashSet::new();
+                let left_ok = collect(left, table, &mut left_keys).is_some();
+                let right_ok = collect(right, table, &mut right_keys).is_some();
+                out.extend(left_keys);
+                out.extend(right_keys);
+                (left_ok || right_ok).then_some(())
+            }
+            Filter::Or(left, right) => {
+                let mut left_keys = HashSet::new();
+                let mut right_keys = HashSet::new();
+                collect(left, table, &mut left_keys)?;
+                collect(right, table, &mut right_keys)?;
+                out.extend(left_keys);
+                out.extend(right_keys);
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    let mut keys = HashSet::new();
+    collect(filter, table, &mut keys)?;
+    (!keys.is_empty()).then_some(keys)
+}
+
+fn serializable_filter_null_checks(
+    filter: &Filter,
+    table: &Table,
+) -> Option<HashSet<SerializableRowKey>> {
+    fn collect(
+        filter: &Filter,
+        table: &Table,
+        negated: bool,
+        out: &mut HashSet<SerializableRowKey>,
+    ) -> Option<()> {
+        match filter {
+            Filter::Compare {
+                column,
+                op,
+                literal,
+            } if literal.is_null() => {
+                let column = column.rsplit('.').next()?.to_ascii_lowercase();
+                table.column_index(&column)?;
+                let is_null = match op {
+                    CmpOp::Eq | CmpOp::LtEq | CmpOp::GtEq => true,
+                    CmpOp::NotEq => false,
+                    CmpOp::Lt | CmpOp::Gt => return None,
+                } ^ negated;
+                out.insert(vec![CascadeValueKey::PredicateColumnNull(column, is_null)]);
+                Some(())
+            }
+            Filter::And(left, right) | Filter::Or(left, right) => {
+                let is_and = matches!(filter, Filter::And(_, _)) ^ negated;
+                let mut left_keys = HashSet::new();
+                let mut right_keys = HashSet::new();
+                let left_ok = collect(left, table, negated, &mut left_keys).is_some();
+                let right_ok = collect(right, table, negated, &mut right_keys).is_some();
+                if is_and {
+                    // Either conjunct is a safe superset of the matching rows.
+                    out.extend(left_keys);
+                    out.extend(right_keys);
+                    (left_ok || right_ok).then_some(())
+                } else {
+                    left_ok.then_some(())?;
+                    right_ok.then_some(())?;
+                    out.extend(left_keys);
+                    out.extend(right_keys);
+                    Some(())
+                }
+            }
+            Filter::Not(inner) => collect(inner, table, !negated, out),
+            _ => None,
+        }
+    }
+    let mut keys = HashSet::new();
+    collect(filter, table, false, &mut keys)?;
+    (!keys.is_empty()).then_some(keys)
+}
+
+fn serializable_filter_negated_between(
+    filter: &Filter,
+    table: &Table,
+) -> Option<HashSet<SerializableRowKey>> {
+    let Filter::Between {
+        column,
+        low,
+        high,
+        negated: true,
+    } = filter
+    else {
+        return None;
+    };
+    let column = column.rsplit('.').next()?.to_ascii_lowercase();
+    let index = table.column_index(&column)?;
+    let tag = table.meta.columns[index].tag;
+    if !matches!(
+        tag,
+        TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG | TAG_DATE | TAG_TIMESTAMP
+    ) {
+        return None;
+    }
+    fn integer(value: &Scalar, tag: i32) -> Option<i128> {
+        match tag {
+            TAG_DATE => qdb_sql::date_from_literal(value).ok()?.map(i128::from),
+            TAG_TIMESTAMP => qdb_sql::timestamp_from_literal(value).ok()?.map(i128::from),
+            _ => match value {
+                Scalar::Byte(value) => Some(i128::from(*value)),
+                Scalar::Short(value) => Some(i128::from(*value)),
+                Scalar::Int(value) => Some(i128::from(*value)),
+                Scalar::Long(value) => Some(i128::from(*value)),
+                _ => None,
+            },
+        }
+    }
+    let low = integer(low, tag)?;
+    let high = integer(high, tag)?;
+    let (low, high) = if low <= high {
+        (low, high)
+    } else {
+        (high, low)
+    };
+    let keys = HashSet::from([
+        vec![CascadeValueKey::PredicateIntegerRange {
+            column: column.clone(),
+            lower: None,
+            upper: Some((low, false)),
+        }],
+        vec![CascadeValueKey::PredicateIntegerRange {
+            column: column.clone(),
+            lower: Some((high, false)),
+            upper: None,
+        }],
+        vec![CascadeValueKey::PredicateColumnNull(column, true)],
+    ]);
+    Some(keys)
+}
+
+fn serializable_filter_negated_in(
+    filter: &Filter,
+    table: &Table,
+) -> Option<HashSet<SerializableRowKey>> {
+    fn collect(filter: &Filter, table: &Table) -> Option<HashSet<SerializableRowKey>> {
+        match filter {
+            Filter::And(left, right) => {
+                let left = collect(left, table);
+                let right = collect(right, table);
+                match (left, right) {
+                    // Either conjunct is a safe superset of the rows satisfying AND.
+                    (Some(left), Some(right)) => Some(if left.len() <= right.len() {
+                        left
+                    } else {
+                        right
+                    }),
+                    (Some(keys), None) | (None, Some(keys)) => Some(keys),
+                    (None, None) => None,
+                }
+            }
+            Filter::Or(left, right) => {
+                // Every OR branch must be recognized or the unrecognized branch
+                // could contain phantoms that these keys would miss.
+                let mut keys = collect(left, table)?;
+                keys.extend(collect(right, table)?);
+                (keys.len() <= MAX_SERIALIZABLE_POINT_TARGETS).then_some(keys)
+            }
+            _ => serializable_filter_negated_in_leaf(filter, table),
+        }
+    }
+
+    collect(filter, table)
+}
+
+fn serializable_filter_negated_in_leaf(
+    filter: &Filter,
+    table: &Table,
+) -> Option<HashSet<SerializableRowKey>> {
+    let Filter::InList {
+        column,
+        items,
+        negated: true,
+        ..
+    } = filter
+    else {
+        return None;
+    };
+    if items.len() > MAX_SERIALIZABLE_POINT_TARGETS {
+        return None;
+    }
+    let column = column.rsplit('.').next()?.to_ascii_lowercase();
+    let index = table.column_index(&column)?;
+    let tag = table.meta.columns[index].tag;
+    let contains_null = items.iter().any(Scalar::is_null);
+    let mut keys = HashSet::new();
+    if !contains_null {
+        keys.insert(vec![CascadeValueKey::PredicateColumnNull(
+            column.clone(),
+            true,
+        )]);
+    }
+
+    match tag {
+        TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG | TAG_DATE | TAG_TIMESTAMP => {
+            fn integer(value: &Scalar, tag: i32) -> Option<i128> {
+                match tag {
+                    TAG_DATE => qdb_sql::date_from_literal(value).ok()?.map(i128::from),
+                    TAG_TIMESTAMP => qdb_sql::timestamp_from_literal(value).ok()?.map(i128::from),
+                    _ => match value {
+                        Scalar::Byte(value) => Some(i128::from(*value)),
+                        Scalar::Short(value) => Some(i128::from(*value)),
+                        Scalar::Int(value) => Some(i128::from(*value)),
+                        Scalar::Long(value) => Some(i128::from(*value)),
+                        _ => None,
+                    },
+                }
+            }
+            let mut excluded = items
+                .iter()
+                .filter(|value| !value.is_null())
+                .map(|value| integer(value, tag))
+                .collect::<Option<Vec<_>>>()?;
+            excluded.sort_unstable();
+            excluded.dedup();
+            if excluded.len() + 1 + usize::from(!contains_null) > MAX_SERIALIZABLE_POINT_TARGETS {
+                return None;
+            }
+            let mut lower: Option<(i128, bool)> = None;
+            for value in excluded {
+                keys.insert(vec![CascadeValueKey::PredicateIntegerRange {
+                    column: column.clone(),
+                    lower,
+                    upper: Some((value, false)),
+                }]);
+                lower = Some((value, false));
+            }
+            keys.insert(vec![CascadeValueKey::PredicateIntegerRange {
+                column,
+                lower,
+                upper: None,
+            }]);
+        }
+        TAG_FLOAT | TAG_DOUBLE => {
+            fn real(value: &Scalar, tag: i32) -> Option<f64> {
+                let (value, integral) = match value {
+                    Scalar::Byte(value) => (f64::from(*value), true),
+                    Scalar::Short(value) => (f64::from(*value), true),
+                    Scalar::Int(value) => (f64::from(*value), true),
+                    Scalar::Long(value) => (*value as f64, true),
+                    Scalar::Float(value) => (f64::from(*value), false),
+                    Scalar::Double(value) => (*value, false),
+                    _ => return None,
+                };
+                // QuestDB compares integral NOT IN members at their integral
+                // precision against FLOAT values. Narrowing here would make
+                // 16_777_217 collide with the FLOAT value 16_777_216.
+                let value = if tag == TAG_FLOAT && !integral {
+                    f64::from(value as f32)
+                } else {
+                    value
+                };
+                value
+                    .is_finite()
+                    .then_some(if value == 0.0 { 0.0 } else { value })
+            }
+            let mut excluded = items
+                .iter()
+                .filter(|value| !value.is_null())
+                .map(|value| real(value, tag))
+                .collect::<Option<Vec<_>>>()?;
+            excluded.sort_by(f64::total_cmp);
+            excluded.dedup_by(|left, right| *left == *right);
+            if excluded.len() + 1 + usize::from(!contains_null) > MAX_SERIALIZABLE_POINT_TARGETS {
+                return None;
+            }
+            let mut lower: Option<(f64, bool)> = None;
+            for value in excluded {
+                keys.insert(vec![CascadeValueKey::PredicateRealRange {
+                    column: column.clone(),
+                    lower: lower.map(|(bound, inclusive)| (bound.to_bits(), inclusive)),
+                    upper: Some((value.to_bits(), false)),
+                }]);
+                lower = Some((value, false));
+            }
+            keys.insert(vec![CascadeValueKey::PredicateRealRange {
+                column,
+                lower: lower.map(|(bound, inclusive)| (bound.to_bits(), inclusive)),
+                upper: None,
+            }]);
+        }
+        TAG_STRING | TAG_VARCHAR => {
+            let mut excluded = items
+                .iter()
+                .filter(|value| !value.is_null())
+                .map(|value| match value {
+                    Scalar::Text(value) => Some(value.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            excluded.sort_by(|left, right| serializable_text_cmp(left, right, tag));
+            excluded.dedup();
+            if excluded.len() + 1 + usize::from(!contains_null) > MAX_SERIALIZABLE_POINT_TARGETS {
+                return None;
+            }
+            let mut lower: Option<(String, bool)> = None;
+            for value in excluded {
+                keys.insert(vec![CascadeValueKey::PredicateTextRange {
+                    column: column.clone(),
+                    tag,
+                    lower,
+                    upper: Some((value.clone(), false)),
+                }]);
+                lower = Some((value, false));
+            }
+            keys.insert(vec![CascadeValueKey::PredicateTextRange {
+                column,
+                tag,
+                lower,
+                upper: None,
+            }]);
+        }
+        _ => return None,
+    }
+    Some(keys)
+}
+
+fn serializable_filter_column_orders(
+    filter: &Filter,
+    table: &Table,
+) -> Option<HashSet<SerializableRowKey>> {
+    fn collect(
+        filter: &Filter,
+        table: &Table,
+        out: &mut HashSet<SerializableRowKey>,
+    ) -> Option<()> {
+        match filter {
+            Filter::CompareColumns { left, op, right }
+                if matches!(
+                    op,
+                    CmpOp::NotEq | CmpOp::Lt | CmpOp::LtEq | CmpOp::Gt | CmpOp::GtEq
+                ) =>
+            {
+                let left = left.rsplit('.').next()?.to_ascii_lowercase();
+                let right = right.rsplit('.').next()?.to_ascii_lowercase();
+                let left_index = table.column_index(&left)?;
+                let right_index = table.column_index(&right)?;
+                let tag = table.meta.columns[left_index].tag;
+                let comparison_supported = match op {
+                    CmpOp::NotEq => matches!(
+                        tag,
+                        TAG_BOOLEAN
+                            | TAG_BYTE
+                            | TAG_SHORT
+                            | TAG_CHAR
+                            | TAG_INT
+                            | TAG_LONG
+                            | TAG_FLOAT
+                            | TAG_DOUBLE
+                            | TAG_DATE
+                            | TAG_TIMESTAMP
+                            | TAG_STRING
+                            | TAG_SYMBOL
+                            | TAG_VARCHAR
+                    ),
+                    CmpOp::Lt | CmpOp::LtEq | CmpOp::Gt | CmpOp::GtEq => matches!(
+                        tag,
+                        TAG_BOOLEAN
+                            | TAG_BYTE
+                            | TAG_SHORT
+                            | TAG_CHAR
+                            | TAG_INT
+                            | TAG_LONG
+                            | TAG_FLOAT
+                            | TAG_DOUBLE
+                            | TAG_DATE
+                            | TAG_TIMESTAMP
+                            | TAG_STRING
+                            | TAG_SYMBOL
+                            | TAG_VARCHAR
+                    ),
+                    _ => false,
+                };
+                if tag != table.meta.columns[right_index].tag || !comparison_supported {
+                    return None;
+                }
+                let op = match op {
+                    CmpOp::NotEq => PredicateComparisonOp::Ne,
+                    CmpOp::Lt => PredicateComparisonOp::Lt,
+                    CmpOp::LtEq => PredicateComparisonOp::LtEq,
+                    CmpOp::Gt => PredicateComparisonOp::Gt,
+                    CmpOp::GtEq => PredicateComparisonOp::GtEq,
+                    _ => return None,
+                };
+                out.insert(vec![CascadeValueKey::PredicateColumnOrder(
+                    left, right, op, tag,
+                )]);
+                Some(())
+            }
+            Filter::And(left, right) => {
+                let mut left_keys = HashSet::new();
+                let mut right_keys = HashSet::new();
+                let left_ok = collect(left, table, &mut left_keys).is_some();
+                let right_ok = collect(right, table, &mut right_keys).is_some();
+                out.extend(left_keys);
+                out.extend(right_keys);
+                (left_ok || right_ok).then_some(())
+            }
+            Filter::Or(left, right) => {
+                let mut left_keys = HashSet::new();
+                let mut right_keys = HashSet::new();
+                collect(left, table, &mut left_keys)?;
+                collect(right, table, &mut right_keys)?;
+                out.extend(left_keys);
+                out.extend(right_keys);
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    let mut keys = HashSet::new();
+    collect(filter, table, &mut keys)?;
+    (!keys.is_empty()).then_some(keys)
+}
+
 fn serializable_filter_composite_points(filter: &Filter) -> Option<HashSet<SerializableRowKey>> {
     type Point = Vec<(String, CascadeValueKey)>;
 
@@ -2626,6 +3371,7 @@ fn serializable_filter_column_ranges(
                 for (lower, upper) in ranges {
                     result.insert(vec![CascadeValueKey::PredicateTextRange {
                         column: column.name.to_ascii_lowercase(),
+                        tag: column.tag,
                         lower,
                         upper,
                     }]);
@@ -2757,8 +3503,6 @@ fn serializable_filter_multi_column_mixed_ranges(
             .into_iter()
             .reduce(|left, right| Filter::And(Box::new(left), Box::new(right)))?;
         let mut dimensions = Vec::new();
-        let mut has_text = false;
-        let mut has_numeric = false;
         for column in &table.meta.columns {
             let bounds = match column.tag {
                 TAG_BYTE | TAG_SHORT | TAG_INT | TAG_LONG | TAG_DATE | TAG_TIMESTAMP => {
@@ -2810,13 +3554,12 @@ fn serializable_filter_multi_column_mixed_ranges(
             if bounds.is_empty() {
                 continue;
             }
-            match column.tag {
-                TAG_STRING | TAG_SYMBOL | TAG_VARCHAR => has_text = true,
-                _ => has_numeric = true,
-            }
             dimensions.push((column.name.to_ascii_lowercase(), bounds));
         }
-        if dimensions.len() < 2 || !has_text || !has_numeric {
+        // Each DNF branch gets its own signature. A single recognized column
+        // is still useful when another OR branch has a different shape; any
+        // unrecognized conjunct only makes that signature more conservative.
+        if dimensions.is_empty() {
             return None;
         }
         let mut combinations = vec![Vec::new()];
@@ -3277,6 +4020,9 @@ fn serializable_filter_unique_points(
                 unique_key.extend(key);
                 Some(unique_key)
             }));
+            if points.len() > MAX_SERIALIZABLE_POINT_TARGETS {
+                return None;
+            }
             continue;
         }
         let ranges = if key_columns.len() == 1 {
@@ -3309,6 +4055,9 @@ fn serializable_filter_unique_points(
                     upper,
                 }])
             }));
+            if points.len() > MAX_SERIALIZABLE_POINT_TARGETS {
+                return None;
+            }
         }
     }
     recognized.then_some(points)
@@ -3445,9 +4194,14 @@ fn serializable_read_targets(
                 };
                 primary_key_points
                     .or_else(|| serializable_filter_unique_points(filter, &table, &options))
+                    .or_else(|| serializable_filter_negated_in(filter, &table))
+                    .or_else(|| serializable_filter_negated_between(filter, &table))
+                    .or_else(|| serializable_filter_column_equalities(filter, &table))
+                    .or_else(|| serializable_filter_null_checks(filter, &table))
+                    .or_else(|| serializable_filter_column_orders(filter, &table))
+                    .or_else(|| serializable_filter_multi_column_mixed_ranges(filter, &table))
                     .or_else(|| serializable_filter_multi_column_integer_ranges(filter, &table))
                     .or_else(|| serializable_filter_multi_column_text_ranges(filter, &table))
-                    .or_else(|| serializable_filter_multi_column_mixed_ranges(filter, &table))
                     .or_else(|| serializable_filter_composite_column_ranges(filter, &table))
                     .or_else(|| serializable_filter_composite_points(filter))
                     .or_else(|| serializable_filter_column_points(filter))
@@ -3538,9 +4292,9 @@ fn serializable_dml_point_targets(data_dir: &Path, sql: &str) -> SerializableRow
         let points = query.filter.as_ref().and_then(|filter| {
             if primary_key_columns.is_empty() {
                 serializable_filter_unique_points(filter, &table, &options)
+                    .or_else(|| serializable_filter_multi_column_mixed_ranges(filter, &table))
                     .or_else(|| serializable_filter_multi_column_integer_ranges(filter, &table))
                     .or_else(|| serializable_filter_multi_column_text_ranges(filter, &table))
-                    .or_else(|| serializable_filter_multi_column_mixed_ranges(filter, &table))
                     .or_else(|| serializable_filter_composite_column_ranges(filter, &table))
                     .or_else(|| serializable_filter_composite_points(filter))
                     .or_else(|| serializable_filter_column_points(filter))
@@ -3601,6 +4355,7 @@ fn sql_literal_for_row_lock(value: &Scalar) -> Option<String> {
             Some(format!("'{}'", value.to_string().replace('\'', "''")))
         }
         Scalar::Text(value) => Some(format!("'{}'", value.replace('\'', "''"))),
+        Scalar::Long256(words) => Some(format!("'{}'", qdb_types::format_long256(*words))),
         Scalar::Date(_) | Scalar::Timestamp(_) => {
             Some(format!("'{}'", value.to_string().replace('\'', "''")))
         }
@@ -3611,6 +4366,26 @@ fn sql_literal_for_row_lock(value: &Scalar) -> Option<String> {
 fn row_write_target_predicate(targets: &RowWriteTableTargets) -> Option<String> {
     if targets.rows.is_empty() {
         return Some("false".to_string());
+    }
+    if targets.identity_columns.len() == 1 {
+        let mut literals = targets
+            .rows
+            .values()
+            .map(|values| {
+                let [value] = values.as_slice() else {
+                    return None;
+                };
+                (!value.is_null())
+                    .then(|| sql_literal_for_row_lock(value))
+                    .flatten()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        literals.sort();
+        literals.dedup();
+        if literals.len() == targets.rows.len() {
+            let column = format!("\"{}\"", targets.identity_columns[0].replace('"', "\"\""));
+            return Some(format!("{column} IN ({})", literals.join(", ")));
+        }
     }
     let mut alternatives = Vec::with_capacity(targets.rows.len());
     for values in targets.rows.values() {
@@ -3663,11 +4438,35 @@ fn refresh_row_write_targets(
                     .ok_or_else(|| Error::with_sqlstate("40001", "row identity column disappeared"))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let find_row_index = |row_id: &u64| {
+            ids.iter()
+                .position(|candidate| candidate == row_id)
+                .or_else(|| {
+                    if table_targets.uses_transaction_row_ids {
+                        return None;
+                    }
+                    let expected = table_targets.row_id_values.get(row_id)?;
+                    rows.iter().position(|row| {
+                        identity_indexes
+                            .iter()
+                            .zip(expected)
+                            .all(|(index, value)| row[*index] == *value)
+                    })
+                })
+        };
         let mut identity_changed = false;
         for row_id in &table_targets.row_ids {
-            let Some(row_index) = ids.iter().position(|candidate| candidate == row_id) else {
-                identity_changed = true;
-                continue;
+            let row_index = match find_row_index(row_id) {
+                Some(index) => {
+                    if !ids.iter().any(|candidate| candidate == row_id) {
+                        identity_changed = true;
+                    }
+                    index
+                }
+                None => {
+                    identity_changed = true;
+                    continue;
+                }
             };
             let Some(expected) = table_targets.row_id_values.get(row_id) else {
                 return Err(Error::with_sqlstate(
@@ -3695,12 +4494,12 @@ fn refresh_row_write_targets(
                 .collect();
             (0..table.meta.columns.len()).collect::<Vec<_>>()
         } else {
-            identity_indexes
+            identity_indexes.clone()
         };
         let mut refreshed = HashMap::new();
         let mut refreshed_identity_values = HashMap::new();
         for row_id in &table_targets.row_ids {
-            let Some(row_index) = ids.iter().position(|candidate| candidate == row_id) else {
+            let Some(row_index) = find_row_index(row_id) else {
                 continue;
             };
             let row = current_identity_indexes
@@ -3832,9 +4631,6 @@ fn row_write_lock_targets_at_with_ids(
         let Ok(selected) = execute_sql(snapshot_dir, &query) else {
             continue;
         };
-        if selected.rows.len() > 4096 {
-            continue;
-        }
         if !identity_is_primary
             && !uses_transaction_row_ids
             && selected.rows.iter().any(|row| {
@@ -3845,13 +4641,6 @@ fn row_write_lock_targets_at_with_ids(
         {
             continue;
         }
-        let assignment_values = mutation
-            .assignments
-            .iter()
-            .filter_map(|(name, value)| {
-                table.column_index(name).map(|index| (index, value.clone()))
-            })
-            .collect::<HashMap<_, _>>();
         let mut table_targets = RowWriteTableTargets {
             identity_columns: primary_key_indexes
                 .iter()
@@ -3864,21 +4653,23 @@ fn row_write_lock_targets_at_with_ids(
         };
         let mut table_locks = HashSet::new();
         let source_rows = table_rows(&table);
-        let mut selected_source_rows = HashSet::new();
+        let mut source_row_indexes = HashMap::<Vec<CascadeValueKey>, VecDeque<usize>>::new();
+        for (index, row) in source_rows.iter().enumerate() {
+            source_row_indexes
+                .entry(row.iter().map(CascadeValueKey::from).collect())
+                .or_default()
+                .push_back(index);
+        }
         for row in selected.rows {
-            let Some(source_row_index) = source_rows
-                .iter()
-                .enumerate()
-                .find(|(index, source_row)| {
-                    !selected_source_rows.contains(index) && rows_equal(source_row, &row)
-                })
-                .map(|(index, _)| index)
+            let source_key = row.iter().map(CascadeValueKey::from).collect::<Vec<_>>();
+            let Some(source_row_index) = source_row_indexes
+                .get_mut(&source_key)
+                .and_then(VecDeque::pop_front)
             else {
                 table_targets.rows.clear();
                 table_targets.row_ids.clear();
                 break;
             };
-            selected_source_rows.insert(source_row_index);
             for indexes in unique_constraints.values() {
                 let old_key = indexes
                     .iter()
@@ -3892,11 +4683,15 @@ fn row_write_lock_targets_at_with_ids(
                         indexes
                             .iter()
                             .map(|index| {
-                                let value = if let Some(value) = assignment_values.get(index) {
+                                let value = if let Some((name, value)) = mutation
+                                    .assignments
+                                    .iter()
+                                    .find(|(name, _)| table.column_index(name) == Some(*index))
+                                {
                                     coerce_value(
-                                        value.clone(),
+                                        mutation_assignment_value(value, &table, &row).ok()?,
                                         table.meta.columns[*index].tag,
-                                        &table.meta.columns[*index].name,
+                                        name,
                                     )
                                     .ok()?
                                 } else {
@@ -3957,11 +4752,15 @@ fn row_write_lock_targets_at_with_ids(
                 primary_key_indexes
                     .iter()
                     .map(|index| {
-                        let value = if let Some(value) = assignment_values.get(index) {
+                        let value = if let Some((name, value)) = mutation
+                            .assignments
+                            .iter()
+                            .find(|(name, _)| table.column_index(name) == Some(*index))
+                        {
                             coerce_value(
-                                value.clone(),
+                                mutation_assignment_value(value, &table, &row).ok()?,
                                 table.meta.columns[*index].tag,
-                                &table.meta.columns[*index].name,
+                                name,
                             )
                             .ok()?
                         } else {
@@ -4375,7 +5174,7 @@ enum TransactionRowIdentityMutation {
     },
     Delete {
         table_name: String,
-        removed: Vec<usize>,
+        before_rows: Vec<Vec<Scalar>>,
     },
 }
 
@@ -4395,30 +5194,9 @@ fn prepare_transaction_row_identity_mutation(
         if !mutation.delete {
             return None;
         }
-        let query = if mutation.predicate.is_empty() {
-            format!("SELECT * FROM {}", mutation.table_name)
-        } else {
-            format!(
-                "SELECT * FROM {} WHERE {}",
-                mutation.table_name, mutation.predicate
-            )
-        };
-        let selected = execute_sql(snapshot_dir, &query).ok()?;
-        let rows = table_rows(&table);
-        let mut selected_rows = vec![false; rows.len()];
-        let mut removed = Vec::with_capacity(selected.rows.len());
-        for selected_row in selected.rows {
-            let index = rows
-                .iter()
-                .enumerate()
-                .find(|(index, row)| !selected_rows[*index] && rows_equal(row, &selected_row))
-                .map(|(index, _)| index)?;
-            selected_rows[index] = true;
-            removed.push(index);
-        }
         return Some(TransactionRowIdentityMutation::Delete {
             table_name: mutation.table_name,
-            removed,
+            before_rows: table_rows(&table),
         });
     }
     let insert = parse_insert(sql).ok()?;
@@ -4466,23 +5244,40 @@ fn apply_transaction_row_identity_mutation(
         }
         TransactionRowIdentityMutation::Delete {
             table_name,
-            mut removed,
+            before_rows,
         } => {
+            let table = open_table(snapshot_dir, &table_name)?;
+            let after_rows = table_rows(&table);
             let ids = row_ids
                 .iter_mut()
                 .find_map(|(name, ids)| (name.to_string_lossy() == table_name).then_some(ids))
                 .ok_or_else(|| Error::with_sqlstate("40001", "row identity history was lost"))?;
-            removed.sort_unstable();
-            for index in removed.into_iter().rev() {
-                if index >= ids.len() {
-                    return Err(Error::with_sqlstate(
-                        "40001",
-                        "delete could not be reconciled with row identity history",
-                    ));
+            if before_rows.len() != ids.len() {
+                return Err(Error::with_sqlstate(
+                    "40001",
+                    "delete could not be reconciled with row identity history",
+                ));
+            }
+            let mut matched_after_rows = vec![false; after_rows.len()];
+            let mut removed = Vec::new();
+            for (before_index, before_row) in before_rows.iter().enumerate() {
+                if let Some(after_index) =
+                    after_rows
+                        .iter()
+                        .enumerate()
+                        .find_map(|(after_index, after_row)| {
+                            (!matched_after_rows[after_index] && rows_equal(before_row, after_row))
+                                .then_some(after_index)
+                        })
+                {
+                    matched_after_rows[after_index] = true;
+                } else {
+                    removed.push(before_index);
                 }
+            }
+            for index in removed.into_iter().rev() {
                 ids.remove(index);
             }
-            let table = open_table(snapshot_dir, &table_name)?;
             if ids.len() != table.row_count() {
                 return Err(Error::with_sqlstate(
                     "40001",
@@ -5744,12 +6539,25 @@ impl Session {
             } else {
                 "NOT DEFERRABLE"
             };
-            self.execute(data_dir, if rollback { "ROLLBACK" } else { "COMMIT" })?;
-            self.execute(
+            let boundary_result =
+                self.execute(data_dir, if rollback { "ROLLBACK" } else { "COMMIT" });
+            let chained_begin = self.execute(
                 data_dir,
                 &format!("BEGIN ISOLATION LEVEL {isolation} {access} {deferrable}"),
-            )?;
-            return Ok(empty_result());
+            );
+            return match boundary_result {
+                Ok(_) => {
+                    chained_begin?;
+                    Ok(empty_result())
+                }
+                Err(error) => {
+                    // A failed deferred-constraint check rolls back the old
+                    // transaction, but AND CHAIN still starts its successor.
+                    // Keep the COMMIT error as the command result.
+                    let _ = chained_begin;
+                    Err(error)
+                }
+            };
         }
         if self.transaction_root.is_none()
             && is_transaction_batch(&statements)
@@ -7032,16 +7840,20 @@ impl Session {
         } else {
             HashMap::new()
         };
-        let row_identity_mutation = if is_transactional_write(sql) {
-            prepare_transaction_row_identity_mutation(&root, sql, &self.transaction_row_ids)
-        } else {
-            None
-        };
         let normalized_current_setting = normalize_current_setting(sql);
         let execution_sql = execution_sql
             .as_deref()
             .or(normalized_current_setting.as_deref())
             .unwrap_or(sql);
+        let row_identity_mutation = if is_transactional_write(sql) {
+            prepare_transaction_row_identity_mutation(
+                &root,
+                execution_sql,
+                &self.transaction_row_ids,
+            )
+        } else {
+            None
+        };
         match execute_unlocked_at(&root, execution_sql, self.transaction_timestamp_micros) {
             Ok(mut result) => {
                 if let Some(mutation) = row_identity_mutation {
@@ -7431,7 +8243,7 @@ fn describe_unlocked(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     if is_alter(sql) {
         return Ok(empty_result());
     }
-    if is_drop(sql) {
+    if is_drop(sql) || is_truncate(sql) {
         return Ok(empty_result());
     }
     if is_insert(sql) {
@@ -7465,6 +8277,9 @@ fn execute_one_at(
     }
     if is_drop(sql) {
         return execute_drop(data_dir, sql);
+    }
+    if is_truncate(sql) {
+        return execute_truncate(data_dir, sql);
     }
     if is_schema_columns_query(sql) {
         return schema_columns(data_dir, sql);
@@ -7863,6 +8678,12 @@ fn rewrite_transaction_timestamp(sql: &str, timestamp_micros: i64) -> String {
 fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     let lower = sql.to_ascii_lowercase();
     let mut at = skip_keyword(&lower, 0, "create")?;
+    if lower[at..].trim_start().starts_with("index")
+        || lower[at..].trim_start().starts_with("unique index")
+    {
+        // Indexes are not materialized yet, but migrations emit them.
+        return Ok(empty_result());
+    }
     at = skip_keyword(&lower, at, "table")?;
     let if_not_exists = lower[at..].starts_with("if not exists");
     if if_not_exists {
@@ -7878,12 +8699,12 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     }
     let open = skip_space(sql, name_end);
     if sql.as_bytes().get(open) != Some(&b'(') {
+        if lower[open..].starts_with("as") {
+            return Err(Error::new("CREATE TABLE AS SELECT is not implemented"));
+        }
         return Err(Error::new("CREATE TABLE requires a column list"));
     }
     let (body, end) = parenthesized(sql, open)?;
-    if !sql[end..].trim().is_empty() {
-        return Err(Error::new("unsupported CREATE TABLE clause"));
-    }
     let mut columns = Vec::new();
     let mut schema_options = Vec::new();
     let mut primary_key_columns = Vec::<(Vec<String>, Option<String>, (bool, bool))>::new();
@@ -7927,8 +8748,11 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             .map_or(definition.len(), |relative| type_start + relative);
         let type_name = definition[type_start..type_end].to_ascii_lowercase();
         let type_tag = postgres_type_tag(&type_name)?;
-        let default_expr = if let Some(default_at) = find_keyword_outside(definition, 0, "default")
-        {
+        let default_at = find_keyword_outside(definition, 0, "default").filter(|default_at| {
+            find_keyword_outside(definition, 0, "references")
+                .is_none_or(|references_at| *default_at < references_at)
+        });
+        let default_expr = if let Some(default_at) = default_at {
             let value_start = skip_space(definition, default_at + "default".len());
             let value_end = ["not null", "unique", "primary key", "references", "check"]
                 .iter()
@@ -7942,7 +8766,8 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
                     "DEFAULT requires a supported literal expression",
                 ));
             }
-            parse_literal(expression)?;
+            let default_value = parse_default_at(expression, None)?;
+            coerce_value(default_value, type_tag, &column_name)?;
             Some(expression.to_string())
         } else {
             None
@@ -7975,12 +8800,33 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             unique_deferred: !primary_key && unique_timing.1,
             reference: reference.as_ref().map(|reference| reference.target.clone()),
             reference_name,
+            reference_match_full: reference
+                .as_ref()
+                .is_some_and(|reference| reference.match_full),
             on_delete_cascade: reference
                 .as_ref()
                 .is_some_and(|reference| reference.on_delete_cascade),
+            on_delete_set_null: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_delete_set_null),
+            on_delete_set_default: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_delete_set_default),
+            on_delete_restrict: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_delete_restrict),
             on_update_cascade: reference
                 .as_ref()
                 .is_some_and(|reference| reference.on_update_cascade),
+            on_update_set_null: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_update_set_null),
+            on_update_set_default: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_update_set_default),
+            on_update_restrict: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_update_restrict),
             reference_deferrable: reference
                 .as_ref()
                 .is_some_and(|reference| reference.deferrable),
@@ -7996,6 +8842,7 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             type_tag,
         });
     }
+    let (timestamp_index, partition_by) = parse_create_table_tail(&sql[end..], &columns)?;
     for (names, constraint_name, (deferrable, initially_deferred)) in unique_columns {
         let name = names.join("_");
         let constraint_name =
@@ -8046,8 +8893,15 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
                 .position(|column| column.name.eq_ignore_ascii_case(name))
                 .ok_or_else(|| Error::new(format!("FOREIGN KEY column `{name}` does not exist")))?;
             schema_options[index].reference = Some(format!("{parent}.{target}"));
+            schema_options[index].reference_match_full = reference.match_full;
             schema_options[index].on_delete_cascade = reference.on_delete_cascade;
+            schema_options[index].on_delete_set_null = reference.on_delete_set_null;
+            schema_options[index].on_delete_set_default = reference.on_delete_set_default;
+            schema_options[index].on_delete_restrict = reference.on_delete_restrict;
             schema_options[index].on_update_cascade = reference.on_update_cascade;
+            schema_options[index].on_update_set_null = reference.on_update_set_null;
+            schema_options[index].on_update_set_default = reference.on_update_set_default;
+            schema_options[index].on_update_restrict = reference.on_update_restrict;
             schema_options[index].reference_deferrable = reference.deferrable;
             schema_options[index].reference_initially_deferred = reference.initially_deferred;
             schema_options[index].reference_deferred = reference.initially_deferred;
@@ -8172,8 +9026,14 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             return Ok(empty_result());
         }
         let staging_root = create_staging_database(data_dir)?;
-        let staged_result = create_table(&staging_root, &table_name, &columns)
-            .and_then(|()| persist_schema_options(&staging_root, &table_name, &metadata));
+        let staged_result = create_table_with_layout(
+            &staging_root,
+            &table_name,
+            &columns,
+            timestamp_index,
+            partition_by,
+        )
+        .and_then(|()| persist_schema_options(&staging_root, &table_name, &metadata));
         if let Err(error) = staged_result {
             let _ = fs::remove_dir_all(&staging_root);
             return Err(error);
@@ -8181,7 +9041,13 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         publish_staged_database(data_dir, &staging_root)?;
         return Ok(empty_result());
     }
-    match create_table(data_dir, &table_name, &columns) {
+    match create_table_with_layout(
+        data_dir,
+        &table_name,
+        &columns,
+        timestamp_index,
+        partition_by,
+    ) {
         Ok(()) => Ok(empty_result()),
         Err(error) if if_not_exists && open_table(data_dir, &table_name).is_ok() => {
             let _ = error;
@@ -8200,12 +9066,30 @@ fn execute_alter(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     let (table_name, table_end) = read_identifier(trimmed, at)?;
     let table_name = table_name.to_ascii_lowercase();
     at = skip_space(trimmed, table_end);
+    if lower[at..].starts_with("rename")
+        && lower[at + "rename".len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
+    {
+        return execute_alter_rename(data_dir, &table_name, &trimmed[at..]);
+    }
     if lower[at..].starts_with("drop")
         && lower[at + "drop".len()..]
             .chars()
             .next()
             .is_none_or(char::is_whitespace)
     {
+        let drop_at = skip_space(trimmed, at + "drop".len());
+        let drop_lower = trimmed[drop_at..].to_ascii_lowercase();
+        if drop_lower.starts_with("column")
+            && drop_lower["column".len()..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+        {
+            return execute_alter_drop_column(data_dir, &table_name, &trimmed[at..]);
+        }
         return execute_alter_drop_constraint(data_dir, &table_name, &trimmed[at..]);
     }
     at = skip_keyword(&lower, at, "add")?;
@@ -8293,7 +9177,7 @@ fn execute_alter(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     let default_value = option
         .default_expr
         .as_deref()
-        .map(parse_literal)
+        .map(|expression| parse_default_at(expression, None))
         .transpose()?
         .map(|value| coerce_value(value, column.type_tag, &column.name))
         .transpose()?;
@@ -8314,6 +9198,309 @@ fn execute_alter(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
                 Ok(())
             } else {
                 persist_schema_options(&staging_root, &table_name, &[(column.name.clone(), option)])
+            }
+        });
+    if let Err(error) = staged_result {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+    publish_staged_database(data_dir, &staging_root)?;
+    Ok(empty_result())
+}
+
+fn execute_alter_rename(
+    data_dir: &Path,
+    table_name: &str,
+    definition: &str,
+) -> Result<QueryResult, Error> {
+    let lower = definition.to_ascii_lowercase();
+    let mut at = skip_keyword(&lower, 0, "rename")?;
+    at = skip_space(definition, at);
+    let rename_column = lower[at..].starts_with("column")
+        && lower[at + "column".len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace);
+    if rename_column {
+        at = skip_space(definition, at + "column".len());
+    }
+    let rename_to_only = !rename_column
+        && lower[at..].starts_with("to")
+        && lower[at + "to".len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace);
+    let (old_name, new_name, new_end) = if rename_to_only {
+        let new_at = skip_space(definition, at + "to".len());
+        let (new_name, new_end) = read_identifier(definition, new_at)?;
+        (table_name.to_string(), new_name, new_end)
+    } else {
+        let (old_name, old_end) = read_identifier(definition, at)?;
+        at = skip_keyword(&lower, old_end, "to")?;
+        at = skip_space(definition, at);
+        let (new_name, new_end) = read_identifier(definition, at)?;
+        (old_name, new_name, new_end)
+    };
+    if !definition[new_end..].trim().is_empty() {
+        return Err(Error::new("unsupported ALTER TABLE RENAME clause"));
+    }
+    let old_name = old_name.to_ascii_lowercase();
+    let new_name = new_name.to_ascii_lowercase();
+    if table_name == SCHEMA_DEFAULTS_TABLE || new_name == SCHEMA_DEFAULTS_TABLE {
+        return Err(Error::new(
+            "table name is reserved for native schema defaults",
+        ));
+    }
+    let table = open_table(data_dir, table_name)?;
+    let staging_root = create_staging_database(data_dir)?;
+    let staged_result = if rename_column {
+        let Some(column_index) = table.column_index(&old_name) else {
+            let _ = fs::remove_dir_all(&staging_root);
+            return Err(Error::new(format!(
+                "column `{old_name}` of relation `{table_name}` does not exist"
+            )));
+        };
+        if table.column_index(&new_name).is_some() {
+            let _ = fs::remove_dir_all(&staging_root);
+            return Err(Error::new(format!(
+                "column `{new_name}` of relation `{table_name}` already exists"
+            )));
+        }
+        let definitions = table
+            .meta
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| ColumnDefinition {
+                name: if index == column_index {
+                    new_name.clone()
+                } else {
+                    column.name.clone()
+                },
+                type_tag: column.raw_type,
+            })
+            .collect::<Vec<_>>();
+        let rows = (0..table.row_count())
+            .map(|row_index| {
+                table
+                    .columns
+                    .iter()
+                    .map(|values| values[row_index].clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let options = load_schema_options(data_dir, table_name, &table)?;
+        let metadata = definitions
+            .iter()
+            .zip(&options)
+            .filter(|(_, option)| !option.is_empty())
+            .map(|(column, option)| (column.name.clone(), option.clone()))
+            .collect::<Vec<_>>();
+        replace_table_schema(&staging_root, table_name, &definitions, &rows).and_then(|()| {
+            if staging_root.join("db").join(SCHEMA_DEFAULTS_TABLE).exists() {
+                replace_schema_catalog_options(&staging_root, table_name, &metadata)
+            } else if metadata.is_empty() {
+                Ok(())
+            } else {
+                persist_schema_options(&staging_root, table_name, &metadata)
+            }
+        })
+    } else {
+        if table_name == new_name {
+            Ok(())
+        } else if open_table(data_dir, &new_name).is_ok() {
+            Err(Error::new(format!("relation `{new_name}` already exists")))
+        } else {
+            let definitions = table
+                .meta
+                .columns
+                .iter()
+                .map(|column| ColumnDefinition {
+                    name: column.name.clone(),
+                    type_tag: column.raw_type,
+                })
+                .collect::<Vec<_>>();
+            let rows = (0..table.row_count())
+                .map(|row_index| {
+                    table
+                        .columns
+                        .iter()
+                        .map(|values| values[row_index].clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let options = load_schema_options(data_dir, table_name, &table)?;
+            let metadata = definitions
+                .iter()
+                .zip(&options)
+                .filter(|(_, option)| !option.is_empty())
+                .map(|(column, option)| (column.name.clone(), option.clone()))
+                .collect::<Vec<_>>();
+            create_table(&staging_root, &new_name, &definitions)
+                .and_then(|()| {
+                    for row in &rows {
+                        append_fixed_row(&staging_root, &new_name, row)?;
+                    }
+                    if staging_root.join("db").join(SCHEMA_DEFAULTS_TABLE).exists() {
+                        replace_schema_catalog_options(&staging_root, table_name, &[])?;
+                        replace_schema_catalog_options(&staging_root, &new_name, &metadata)
+                    } else if metadata.is_empty() {
+                        Ok(())
+                    } else {
+                        persist_schema_options(&staging_root, &new_name, &metadata)
+                    }
+                })
+                .and_then(|()| drop_table(&staging_root, table_name))
+        }
+    };
+    if let Err(error) = staged_result {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+    publish_staged_database(data_dir, &staging_root)?;
+    Ok(empty_result())
+}
+
+fn execute_truncate(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let mut at = skip_keyword(&lower, 0, "truncate")?;
+    at = skip_space(trimmed, at);
+    if lower[at..].starts_with("table")
+        && lower[at + "table".len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
+    {
+        at = skip_space(trimmed, at + "table".len());
+    }
+    let mut tables = Vec::new();
+    loop {
+        let (name, end) = read_identifier(trimmed, at)?;
+        tables.push(name.to_ascii_lowercase());
+        at = skip_space(trimmed, end);
+        if trimmed.as_bytes().get(at) != Some(&b',') {
+            break;
+        }
+        at = skip_space(trimmed, at + 1);
+    }
+    let tail = trimmed[at..].trim().to_ascii_lowercase();
+    if !tail.is_empty()
+        && tail != "restart identity"
+        && tail != "cascade"
+        && tail != "restart identity cascade"
+    {
+        return Err(Error::new("unsupported TRUNCATE clause"));
+    }
+    let staging_root = create_staging_database(data_dir)?;
+    let staged_result = (|| {
+        for table_name in &tables {
+            let table = open_table(&staging_root, table_name)?;
+            let definitions = table
+                .meta
+                .columns
+                .iter()
+                .map(|column| ColumnDefinition {
+                    name: column.name.clone(),
+                    type_tag: column.raw_type,
+                })
+                .collect::<Vec<_>>();
+            replace_table_schema(&staging_root, table_name, &definitions, &[])?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = staged_result {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+    publish_staged_database(data_dir, &staging_root)?;
+    Ok(empty_result())
+}
+
+fn execute_alter_drop_column(
+    data_dir: &Path,
+    table_name: &str,
+    definition: &str,
+) -> Result<QueryResult, Error> {
+    let lower = definition.to_ascii_lowercase();
+    let mut at = skip_keyword(&lower, 0, "drop")?;
+    at = skip_keyword(&lower, at, "column")?;
+    at = skip_space(definition, at);
+    let if_exists = lower[at..].starts_with("if exists")
+        && lower[at + "if exists".len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace);
+    if if_exists {
+        at = skip_space(definition, at + "if exists".len());
+    }
+    let (column_name, end) = read_identifier(definition, at)?;
+    if !definition[end..].trim().is_empty() {
+        return Err(Error::new("unsupported ALTER TABLE DROP COLUMN clause"));
+    }
+    let column_name = column_name.to_ascii_lowercase();
+    let table = open_table(data_dir, table_name)?;
+    let Some(column_index) = table.column_index(&column_name) else {
+        if if_exists {
+            return Ok(empty_result());
+        }
+        return Err(Error::new(format!(
+            "column `{column_name}` of relation `{table_name}` does not exist"
+        )));
+    };
+    if table.meta.columns.len() == 1 {
+        return Err(Error::new("cannot drop the only column of a table"));
+    }
+    let mut options = load_schema_options(data_dir, table_name, &table)?;
+    let option = &options[column_index];
+    if option.not_null || option.primary_key || option.unique || option.reference.is_some() {
+        return Err(Error::new(format!(
+            "cannot drop column `{column_name}` because it has dependent constraints"
+        )));
+    }
+    ensure_no_foreign_keys_to_column(data_dir, table_name, &column_name)?;
+    options.remove(column_index);
+    let definitions = table
+        .meta
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != column_index)
+        .map(|(_, column)| ColumnDefinition {
+            name: column.name.clone(),
+            type_tag: column.raw_type,
+        })
+        .collect::<Vec<_>>();
+    let rows = (0..table.row_count())
+        .map(|row_index| {
+            table
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != column_index)
+                .map(|(_, values)| values[row_index].clone())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let metadata = table
+        .meta
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != column_index)
+        .zip(&options)
+        .filter(|(_, option)| !option.is_empty())
+        .map(|((_, column), option)| (column.name.clone(), option.clone()))
+        .collect::<Vec<_>>();
+    let staging_root = create_staging_database(data_dir)?;
+    let staged_result = replace_table_schema(&staging_root, table_name, &definitions, &rows)
+        .and_then(|()| {
+            if staging_root.join("db").join(SCHEMA_DEFAULTS_TABLE).exists() {
+                replace_schema_catalog_options(&staging_root, table_name, &metadata)
+            } else if metadata.is_empty() {
+                Ok(())
+            } else {
+                persist_schema_options(&staging_root, table_name, &metadata)
             }
         });
     if let Err(error) = staged_result {
@@ -8446,9 +9633,16 @@ fn execute_alter_add_constraint(
             for ((index, target), name) in column_indexes.iter().zip(normalized).zip(&column_names)
             {
                 options[*index].reference = Some(format!("{parent_name}.{target}"));
+                options[*index].reference_match_full = reference.match_full;
                 options[*index].reference_name = Some(constraint_name.clone());
                 options[*index].on_delete_cascade = reference.on_delete_cascade;
+                options[*index].on_delete_set_null = reference.on_delete_set_null;
+                options[*index].on_delete_set_default = reference.on_delete_set_default;
+                options[*index].on_delete_restrict = reference.on_delete_restrict;
                 options[*index].on_update_cascade = reference.on_update_cascade;
+                options[*index].on_update_set_null = reference.on_update_set_null;
+                options[*index].on_update_set_default = reference.on_update_set_default;
+                options[*index].on_update_restrict = reference.on_update_restrict;
                 options[*index].reference_deferrable = reference.deferrable;
                 options[*index].reference_initially_deferred = reference.initially_deferred;
                 options[*index].reference_deferred = reference.initially_deferred;
@@ -8543,7 +9737,11 @@ fn parse_column_definition(definition: &str) -> Result<(ColumnDefinition, Schema
         .map_or(definition.len(), |relative| type_start + relative);
     let type_name = definition[type_start..type_end].to_ascii_lowercase();
     let type_tag = postgres_type_tag(&type_name)?;
-    let default_expr = if let Some(default_at) = find_keyword_outside(definition, 0, "default") {
+    let default_at = find_keyword_outside(definition, 0, "default").filter(|default_at| {
+        find_keyword_outside(definition, 0, "references")
+            .is_none_or(|references_at| *default_at < references_at)
+    });
+    let default_expr = if let Some(default_at) = default_at {
         let value_start = skip_space(definition, default_at + "default".len());
         let value_end = ["not null", "unique", "primary key", "references", "check"]
             .iter()
@@ -8557,7 +9755,7 @@ fn parse_column_definition(definition: &str) -> Result<(ColumnDefinition, Schema
                 "DEFAULT requires a supported literal expression",
             ));
         }
-        parse_literal(expression)?;
+        parse_default_at(expression, None)?;
         Some(expression.to_string())
     } else {
         None
@@ -8592,12 +9790,33 @@ fn parse_column_definition(definition: &str) -> Result<(ColumnDefinition, Schema
             unique_deferred: !primary_key && unique_timing.1,
             reference: reference.as_ref().map(|reference| reference.target.clone()),
             reference_name: named_inline_constraint(definition, "references")?,
+            reference_match_full: reference
+                .as_ref()
+                .is_some_and(|reference| reference.match_full),
             on_delete_cascade: reference
                 .as_ref()
                 .is_some_and(|reference| reference.on_delete_cascade),
+            on_delete_set_null: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_delete_set_null),
+            on_delete_set_default: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_delete_set_default),
+            on_delete_restrict: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_delete_restrict),
             on_update_cascade: reference
                 .as_ref()
                 .is_some_and(|reference| reference.on_update_cascade),
+            on_update_set_null: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_update_set_null),
+            on_update_set_default: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_update_set_default),
+            on_update_restrict: reference
+                .as_ref()
+                .is_some_and(|reference| reference.on_update_restrict),
             reference_deferrable: reference
                 .as_ref()
                 .is_some_and(|reference| reference.deferrable),
@@ -8726,48 +9945,166 @@ fn parse_references_clause(definition: &str) -> Result<Option<ReferenceDefinitio
         // SQL defaults an omitted reference target to the referenced primary key.
         (vec!["*".to_string()], target)
     };
-    let (on_delete_cascade, on_update_cascade, deferrable, initially_deferred) =
-        parse_foreign_key_actions(&tail[actions_start..])?;
+    let (
+        on_delete_cascade,
+        on_delete_set_null,
+        on_delete_set_default,
+        on_delete_restrict,
+        on_update_cascade,
+        on_update_set_null,
+        on_update_set_default,
+        on_update_restrict,
+        deferrable,
+        initially_deferred,
+        match_full,
+    ) = parse_foreign_key_actions(&tail[actions_start..])?;
     Ok(Some(ReferenceDefinition {
         target: format!(
             "{}.{}",
             table_name.to_ascii_lowercase(),
             column_names.join(",")
         ),
+        match_full,
         on_delete_cascade,
+        on_delete_set_null,
+        on_delete_set_default,
+        on_delete_restrict,
         on_update_cascade,
+        on_update_set_null,
+        on_update_set_default,
+        on_update_restrict,
         deferrable,
         initially_deferred,
     }))
 }
 
-fn parse_foreign_key_actions(tail: &str) -> Result<(bool, bool, bool, bool), Error> {
+type ForeignKeyActions = (
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+);
+
+fn parse_foreign_key_actions(tail: &str) -> Result<ForeignKeyActions, Error> {
     let tokens = tail.split_whitespace().collect::<Vec<_>>();
     let mut on_delete_cascade = false;
+    let mut on_delete_set_null = false;
+    let mut on_delete_set_default = false;
+    let mut on_delete_restrict = false;
     let mut on_update_cascade = false;
+    let mut on_update_set_null = false;
+    let mut on_update_set_default = false;
+    let mut on_update_restrict = false;
     let mut deferrable = false;
     let mut initially_deferred = false;
+    let mut match_full = false;
+    let mut match_clause_seen = false;
     let mut at = 0;
     while at < tokens.len() {
         if tokens[at].eq_ignore_ascii_case("on") {
             if at + 2 >= tokens.len() {
                 return Err(Error::new("unsupported FOREIGN KEY action"));
             }
-            let action = if tokens[at + 1].eq_ignore_ascii_case("delete") {
-                &mut on_delete_cascade
+            if tokens[at + 1].eq_ignore_ascii_case("delete") {
+                if on_delete_cascade
+                    || on_delete_set_null
+                    || on_delete_set_default
+                    || on_delete_restrict
+                {
+                    return Err(Error::new("only one ON DELETE/UPDATE action is supported"));
+                }
+                if tokens[at + 2].eq_ignore_ascii_case("cascade") {
+                    on_delete_cascade = true;
+                    at += 3;
+                    continue;
+                }
+                if tokens[at + 2].eq_ignore_ascii_case("restrict") {
+                    on_delete_restrict = true;
+                    at += 3;
+                    continue;
+                }
+                if tokens[at + 2].eq_ignore_ascii_case("no")
+                    && tokens
+                        .get(at + 3)
+                        .is_some_and(|token| token.eq_ignore_ascii_case("action"))
+                {
+                    at += 4;
+                    continue;
+                }
+                if tokens[at + 2].eq_ignore_ascii_case("set")
+                    && tokens
+                        .get(at + 3)
+                        .is_some_and(|token| token.eq_ignore_ascii_case("null"))
+                {
+                    on_delete_set_null = true;
+                    at += 4;
+                    continue;
+                }
+                if tokens[at + 2].eq_ignore_ascii_case("set")
+                    && tokens
+                        .get(at + 3)
+                        .is_some_and(|token| token.eq_ignore_ascii_case("default"))
+                {
+                    on_delete_set_default = true;
+                    at += 4;
+                    continue;
+                }
+                return Err(Error::new("unsupported FOREIGN KEY action"));
             } else if tokens[at + 1].eq_ignore_ascii_case("update") {
-                &mut on_update_cascade
+                if on_update_cascade
+                    || on_update_set_null
+                    || on_update_set_default
+                    || on_update_restrict
+                {
+                    return Err(Error::new("only one ON DELETE/UPDATE action is supported"));
+                }
+                if tokens[at + 2].eq_ignore_ascii_case("cascade") {
+                    on_update_cascade = true;
+                    at += 3;
+                    continue;
+                }
+                if tokens[at + 2].eq_ignore_ascii_case("restrict") {
+                    on_update_restrict = true;
+                    at += 3;
+                    continue;
+                }
+                if tokens[at + 2].eq_ignore_ascii_case("no")
+                    && tokens
+                        .get(at + 3)
+                        .is_some_and(|token| token.eq_ignore_ascii_case("action"))
+                {
+                    at += 4;
+                    continue;
+                }
+                if tokens[at + 2].eq_ignore_ascii_case("set")
+                    && tokens
+                        .get(at + 3)
+                        .is_some_and(|token| token.eq_ignore_ascii_case("null"))
+                {
+                    on_update_set_null = true;
+                    at += 4;
+                    continue;
+                }
+                if tokens[at + 2].eq_ignore_ascii_case("set")
+                    && tokens
+                        .get(at + 3)
+                        .is_some_and(|token| token.eq_ignore_ascii_case("default"))
+                {
+                    on_update_set_default = true;
+                    at += 4;
+                    continue;
+                }
+                return Err(Error::new("unsupported FOREIGN KEY action"));
             } else {
                 return Err(Error::new("unsupported FOREIGN KEY action"));
-            };
-            if !tokens[at + 2].eq_ignore_ascii_case("cascade") || *action {
-                return Err(Error::new(
-                    "only one ON DELETE/UPDATE CASCADE action is supported",
-                ));
             }
-            *action = true;
-            at += 3;
-            continue;
         }
         if tokens[at].eq_ignore_ascii_case("deferrable") {
             deferrable = true;
@@ -8798,6 +10135,26 @@ fn parse_foreign_key_actions(tail: &str) -> Result<(bool, bool, bool, bool), Err
             at += 2;
             continue;
         }
+        if tokens[at].eq_ignore_ascii_case("match") {
+            if match_clause_seen {
+                return Err(Error::new(
+                    "MATCH may only be specified once in a FOREIGN KEY",
+                ));
+            }
+            let Some(mode) = tokens.get(at + 1) else {
+                return Err(Error::new("MATCH requires FULL or SIMPLE"));
+            };
+            if mode.eq_ignore_ascii_case("full") {
+                match_full = true;
+            } else if mode.eq_ignore_ascii_case("simple") {
+                match_full = false;
+            } else {
+                return Err(Error::new("unsupported FOREIGN KEY MATCH mode"));
+            }
+            match_clause_seen = true;
+            at += 2;
+            continue;
+        }
         return Err(Error::new("unsupported FOREIGN KEY action"));
     }
     if initially_deferred && !deferrable {
@@ -8805,9 +10162,16 @@ fn parse_foreign_key_actions(tail: &str) -> Result<(bool, bool, bool, bool), Err
     }
     Ok((
         on_delete_cascade,
+        on_delete_set_null,
+        on_delete_set_default,
+        on_delete_restrict,
         on_update_cascade,
+        on_update_set_null,
+        on_update_set_default,
+        on_update_restrict,
         deferrable,
         initially_deferred,
+        match_full,
     ))
 }
 
@@ -9049,12 +10413,28 @@ fn create_schema_catalog(data_dir: &Path) -> Result<(), Error> {
 }
 
 fn encode_schema_options(options: &SchemaOptions) -> String {
-    let has_cascade_action = options.on_delete_cascade || options.on_update_cascade;
+    let has_foreign_key_action = options.on_delete_cascade
+        || options.on_delete_set_null
+        || options.on_delete_set_default
+        || options.on_delete_restrict
+        || options.on_update_cascade
+        || options.on_update_set_null
+        || options.on_update_set_default
+        || options.on_update_restrict
+        || options.reference_match_full;
     let has_names = options.primary_key_name.is_some()
         || options.unique_name.is_some()
         || options.reference_name.is_some();
     let has_key_timing = options.primary_key_deferrable || options.unique_deferrable;
-    if has_key_timing {
+    if options.on_delete_set_null
+        || options.on_update_set_null
+        || options.on_delete_set_default
+        || options.on_update_set_default
+        || options.on_delete_restrict
+        || options.on_update_restrict
+        || options.reference_match_full
+        || has_key_timing
+    {
         let timing = |deferrable: bool, initially: bool, current: bool| {
             if !deferrable {
                 ("", "", "")
@@ -9086,16 +10466,8 @@ fn encode_schema_options(options: &SchemaOptions) -> String {
             options.primary_key_name.as_deref().unwrap_or(""),
             options.unique_name.as_deref().unwrap_or(""),
             options.reference_name.as_deref().unwrap_or(""),
-            if options.on_delete_cascade {
-                "CASCADE"
-            } else {
-                ""
-            },
-            if options.on_update_cascade {
-                "CASCADE"
-            } else {
-                ""
-            },
+            encoded_on_delete_action(options),
+            encoded_on_update_action(options),
             fk_deferrability,
             fk_initially,
             fk_current,
@@ -9106,11 +10478,26 @@ fn encode_schema_options(options: &SchemaOptions) -> String {
             uq_initially,
             uq_current,
         ];
-        let mut encoded = String::from("@QDBMETA6|");
+        let mut encoded = String::from(if options.reference_match_full {
+            "@QDBMETA11|"
+        } else if options.on_delete_restrict || options.on_update_restrict {
+            "@QDBMETA10|"
+        } else if options.on_update_set_default {
+            "@QDBMETA9|"
+        } else if options.on_delete_set_default {
+            "@QDBMETA8|"
+        } else if options.on_delete_set_null || options.on_update_set_null {
+            "@QDBMETA7|"
+        } else {
+            "@QDBMETA6|"
+        });
         for field in fields {
             encoded.push_str(&field.len().to_string());
             encoded.push(':');
             encoded.push_str(field);
+        }
+        if options.reference_match_full {
+            encoded.push_str("4:FULL");
         }
         encoded
     } else if options.reference_deferrable
@@ -9121,16 +10508,8 @@ fn encode_schema_options(options: &SchemaOptions) -> String {
             options.primary_key_name.as_deref().unwrap_or(""),
             options.unique_name.as_deref().unwrap_or(""),
             options.reference_name.as_deref().unwrap_or(""),
-            if options.on_delete_cascade {
-                "CASCADE"
-            } else {
-                ""
-            },
-            if options.on_update_cascade {
-                "CASCADE"
-            } else {
-                ""
-            },
+            encoded_on_delete_action(options),
+            encoded_on_update_action(options),
             "DEFERRABLE",
             if options.reference_initially_deferred {
                 "DEFERRED"
@@ -9156,16 +10535,8 @@ fn encode_schema_options(options: &SchemaOptions) -> String {
             options.primary_key_name.as_deref().unwrap_or(""),
             options.unique_name.as_deref().unwrap_or(""),
             options.reference_name.as_deref().unwrap_or(""),
-            if options.on_delete_cascade {
-                "CASCADE"
-            } else {
-                ""
-            },
-            if options.on_update_cascade {
-                "CASCADE"
-            } else {
-                ""
-            },
+            encoded_on_delete_action(options),
+            encoded_on_update_action(options),
             "DEFERRABLE",
             if options.reference_initially_deferred {
                 "DEFERRED"
@@ -9180,22 +10551,14 @@ fn encode_schema_options(options: &SchemaOptions) -> String {
             encoded.push_str(field);
         }
         encoded
-    } else if has_cascade_action {
+    } else if has_foreign_key_action {
         let fields = [
             options.default_expr.as_deref().unwrap_or(""),
             options.primary_key_name.as_deref().unwrap_or(""),
             options.unique_name.as_deref().unwrap_or(""),
             options.reference_name.as_deref().unwrap_or(""),
-            if options.on_delete_cascade {
-                "CASCADE"
-            } else {
-                ""
-            },
-            if options.on_update_cascade {
-                "CASCADE"
-            } else {
-                ""
-            },
+            encoded_on_delete_action(options),
+            encoded_on_update_action(options),
         ];
         let mut encoded = String::from("@QDBMETA3|");
         for field in fields {
@@ -9226,6 +10589,34 @@ fn encode_schema_options(options: &SchemaOptions) -> String {
     }
 }
 
+fn encoded_on_delete_action(options: &SchemaOptions) -> &'static str {
+    if options.on_delete_cascade {
+        "CASCADE"
+    } else if options.on_delete_set_null {
+        "SET NULL"
+    } else if options.on_delete_set_default {
+        "SET DEFAULT"
+    } else if options.on_delete_restrict {
+        "RESTRICT"
+    } else {
+        ""
+    }
+}
+
+fn encoded_on_update_action(options: &SchemaOptions) -> &'static str {
+    if options.on_update_cascade {
+        "CASCADE"
+    } else if options.on_update_set_null {
+        "SET NULL"
+    } else if options.on_update_set_default {
+        "SET DEFAULT"
+    } else if options.on_update_restrict {
+        "RESTRICT"
+    } else {
+        ""
+    }
+}
+
 type DecodedSchemaMetadata = (
     Option<String>,
     Option<String>,
@@ -9242,13 +10633,41 @@ type DecodedSchemaMetadata = (
     bool,
     bool,
     bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
 );
-type ForeignKeyMembers = (Vec<(usize, String)>, bool);
+type ForeignKeyMembers = (Vec<(usize, String)>, bool, bool);
 
 fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Error> {
-    if let Some(mut tail) = expression.strip_prefix("@QDBMETA6|") {
-        let mut fields = Vec::with_capacity(15);
-        for _ in 0..15 {
+    let metadata_v11 = expression.strip_prefix("@QDBMETA11|");
+    let metadata_v10 = expression.strip_prefix("@QDBMETA10|");
+    let metadata_v9 = expression.strip_prefix("@QDBMETA9|");
+    let metadata_v8 = expression.strip_prefix("@QDBMETA8|");
+    let metadata_v7 = expression.strip_prefix("@QDBMETA7|");
+    let metadata_v6 = expression.strip_prefix("@QDBMETA6|");
+    if let Some(mut tail) = metadata_v11
+        .or(metadata_v10)
+        .or(metadata_v9)
+        .or(metadata_v8)
+        .or(metadata_v7)
+        .or(metadata_v6)
+    {
+        let supports_set_default = metadata_v8.is_some()
+            || metadata_v9.is_some()
+            || metadata_v10.is_some()
+            || metadata_v11.is_some();
+        let supports_update_set_default =
+            metadata_v9.is_some() || metadata_v10.is_some() || metadata_v11.is_some();
+        let supports_restrict = metadata_v10.is_some() || metadata_v11.is_some();
+        let supports_set_null = metadata_v7.is_some() || supports_set_default;
+        let field_count = if metadata_v11.is_some() { 16 } else { 15 };
+        let mut fields = Vec::with_capacity(field_count);
+        for _ in 0..field_count {
             let colon = tail
                 .find(':')
                 .ok_or_else(|| Error::new("native schema metadata is truncated"))?;
@@ -9281,6 +10700,7 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
         let uq_deferrability = fields.next().unwrap();
         let uq_initially = fields.next().unwrap();
         let uq_current = fields.next().unwrap();
+        let match_mode = fields.next();
         let valid_timing = |kind: &str, initially: &str, current: &str| {
             if kind.is_empty() {
                 initially.is_empty() && current.is_empty()
@@ -9290,8 +10710,17 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
                     && matches!(current, "DEFERRED" | "IMMEDIATE")
             }
         };
-        if (!on_delete.is_empty() && on_delete != "CASCADE")
-            || (!on_update.is_empty() && on_update != "CASCADE")
+        if (!on_delete.is_empty()
+            && on_delete != "CASCADE"
+            && !(supports_set_null && on_delete == "SET NULL")
+            && !(supports_set_default && on_delete == "SET DEFAULT")
+            && !(supports_restrict && on_delete == "RESTRICT"))
+            || (!on_update.is_empty()
+                && on_update != "CASCADE"
+                && !(supports_set_null && on_update == "SET NULL")
+                && !(supports_update_set_default && on_update == "SET DEFAULT")
+                && !(supports_restrict && on_update == "RESTRICT"))
+            || (metadata_v11.is_some() && match_mode.as_deref() != Some("FULL"))
             || !valid_timing(&fk_deferrability, &fk_initially, &fk_current)
             || !valid_timing(&pk_deferrability, &pk_initially, &pk_current)
             || !valid_timing(&uq_deferrability, &uq_initially, &uq_current)
@@ -9304,7 +10733,9 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
             (!unique.is_empty()).then_some(unique),
             (!reference.is_empty()).then_some(reference),
             on_delete == "CASCADE",
+            on_delete == "SET NULL",
             on_update == "CASCADE",
+            on_update == "SET NULL",
             !fk_deferrability.is_empty(),
             fk_initially == "DEFERRED",
             fk_current == "DEFERRED",
@@ -9314,6 +10745,11 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
             !uq_deferrability.is_empty(),
             uq_initially == "DEFERRED",
             uq_current == "DEFERRED",
+            on_delete == "SET DEFAULT",
+            on_update == "SET DEFAULT",
+            on_delete == "RESTRICT",
+            on_update == "RESTRICT",
+            metadata_v11.is_some(),
         ));
     }
     if let Some(mut tail) = expression.strip_prefix("@QDBMETA5|") {
@@ -9359,10 +10795,17 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
             (!unique.is_empty()).then_some(unique),
             (!reference.is_empty()).then_some(reference),
             on_delete == "CASCADE",
+            false,
             on_update == "CASCADE",
+            false,
             true,
             initially == "DEFERRED",
             current == "DEFERRED",
+            false,
+            false,
+            false,
+            false,
+            false,
             false,
             false,
             false,
@@ -9412,10 +10855,17 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
             (!unique.is_empty()).then_some(unique),
             (!reference.is_empty()).then_some(reference),
             on_delete == "CASCADE",
+            false,
             on_update == "CASCADE",
+            false,
             true,
             initially == "DEFERRED",
             initially == "DEFERRED",
+            false,
+            false,
+            false,
+            false,
+            false,
             false,
             false,
             false,
@@ -9467,7 +10917,14 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
             (!unique.is_empty()).then_some(unique),
             (!reference.is_empty()).then_some(reference),
             on_delete == "CASCADE",
+            false,
             on_update == "CASCADE",
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
             false,
             false,
             false,
@@ -9496,6 +10953,13 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
             false,
             false,
             false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
         ));
     }
     Ok((
@@ -9503,6 +10967,13 @@ fn decode_schema_options(expression: &str) -> Result<DecodedSchemaMetadata, Erro
         None,
         None,
         None,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
         false,
         false,
         false,
@@ -9564,7 +11035,9 @@ fn load_schema_options(
             unique_name,
             reference_name,
             on_delete_cascade,
+            on_delete_set_null,
             on_update_cascade,
+            on_update_set_null,
             reference_deferrable,
             reference_initially_deferred,
             reference_deferred,
@@ -9574,6 +11047,11 @@ fn load_schema_options(
             unique_deferrable,
             unique_initially_deferred,
             unique_deferred,
+            on_delete_set_default,
+            on_update_set_default,
+            on_delete_restrict,
+            on_update_restrict,
+            reference_match_full,
         ) = match &table.columns[expression_index][row_index] {
             Scalar::Text(expression) => decode_schema_options(expression)?,
             _ => {
@@ -9632,8 +11110,15 @@ fn load_schema_options(
             unique_deferred,
             reference,
             reference_name,
+            reference_match_full,
             on_delete_cascade,
+            on_delete_set_null,
+            on_delete_set_default,
+            on_delete_restrict,
+            on_update_set_default,
             on_update_cascade,
+            on_update_set_null,
+            on_update_restrict,
             reference_deferrable,
             reference_initially_deferred,
             reference_deferred,
@@ -9753,7 +11238,14 @@ fn execute_alter_drop_constraint(
                 options[column_index].reference = None;
                 options[column_index].reference_name = None;
                 options[column_index].on_delete_cascade = false;
+                options[column_index].on_delete_set_null = false;
+                options[column_index].on_delete_set_default = false;
+                options[column_index].on_delete_restrict = false;
                 options[column_index].on_update_cascade = false;
+                options[column_index].on_update_set_null = false;
+                options[column_index].on_update_set_default = false;
+                options[column_index].on_update_restrict = false;
+                options[column_index].reference_match_full = false;
             }
             _ => unreachable!(),
         }
@@ -9881,6 +11373,7 @@ fn validate_no_references_to_deleted_rows(
     data_dir: &Path,
     target_table: &str,
     parent: &Table,
+    is_update: bool,
     deleted_rows: &[Vec<Scalar>],
     remaining_parent_rows: &[Vec<Scalar>],
 ) -> Result<(), Error> {
@@ -9914,8 +11407,11 @@ fn validate_no_references_to_deleted_rows(
         let Scalar::Text(metadata) = &catalog.columns[expression_index][row_index] else {
             continue;
         };
-        let (_, _, _, _, _, _, deferrable, _, deferred, ..) = decode_schema_options(metadata)?;
-        if deferrable && deferred {
+        let decoded = decode_schema_options(metadata)?;
+        let deferrable = decoded.8;
+        let deferred = decoded.10;
+        let restricted = if is_update { decoded.20 } else { decoded.19 };
+        if deferrable && deferred && !restricted {
             continue;
         }
         let Scalar::Text(child_table_name) = &catalog.columns[table_index][row_index] else {
@@ -9992,19 +11488,95 @@ fn remove_schema_defaults(data_dir: &Path, table_name: &str) -> Result<(), Error
     Ok(())
 }
 
+/// Parses the QuestDB `CREATE TABLE` tail: `[TIMESTAMP(col)] [PARTITION BY unit]`.
+fn parse_create_table_tail(tail: &str, columns: &[ColumnDefinition]) -> Result<(i32, i32), Error> {
+    let mut rest = tail.trim();
+    let mut timestamp_index = -1_i32;
+    let mut partition_by = qdb_types::PARTITION_BY_NONE;
+    if rest.to_ascii_lowercase().starts_with("timestamp") {
+        let after = rest["timestamp".len()..].trim_start();
+        if !after.starts_with('(') {
+            return Err(Error::new("TIMESTAMP clause requires a column name"));
+        }
+        let close = after
+            .find(')')
+            .ok_or_else(|| Error::new("TIMESTAMP clause requires a closing parenthesis"))?;
+        let name = after[1..close].trim();
+        let index = columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                Error::new(format!(
+                    "designated timestamp column `{name}` does not exist"
+                ))
+            })?;
+        if columns[index].type_tag != TAG_TIMESTAMP {
+            return Err(Error::new(format!(
+                "designated timestamp column `{name}` must be TIMESTAMP"
+            )));
+        }
+        timestamp_index = index as i32;
+        rest = after[close + 1..].trim_start();
+    }
+    if rest.to_ascii_lowercase().starts_with("partition") {
+        let after = rest["partition".len()..].trim_start();
+        let lowered = after.to_ascii_lowercase();
+        if !lowered.starts_with("by") {
+            return Err(Error::new("PARTITION requires BY"));
+        }
+        let after_by = after["by".len()..].trim_start();
+        let unit = after_by
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        partition_by = match unit.as_str() {
+            "none" => qdb_types::PARTITION_BY_NONE,
+            "day" => qdb_types::PARTITION_BY_DAY,
+            "month" => qdb_types::PARTITION_BY_MONTH,
+            "year" => qdb_types::PARTITION_BY_YEAR,
+            "hour" => qdb_types::PARTITION_BY_HOUR,
+            "week" => qdb_types::PARTITION_BY_WEEK,
+            _ => {
+                return Err(Error::new(format!(
+                    "unsupported PARTITION BY unit `{unit}`"
+                )))
+            }
+        };
+        if partition_by != qdb_types::PARTITION_BY_NONE && timestamp_index < 0 {
+            return Err(Error::new(
+                "partitioning is possible only on tables with designated timestamps",
+            ));
+        }
+        rest = &after_by[unit.len()..];
+    }
+    if !rest.trim().is_empty() {
+        return Err(Error::new("unsupported CREATE TABLE clause"));
+    }
+    Ok((timestamp_index, partition_by))
+}
+
 fn postgres_type_tag(name: &str) -> Result<i32, Error> {
     match name {
-        "bigserial" | "bigint" | "int8" => Ok(qdb_types::TAG_LONG),
+        "bigserial" | "bigint" | "int8" | "long" => Ok(qdb_types::TAG_LONG),
         "serial" | "integer" | "int" | "int4" => Ok(qdb_types::TAG_INT),
         "smallserial" | "smallint" | "int2" => Ok(qdb_types::TAG_SHORT),
         "boolean" | "bool" => Ok(qdb_types::TAG_BOOLEAN),
         "text" | "varchar" | "character" | "char" | "string" => Ok(qdb_types::TAG_STRING),
+        // SYMBOL is QuestDB's low-cardinality text type. The current writer
+        // stores text columns as STRING, so accept the name and preserve text
+        // semantics instead of rejecting SQL written for QuestDB.
+        "symbol" => Ok(qdb_types::TAG_STRING),
+        "long256" => Ok(qdb_types::TAG_LONG256),
+        // QuestDB 10.1.0 maps BYTEA to STRING (`ColumnType.nameTypeMap`), so
+        // accept the PostgreSQL spelling and store text with the same layout.
+        "bytea" => Ok(qdb_types::TAG_STRING),
         "timestamp" | "timestamptz" => Ok(qdb_types::TAG_TIMESTAMP),
         "date" => Ok(qdb_types::TAG_DATE),
         "double" | "float8" | "numeric" | "decimal" => Ok(qdb_types::TAG_DOUBLE),
         "real" | "float" | "float4" => Ok(qdb_types::TAG_FLOAT),
         other => Err(Error::new(format!(
-            "unsupported PostgreSQL column type `{other}`"
+            "unsupported PostgreSQL column type `{other}` (accepted: BIGINT, LONG, INT, SMALLINT, BOOLEAN, TEXT, VARCHAR, SYMBOL, LONG256, BYTEA, TIMESTAMP, DATE, DOUBLE, REAL)"
         ))),
     }
 }
@@ -10014,11 +11586,15 @@ fn execute_insert_at(
     sql: &str,
     transaction_timestamp: Option<i64>,
 ) -> Result<QueryResult, Error> {
+    if let Some(result) = execute_insert_select(data_dir, sql, transaction_timestamp) {
+        return result;
+    }
     let parsed = parse_insert(sql)?;
     let table_name = parsed.table_name;
     let columns = parsed.columns;
     let values_sql = parsed.values;
     let returning = parsed.returning;
+    let on_conflict_nothing = parsed.on_conflict_nothing;
     let table = open_table(data_dir, &table_name)?;
     let options = load_schema_options(data_dir, &table_name, &table)?;
     let supplied_columns = match columns {
@@ -10086,7 +11662,7 @@ fn execute_insert_at(
             if !provided[index] {
                 if let Some(expression) = &option.default_expr {
                     row[index] = coerce_value(
-                        parse_literal_at(expression, transaction_timestamp)?,
+                        parse_default_at(expression, transaction_timestamp)?,
                         table.meta.columns[index].tag,
                         &table.meta.columns[index].name,
                     )?;
@@ -10106,15 +11682,39 @@ fn execute_insert_at(
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
+    if on_conflict_nothing {
+        let existing = resulting_rows.clone();
+        let mut accepted: Vec<Vec<Scalar>> = Vec::new();
+        let mut kept = Vec::with_capacity(inserted_rows.len());
+        for row in inserted_rows.drain(..) {
+            if insert_row_conflicts(&table, &options, &existing, &row)
+                || insert_row_conflicts(&table, &options, &accepted, &row)
+            {
+                continue;
+            }
+            accepted.push(row.clone());
+            kept.push(row);
+        }
+        inserted_rows = kept;
+    }
+    if inserted_rows.is_empty() {
+        return match returning {
+            Some(columns) => describe_returning(data_dir, &table_name, Some(&columns)),
+            None => Ok(empty_result()),
+        };
+    }
     resulting_rows.extend(inserted_rows.iter().cloned());
     validate_schema_rows(data_dir, &table_name, &table, &options, &resulting_rows)?;
     if inserted_rows.len() > 1 {
         if table.meta.timestamp_index != -1 {
-            return Err(Error::new(
-                "multi-row INSERT currently requires no designated timestamp",
-            ));
+            // Timestamped tables grow through ordered appends; rewriting the table would
+            // discard its designated timestamp and partitioning.
+            for row in &inserted_rows {
+                append_fixed_row(data_dir, &table_name, row)?;
+            }
+        } else {
+            replace_table_rows(data_dir, &table_name, &resulting_rows)?;
         }
-        replace_table_rows(data_dir, &table_name, &resulting_rows)?;
     } else if let Some(row) = inserted_rows.first() {
         append_fixed_row(data_dir, &table_name, row)?;
     }
@@ -10126,6 +11726,182 @@ fn execute_insert_at(
             ..empty_result()
         }),
     }
+}
+
+/// Executes `INSERT INTO t (cols) SELECT ...`. The projection is materialized
+/// first and then inserted through the regular VALUES path so defaults,
+/// RETURNING and ON CONFLICT DO NOTHING keep their semantics.
+fn execute_insert_select(
+    data_dir: &Path,
+    sql: &str,
+    transaction_timestamp: Option<i64>,
+) -> Option<Result<QueryResult, Error>> {
+    let lower = sql.trim_start().to_ascii_lowercase();
+    if !lower.starts_with("insert into") {
+        return None;
+    }
+    let select_at = find_keyword_outside(sql, 0, "select")?;
+    let values_at = find_keyword_outside(sql, 0, "values");
+    if values_at.is_some_and(|values_at| values_at < select_at) {
+        return None;
+    }
+    Some((|| {
+        let mut at = skip_keyword(&lower, 0, "insert")?;
+        at = skip_keyword(&lower, at, "into")?;
+        at = skip_space(sql, at);
+        let (table_name, table_end) = read_identifier(sql, at)?;
+        let table_name = table_name.to_ascii_lowercase();
+        at = skip_space(sql, table_end);
+        let columns = if sql.as_bytes().get(at) == Some(&b'(') {
+            let (body, _) = parenthesized(sql, at)?;
+            Some(
+                split_top_level(body, b',')?
+                    .into_iter()
+                    .map(|column| {
+                        let (name, end) = read_identifier(column, 0)?;
+                        if !column[end..].trim().is_empty() {
+                            return Err(Error::new("unsupported INSERT target column"));
+                        }
+                        Ok(name.to_ascii_lowercase())
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?,
+            )
+        } else {
+            None
+        };
+        let suffix = &sql[select_at..];
+        let returning_at = find_keyword_outside(suffix, 0, "returning");
+        let conflict_at = find_keyword_outside(suffix, 0, "on conflict");
+        let select_end = [returning_at, conflict_at]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(suffix.len());
+        let select_sql = suffix[..select_end].trim();
+        let on_conflict = if let Some(conflict_at) = conflict_at {
+            let after = suffix[conflict_at + "on conflict".len()..]
+                .trim_start()
+                .to_ascii_lowercase();
+            if !after.starts_with("do nothing") {
+                return Err(Error::new("only ON CONFLICT DO NOTHING is supported"));
+            }
+            true
+        } else {
+            false
+        };
+        let returning = if let Some(returning_at) = returning_at {
+            let names = suffix[returning_at + "returning".len()..]
+                .split(',')
+                .map(|name| name.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>();
+            if names.iter().any(|name| name.is_empty()) {
+                return Err(Error::new("invalid RETURNING column list"));
+            }
+            Some(names)
+        } else {
+            None
+        };
+        let table = open_table(data_dir, &table_name)?;
+        let target_columns = columns.unwrap_or_else(|| {
+            table
+                .meta
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect()
+        });
+        let selected = execute_select(data_dir, select_sql)?;
+        if selected.columns.len() != target_columns.len() {
+            return Err(Error::new(format!(
+                "INSERT has {} target columns but SELECT returns {}",
+                target_columns.len(),
+                selected.columns.len()
+            )));
+        }
+        if selected.rows.is_empty() {
+            return match returning {
+                Some(columns) => describe_returning(data_dir, &table_name, Some(&columns)),
+                None => Ok(empty_result()),
+            };
+        }
+        let mut value_rows = Vec::with_capacity(selected.rows.len());
+        for row in &selected.rows {
+            let mut literals = Vec::with_capacity(row.len());
+            for value in row {
+                let literal = sql_literal_for_row_lock(value)
+                    .ok_or_else(|| Error::new("INSERT SELECT produced a non-finite number"))?;
+                literals.push(literal);
+            }
+            value_rows.push(format!("({})", literals.join(", ")));
+        }
+        let column_list = target_columns.join(", ");
+        let returning_sql = returning
+            .as_ref()
+            .map(|columns| format!(" RETURNING {}", columns.join(", ")))
+            .unwrap_or_default();
+        if on_conflict {
+            let mut combined: Option<QueryResult> = None;
+            for values in value_rows {
+                let statement = format!(
+                    "INSERT INTO {table_name} ({column_list}) VALUES {values}{returning_sql}"
+                );
+                match execute_insert_at(data_dir, &statement, transaction_timestamp) {
+                    Ok(result) => match &mut combined {
+                        Some(combined) => combined.rows.extend(result.rows),
+                        None => combined = Some(result),
+                    },
+                    Err(error) if error.sqlstate.as_deref() == Some("23505") => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            combined.map_or_else(
+                || match returning {
+                    Some(columns) => describe_returning(data_dir, &table_name, Some(&columns)),
+                    None => Ok(empty_result()),
+                },
+                Ok,
+            )
+        } else {
+            let statement = format!(
+                "INSERT INTO {table_name} ({column_list}) VALUES {}{returning_sql}",
+                value_rows.join(", ")
+            );
+            execute_insert_at(data_dir, &statement, transaction_timestamp)
+        }
+    })())
+}
+
+fn insert_row_conflicts(
+    _table: &Table,
+    options: &[SchemaOptions],
+    existing: &[Vec<Scalar>],
+    row: &[Scalar],
+) -> bool {
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, option) in options.iter().enumerate() {
+        let key = if option.primary_key {
+            option
+                .primary_key_name
+                .clone()
+                .unwrap_or_else(|| format!("pk:{index}"))
+        } else if option.unique && !option.unique_deferred {
+            option
+                .unique_name
+                .clone()
+                .unwrap_or_else(|| format!("uq:{index}"))
+        } else {
+            continue;
+        };
+        groups.entry(key).or_default().push(index);
+    }
+    groups.values().any(|indexes| {
+        indexes.iter().all(|index| !row[*index].is_null())
+            && existing.iter().any(|prior| {
+                indexes
+                    .iter()
+                    .all(|index| scalar_equal(&prior[*index], &row[*index]))
+            })
+    })
 }
 
 fn describe_insert(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
@@ -10175,9 +11951,16 @@ fn describe_returning(
     })
 }
 
+#[derive(Clone)]
+enum MutationValue {
+    Literal(Scalar),
+    /// Right-hand side evaluated against the current row, such as `n + 1`.
+    Expression(String),
+}
+
 struct ParsedMutation {
     table_name: String,
-    assignments: Vec<(String, Scalar)>,
+    assignments: Vec<(String, MutationValue)>,
     predicate: String,
     returning: Option<Vec<String>>,
     delete: bool,
@@ -10192,6 +11975,9 @@ struct CascadeChange {
 enum CascadeValueKey {
     TransactionRowId(u64),
     PredicateColumn(String),
+    PredicateColumnNull(String, bool),
+    PredicateColumnEquality(String, String, i32),
+    PredicateColumnOrder(String, String, PredicateComparisonOp, i32),
     PredicateCompositePoint(Vec<(String, CascadeValueKey)>),
     PredicateCompositeIntegerRange {
         prefix: Vec<(String, CascadeValueKey)>,
@@ -10219,6 +12005,7 @@ enum CascadeValueKey {
     },
     PredicateTextRange {
         column: String,
+        tag: i32,
         lower: Option<(String, bool)>,
         upper: Option<(String, bool)>,
     },
@@ -10252,6 +12039,17 @@ enum CascadeValueKey {
     Date(i64),
     Timestamp(i64),
     Text(String),
+    Long256([i64; 4]),
+}
+
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum PredicateComparisonOp {
+    Eq,
+    Ne,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
 }
 
 impl From<&Scalar> for CascadeValueKey {
@@ -10269,6 +12067,7 @@ impl From<&Scalar> for CascadeValueKey {
             Scalar::Date(value) => Self::Date(*value),
             Scalar::Timestamp(value) => Self::Timestamp(*value),
             Scalar::Text(value) => Self::Text(value.clone()),
+            Scalar::Long256(value) => Self::Long256(*value),
         }
     }
 }
@@ -10288,7 +12087,15 @@ struct IncomingForeignKey {
     child_columns: Vec<String>,
     parent_columns: Vec<String>,
     on_delete_cascade: bool,
+    on_delete_set_null: bool,
+    on_delete_set_default: bool,
     on_update_cascade: bool,
+    on_update_set_null: bool,
+    on_update_set_default: bool,
+    on_delete_restrict: bool,
+    on_update_restrict: bool,
+    reference_deferrable: bool,
+    reference_deferred: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -10350,10 +12157,12 @@ fn parse_mutation_at(
                 .find('=')
                 .ok_or_else(|| Error::new("invalid UPDATE assignment"))?;
             let (name, _) = read_identifier(assignment, 0)?;
-            assignments.push((
-                name.to_ascii_lowercase(),
-                parse_literal_at(assignment[equal + 1..].trim(), transaction_timestamp)?,
-            ));
+            let value = assignment[equal + 1..].trim();
+            let value = match parse_literal_at(value, transaction_timestamp) {
+                Ok(literal) => MutationValue::Literal(literal),
+                Err(_) => MutationValue::Expression(value.to_string()),
+            };
+            assignments.push((name.to_ascii_lowercase(), value));
         }
         if assignments.is_empty() {
             return Err(Error::new("UPDATE requires at least one assignment"));
@@ -10479,7 +12288,16 @@ fn is_transaction_staging_root(data_dir: &Path) -> bool {
 fn has_incoming_cascade(data_dir: &Path, target_table: &str) -> Result<bool, Error> {
     Ok(incoming_foreign_keys(data_dir, target_table)?
         .iter()
-        .any(|foreign_key| foreign_key.on_delete_cascade || foreign_key.on_update_cascade))
+        .any(|foreign_key| {
+            foreign_key.on_delete_cascade
+                || foreign_key.on_delete_set_null
+                || foreign_key.on_delete_set_default
+                || foreign_key.on_update_cascade
+                || foreign_key.on_update_set_null
+                || foreign_key.on_update_set_default
+                || foreign_key.on_delete_restrict
+                || foreign_key.on_update_restrict
+        }))
 }
 
 fn incoming_foreign_keys(
@@ -10526,8 +12344,18 @@ fn incoming_foreign_keys(
                 "native schema catalog has an invalid default_expr",
             ));
         };
-        let (_, _, _, name, on_delete_cascade, on_update_cascade, ..) =
-            decode_schema_options(metadata)?;
+        let decoded = decode_schema_options(metadata)?;
+        let name = decoded.3;
+        let on_delete_cascade = decoded.4;
+        let on_delete_set_null = decoded.5;
+        let on_update_cascade = decoded.6;
+        let on_update_set_null = decoded.7;
+        let on_delete_set_default = decoded.17;
+        let on_update_set_default = decoded.18;
+        let on_delete_restrict = decoded.19;
+        let on_update_restrict = decoded.20;
+        let reference_deferrable = decoded.8;
+        let reference_deferred = decoded.10;
         let key = (
             child_table.clone(),
             name.clone().unwrap_or_else(|| child_column.clone()),
@@ -10537,10 +12365,26 @@ fn incoming_foreign_keys(
             child_columns: Vec::new(),
             parent_columns: Vec::new(),
             on_delete_cascade,
+            on_delete_set_null,
+            on_delete_set_default,
             on_update_cascade,
+            on_update_set_null,
+            on_update_set_default,
+            on_delete_restrict,
+            on_update_restrict,
+            reference_deferrable,
+            reference_deferred,
         });
         if entry.on_delete_cascade != on_delete_cascade
+            || entry.on_delete_set_null != on_delete_set_null
+            || entry.on_delete_set_default != on_delete_set_default
             || entry.on_update_cascade != on_update_cascade
+            || entry.on_update_set_null != on_update_set_null
+            || entry.on_update_set_default != on_update_set_default
+            || entry.on_delete_restrict != on_delete_restrict
+            || entry.on_update_restrict != on_update_restrict
+            || entry.reference_deferrable != reference_deferrable
+            || entry.reference_deferred != reference_deferred
         {
             return Err(Error::new(
                 "inconsistent actions within composite foreign key",
@@ -10658,12 +12502,47 @@ fn apply_mutation_cascades(
                 if matching.is_empty() {
                     continue;
                 }
+                let deferred_no_action = if new_values.is_some() {
+                    foreign_key.reference_deferrable
+                        && foreign_key.reference_deferred
+                        && !foreign_key.on_update_cascade
+                        && !foreign_key.on_update_set_null
+                        && !foreign_key.on_update_set_default
+                        && !foreign_key.on_update_restrict
+                } else {
+                    foreign_key.reference_deferrable
+                        && foreign_key.reference_deferred
+                        && !foreign_key.on_delete_cascade
+                        && !foreign_key.on_delete_set_null
+                        && !foreign_key.on_delete_set_default
+                        && !foreign_key.on_delete_restrict
+                };
+                if deferred_no_action {
+                    continue;
+                }
+                let delete_set_null = new_values.is_none()
+                    && foreign_key.on_delete_set_null
+                    && !foreign_key.on_delete_cascade;
+                let delete_set_default = new_values.is_none()
+                    && foreign_key.on_delete_set_default
+                    && !foreign_key.on_delete_cascade;
+                let update_set_null = new_values.is_some()
+                    && foreign_key.on_update_set_null
+                    && !foreign_key.on_update_cascade;
+                let update_set_default = new_values.is_some()
+                    && foreign_key.on_update_set_default
+                    && !foreign_key.on_update_cascade;
                 let cascade = if new_values.is_some() {
                     foreign_key.on_update_cascade
                 } else {
                     foreign_key.on_delete_cascade
                 };
-                if !cascade {
+                if !cascade
+                    && !delete_set_null
+                    && !delete_set_default
+                    && !update_set_null
+                    && !update_set_default
+                {
                     return Err(Error::new(format!(
                         "cannot change `{parent_name}` row referenced by `{}`",
                         foreign_key.child_table
@@ -10691,8 +12570,45 @@ fn apply_mutation_cascades(
                     }
                     let before = child.rows[row_index].clone();
                     if let Some(values) = &new_values {
-                        for (index, value) in child_columns.iter().zip(values) {
-                            child.rows[row_index][*index] = value.clone();
+                        if update_set_null {
+                            for index in &child_columns {
+                                child.rows[row_index][*index] = Scalar::Null;
+                            }
+                        } else if update_set_default {
+                            for index in &child_columns {
+                                child.rows[row_index][*index] =
+                                    if let Some(expression) = &child.options[*index].default_expr {
+                                        coerce_value(
+                                            parse_default_at(expression, None)?,
+                                            child.table.meta.columns[*index].tag,
+                                            &child.table.meta.columns[*index].name,
+                                        )?
+                                    } else {
+                                        Scalar::Null
+                                    };
+                            }
+                        } else {
+                            for (index, value) in child_columns.iter().zip(values) {
+                                child.rows[row_index][*index] = value.clone();
+                            }
+                        }
+                        child_changes.push(CascadeChange {
+                            before,
+                            after: Some(child.rows[row_index].clone()),
+                        });
+                    } else if delete_set_null || delete_set_default {
+                        for index in &child_columns {
+                            child.rows[row_index][*index] = if delete_set_null {
+                                Scalar::Null
+                            } else if let Some(expression) = &child.options[*index].default_expr {
+                                coerce_value(
+                                    parse_default_at(expression, None)?,
+                                    child.table.meta.columns[*index].tag,
+                                    &child.table.meta.columns[*index].name,
+                                )?
+                            } else {
+                                Scalar::Null
+                            };
                         }
                         child_changes.push(CascadeChange {
                             before,
@@ -10837,6 +12753,7 @@ fn execute_mutation_parsed(
                 data_dir,
                 &parsed.table_name,
                 &table,
+                false,
                 &deleted_rows,
                 &remaining_rows,
             )?;
@@ -10858,11 +12775,15 @@ fn execute_mutation_parsed(
             if !selected_rows[row_index] {
                 continue;
             }
+            // PostgreSQL evaluates every right-hand side against the row as it
+            // was before the UPDATE, so keep the original values for this row.
+            let original = row.clone();
             for (name, value) in &parsed.assignments {
                 let index = table
                     .column_index(name)
                     .ok_or_else(|| Error::new(format!("column `{name}` does not exist")))?;
-                row[index] = coerce_value(value.clone(), table.meta.columns[index].tag, name)?;
+                let value = mutation_assignment_value(value, &table, &original)?;
+                row[index] = coerce_value(value, table.meta.columns[index].tag, name)?;
             }
             changed_rows.push(row.clone());
         }
@@ -10888,6 +12809,7 @@ fn execute_mutation_parsed(
                 data_dir,
                 &parsed.table_name,
                 &table,
+                true,
                 &updated_parent_keys,
                 &rows,
             )?;
@@ -11004,7 +12926,7 @@ fn validate_schema_rows(
             let (parent, column) = reference
                 .split_once('.')
                 .ok_or_else(|| Error::new("invalid native foreign-key reference"))?;
-            let (members, deferred) = fk_groups
+            let (members, deferred, match_full) = fk_groups
                 .entry((
                     option
                         .reference_name
@@ -11012,12 +12934,17 @@ fn validate_schema_rows(
                         .unwrap_or_else(|| format!("{table_name}:{index}")),
                     parent.to_string(),
                 ))
-                .or_insert_with(|| (Vec::new(), false));
+                .or_insert_with(|| (Vec::new(), false, option.reference_match_full));
+            if *match_full != option.reference_match_full {
+                return Err(Error::new(
+                    "foreign-key members have inconsistent MATCH modes",
+                ));
+            }
             members.push((index, column.to_string()));
             *deferred |= option.reference_deferrable && option.reference_deferred;
         }
     }
-    for ((constraint_name, parent_name), (members, deferred)) in fk_groups {
+    for ((constraint_name, parent_name), (members, deferred, match_full)) in fk_groups {
         if deferred {
             continue;
         }
@@ -11049,7 +12976,20 @@ fn validate_schema_rows(
                 .iter()
                 .map(|(index, _)| &row[*index])
                 .collect::<Vec<_>>();
-            if child_values.iter().any(|value| value.is_null()) {
+            let null_count = child_values.iter().filter(|value| value.is_null()).count();
+            if match_full {
+                if null_count == child_values.len() {
+                    continue;
+                }
+                if null_count > 0 {
+                    return Err(Error::with_sqlstate(
+                        "23503",
+                        format!(
+                            "insert or update on table \"{table_name}\" violates foreign key constraint \"{constraint_name}\""
+                        ),
+                    ));
+                }
+            } else if null_count > 0 {
                 continue;
             }
             if !parent_rows.iter().any(|parent_row| {
@@ -11182,6 +13122,7 @@ fn set_constraint_timing(
     }
     let defer = matches!(timing, ConstraintTiming::Deferred);
     let mut matched = HashSet::new();
+    let mut existing = HashSet::new();
     for table_name in native_constraint_table_names(data_dir)? {
         let table = open_table(data_dir, &table_name)?;
         let mut options = load_schema_options(data_dir, &table_name, &table)?;
@@ -11190,27 +13131,33 @@ fn set_constraint_timing(
             let entries = [
                 (
                     option.reference_name.as_deref(),
+                    option.reference.is_some(),
                     option.reference_deferrable && option.reference.is_some(),
                     &mut option.reference_deferred,
                 ),
                 (
                     option.primary_key_name.as_deref(),
+                    option.primary_key,
                     option.primary_key_deferrable && option.primary_key,
                     &mut option.primary_key_deferred,
                 ),
                 (
                     option.unique_name.as_deref(),
+                    option.unique && !option.primary_key,
                     option.unique_deferrable && option.unique && !option.primary_key,
                     &mut option.unique_deferred,
                 ),
             ];
-            for (name, deferrable, current) in entries {
-                if !deferrable {
-                    continue;
-                }
+            for (name, exists_here, deferrable, current) in entries {
                 let folded = name
                     .map(str::to_ascii_lowercase)
                     .unwrap_or_else(|| format!("{table_name}:{index}"));
+                if exists_here {
+                    existing.insert(folded.clone());
+                }
+                if !deferrable {
+                    continue;
+                }
                 if target_names
                     .as_ref()
                     .is_some_and(|targets| !targets.contains(&folded))
@@ -11237,13 +13184,19 @@ fn set_constraint_timing(
         }
     }
     if let Some(target_names) = target_names {
-        if let Some(missing) = target_names
-            .iter()
-            .find(|target| !matched.contains(*target))
-        {
-            return Err(Error::new(format!(
-                "constraint `{missing}` does not exist or is not deferrable"
-            )));
+        for target in &target_names {
+            if !existing.contains(target) {
+                return Err(Error::with_sqlstate(
+                    "42704",
+                    format!("constraint \"{target}\" does not exist"),
+                ));
+            }
+            if defer && !matched.contains(target) {
+                return Err(Error::with_sqlstate(
+                    "42809",
+                    format!("constraint \"{target}\" is not deferrable"),
+                ));
+            }
         }
     }
     Ok(())
@@ -11405,6 +13358,13 @@ fn coerce_value(value: Scalar, tag: i32, column: &str) -> Result<Scalar, Error> 
             Scalar::Text(_) => Ok(value),
             value => Ok(Scalar::Text(value.to_string())),
         },
+        qdb_types::TAG_LONG256 => match value {
+            Scalar::Long256(_) => Ok(value),
+            Scalar::Text(text) => qdb_types::parse_long256(&text)
+                .map(Scalar::Long256)
+                .ok_or_else(invalid),
+            _ => Err(invalid()),
+        },
         qdb_types::TAG_BOOLEAN => match value {
             Scalar::Boolean(_) => Ok(value),
             Scalar::Text(text) if text.eq_ignore_ascii_case("true") || text == "t" => {
@@ -11440,6 +13400,10 @@ fn coerce_value(value: Scalar, tag: i32, column: &str) -> Result<Scalar, Error> 
         },
         qdb_types::TAG_FLOAT => match value {
             Scalar::Float(_) => Ok(value),
+            Scalar::Byte(value) => Ok(Scalar::Float(value as f32)),
+            Scalar::Short(value) => Ok(Scalar::Float(value as f32)),
+            Scalar::Int(value) => Ok(Scalar::Float(value as f32)),
+            Scalar::Long(value) => Ok(Scalar::Float(value as f32)),
             Scalar::Double(value) => Ok(Scalar::Float(value as f32)),
             Scalar::Text(text) => text
                 .parse::<f32>()
@@ -11484,6 +13448,7 @@ struct ParsedInsert<'a> {
     columns: Option<Vec<String>>,
     values: Option<Vec<&'a str>>,
     returning: Option<Vec<String>>,
+    on_conflict_nothing: bool,
 }
 
 fn parse_insert(sql: &str) -> Result<ParsedInsert<'_>, Error> {
@@ -11535,7 +13500,17 @@ fn parse_insert(sql: &str) -> Result<ParsedInsert<'_>, Error> {
         }
         (value_at, Some(rows))
     };
-    let rest = sql[value_at..].trim();
+    let mut rest = sql[value_at..].trim();
+    let mut on_conflict_nothing = false;
+    if rest.to_ascii_lowercase().starts_with("on conflict") {
+        let after = rest["on conflict".len()..].trim_start();
+        let lower_after = after.to_ascii_lowercase();
+        if !lower_after.starts_with("do nothing") {
+            return Err(Error::new("only ON CONFLICT DO NOTHING is supported"));
+        }
+        on_conflict_nothing = true;
+        rest = after["do nothing".len()..].trim();
+    }
     let returning = if rest.is_empty() {
         None
     } else if rest.to_ascii_lowercase().starts_with("returning") {
@@ -11555,6 +13530,7 @@ fn parse_insert(sql: &str) -> Result<ParsedInsert<'_>, Error> {
         columns,
         values: values_sql,
         returning,
+        on_conflict_nothing,
     })
 }
 
@@ -11697,7 +13673,7 @@ fn insert_row_write_constraint_targets(
                 }
                 if let Some(expression) = &option.default_expr {
                     let Ok(value) =
-                        parse_literal_at(expression, transaction_timestamp).and_then(|value| {
+                        parse_default_at(expression, transaction_timestamp).and_then(|value| {
                             coerce_value(
                                 value,
                                 table.meta.columns[index].tag,
@@ -11844,6 +13820,240 @@ fn parse_literal(literal: &str) -> Result<Scalar, Error> {
     parse_literal_at(literal, None)
 }
 
+fn parse_default_at(expression: &str, transaction_timestamp: Option<i64>) -> Result<Scalar, Error> {
+    if let Ok(value) = parse_literal_at(expression, transaction_timestamp) {
+        return Ok(value);
+    }
+    ConstantExpressionParser::new(expression).parse()
+}
+
+struct ConstantExpressionParser<'a> {
+    input: &'a [u8],
+    at: usize,
+}
+
+impl<'a> ConstantExpressionParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input: input.as_bytes(),
+            at: 0,
+        }
+    }
+
+    fn parse(mut self) -> Result<Scalar, Error> {
+        let value = self.parse_add_subtract()?;
+        self.skip_space();
+        if self.at != self.input.len() {
+            return Err(Error::new(
+                "DEFAULT requires a literal or constant numeric expression",
+            ));
+        }
+        Ok(value)
+    }
+
+    fn parse_add_subtract(&mut self) -> Result<Scalar, Error> {
+        let mut value = self.parse_multiply_divide()?;
+        loop {
+            self.skip_space();
+            let operator = match self.input.get(self.at) {
+                Some(b'+') => '+',
+                Some(b'-') => '-',
+                _ => return Ok(value),
+            };
+            self.at += 1;
+            let right = self.parse_multiply_divide()?;
+            value = Self::apply(operator, value, right)?;
+        }
+    }
+
+    fn parse_multiply_divide(&mut self) -> Result<Scalar, Error> {
+        let mut value = self.parse_unary()?;
+        loop {
+            self.skip_space();
+            let operator = match self.input.get(self.at) {
+                Some(b'*') => '*',
+                Some(b'/') => '/',
+                Some(b'%') => '%',
+                _ => return Ok(value),
+            };
+            self.at += 1;
+            let right = self.parse_unary()?;
+            value = Self::apply(operator, value, right)?;
+        }
+    }
+
+    fn parse_unary(&mut self) -> Result<Scalar, Error> {
+        self.skip_space();
+        match self.input.get(self.at) {
+            Some(b'+') => {
+                self.at += 1;
+                self.parse_unary()
+            }
+            Some(b'-') => {
+                self.at += 1;
+                self.skip_space();
+                let number_start = self.at;
+                while self.input.get(self.at).is_some_and(u8::is_ascii_digit) {
+                    self.at += 1;
+                }
+                let is_integer_literal = self.at > number_start
+                    && !self
+                        .input
+                        .get(self.at)
+                        .is_some_and(|byte| matches!(byte, b'.' | b'e' | b'E'));
+                if is_integer_literal {
+                    let magnitude = std::str::from_utf8(&self.input[number_start..self.at])
+                        .map_err(|_| Error::new("invalid numeric DEFAULT expression"))?
+                        .parse::<u64>()
+                        .map_err(|_| Error::new("integer out of range in DEFAULT expression"))?;
+                    let min_magnitude = (i64::MAX as u64) + 1;
+                    return match magnitude.cmp(&min_magnitude) {
+                        std::cmp::Ordering::Less => Ok(Scalar::Long(-(magnitude as i64))),
+                        std::cmp::Ordering::Equal => Ok(Scalar::Long(i64::MIN)),
+                        std::cmp::Ordering::Greater => {
+                            Err(Error::new("integer out of range in DEFAULT expression"))
+                        }
+                    };
+                }
+                self.at = number_start;
+                match self.parse_unary()? {
+                    Scalar::Long(value) => value
+                        .checked_neg()
+                        .map(Scalar::Long)
+                        .ok_or_else(|| Error::new("integer out of range in DEFAULT expression")),
+                    Scalar::Double(value) => Ok(Scalar::Double(-value)),
+                    _ => Err(Error::new(
+                        "DEFAULT requires a literal or constant numeric expression",
+                    )),
+                }
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<Scalar, Error> {
+        self.skip_space();
+        if self.input.get(self.at) == Some(&b'(') {
+            self.at += 1;
+            let value = self.parse_add_subtract()?;
+            self.skip_space();
+            if self.input.get(self.at) != Some(&b')') {
+                return Err(Error::new("unclosed parentheses in DEFAULT expression"));
+            }
+            self.at += 1;
+            return Ok(value);
+        }
+
+        let start = self.at;
+        let mut is_real = false;
+        if self.input.get(self.at) == Some(&b'.') {
+            is_real = true;
+            self.at += 1;
+            let fraction_start = self.at;
+            while self.input.get(self.at).is_some_and(u8::is_ascii_digit) {
+                self.at += 1;
+            }
+            if self.at == fraction_start {
+                return Err(Error::new("invalid numeric DEFAULT expression"));
+            }
+        } else {
+            if !self.input.get(self.at).is_some_and(u8::is_ascii_digit) {
+                return Err(Error::new(
+                    "DEFAULT requires a literal or constant numeric expression",
+                ));
+            }
+            while self.input.get(self.at).is_some_and(u8::is_ascii_digit) {
+                self.at += 1;
+            }
+            if self.input.get(self.at) == Some(&b'.') {
+                is_real = true;
+                self.at += 1;
+                while self.input.get(self.at).is_some_and(u8::is_ascii_digit) {
+                    self.at += 1;
+                }
+            }
+        }
+        if self
+            .input
+            .get(self.at)
+            .is_some_and(|byte| matches!(byte, b'e' | b'E'))
+        {
+            is_real = true;
+            self.at += 1;
+            if self
+                .input
+                .get(self.at)
+                .is_some_and(|byte| matches!(byte, b'+' | b'-'))
+            {
+                self.at += 1;
+            }
+            let exponent_start = self.at;
+            while self.input.get(self.at).is_some_and(u8::is_ascii_digit) {
+                self.at += 1;
+            }
+            if self.at == exponent_start {
+                return Err(Error::new("invalid exponent in DEFAULT expression"));
+            }
+        }
+        let text = std::str::from_utf8(&self.input[start..self.at])
+            .map_err(|_| Error::new("invalid numeric DEFAULT expression"))?;
+        if is_real {
+            text.parse::<f64>()
+                .map(Scalar::Double)
+                .map_err(|_| Error::new("invalid numeric DEFAULT expression"))
+        } else {
+            text.parse::<i64>()
+                .map(Scalar::Long)
+                .map_err(|_| Error::new("integer out of range in DEFAULT expression"))
+        }
+    }
+
+    fn apply(operator: char, left: Scalar, right: Scalar) -> Result<Scalar, Error> {
+        if let (Scalar::Long(left), Scalar::Long(right)) = (&left, &right) {
+            let result = match operator {
+                '+' => left.checked_add(*right),
+                '-' => left.checked_sub(*right),
+                '*' => left.checked_mul(*right),
+                '/' => left.checked_div(*right),
+                '%' => left.checked_rem(*right),
+                _ => unreachable!(),
+            };
+            return result
+                .map(Scalar::Long)
+                .ok_or_else(|| Error::new("invalid or overflowing DEFAULT arithmetic"));
+        }
+        let to_double = |value: Scalar| match value {
+            Scalar::Long(value) => Some(value as f64),
+            Scalar::Double(value) => Some(value),
+            _ => None,
+        };
+        let left = to_double(left).ok_or_else(|| {
+            Error::new("DEFAULT requires a literal or constant numeric expression")
+        })?;
+        let right = to_double(right).ok_or_else(|| {
+            Error::new("DEFAULT requires a literal or constant numeric expression")
+        })?;
+        if matches!(operator, '/' | '%') && right == 0.0 {
+            return Err(Error::new("division by zero in DEFAULT expression"));
+        }
+        let value = match operator {
+            '+' => left + right,
+            '-' => left - right,
+            '*' => left * right,
+            '/' => left / right,
+            '%' => left % right,
+            _ => unreachable!(),
+        };
+        Ok(Scalar::Double(value))
+    }
+
+    fn skip_space(&mut self) {
+        while self.input.get(self.at).is_some_and(u8::is_ascii_whitespace) {
+            self.at += 1;
+        }
+    }
+}
+
 fn current_timestamp_micros() -> Result<i64, Error> {
     let micros = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -11897,6 +14107,9 @@ fn parse_literal_at(literal: &str, transaction_timestamp: Option<i64>) -> Result
         let content = literal[1..literal.len() - 1].replace("''", "'");
         return Ok(Scalar::Text(content));
     }
+    if let Some(words) = qdb_types::parse_long256(literal) {
+        return Ok(Scalar::Long256(words));
+    }
     if let Ok(value) = literal.parse::<i64>() {
         return Ok(Scalar::Long(value));
     }
@@ -11904,6 +14117,246 @@ fn parse_literal_at(literal: &str, transaction_timestamp: Option<i64>) -> Result
         return Ok(Scalar::Double(value));
     }
     Err(Error::new("unsupported INSERT value expression"))
+}
+
+fn mutation_assignment_value(
+    value: &MutationValue,
+    table: &Table,
+    row: &[Scalar],
+) -> Result<Scalar, Error> {
+    match value {
+        MutationValue::Literal(value) => Ok(value.clone()),
+        MutationValue::Expression(expression) => eval_update_expression(expression, table, row),
+    }
+}
+
+/// Evaluates the right-hand side of `UPDATE ... SET col = <expression>` against
+/// the current row. Supports column references, literals, unary minus, the four
+/// arithmetic operators, `%` and a few common text/numeric functions.
+fn eval_update_expression(
+    expression: &str,
+    table: &Table,
+    row: &[Scalar],
+) -> Result<Scalar, Error> {
+    let expression = strip_update_outer_parens(expression.trim());
+    if expression.is_empty() {
+        return Err(Error::new("unsupported INSERT value expression"));
+    }
+    if let Some((at, operator)) = update_binary_operator(expression, b"+-") {
+        let left = eval_update_expression(expression[..at].trim(), table, row)?;
+        let right = eval_update_expression(expression[at + 1..].trim(), table, row)?;
+        return update_arithmetic(operator, left, right);
+    }
+    if let Some((at, operator)) = update_binary_operator(expression, b"*/%") {
+        let left = eval_update_expression(expression[..at].trim(), table, row)?;
+        let right = eval_update_expression(expression[at + 1..].trim(), table, row)?;
+        return update_arithmetic(operator, left, right);
+    }
+    if let Some(rest) = expression.strip_prefix('-') {
+        let value = eval_update_expression(rest.trim(), table, row)?;
+        return match value {
+            Scalar::Null => Ok(Scalar::Null),
+            Scalar::Double(value) => Ok(Scalar::Double(-value)),
+            Scalar::Float(value) => Ok(Scalar::Double(f64::from(-value))),
+            other => update_numeric_i64(&other)
+                .and_then(i64::checked_neg)
+                .map(Scalar::Long)
+                .ok_or_else(|| Error::new("unsupported INSERT value expression")),
+        };
+    }
+    if let Ok(literal) = parse_literal_at(expression, None) {
+        return Ok(literal);
+    }
+    if let Some(open) = expression.find('(') {
+        if expression.ends_with(')') {
+            let name = expression[..open].trim();
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                let arguments = expression[open + 1..expression.len() - 1].trim();
+                let arguments = if arguments.is_empty() {
+                    Vec::new()
+                } else {
+                    split_top_level(arguments, b',')?
+                        .into_iter()
+                        .map(|argument| eval_update_expression(argument, table, row))
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                return apply_update_function(name, arguments);
+            }
+        }
+    }
+    if let Some(index) = table.column_index(expression) {
+        return Ok(row[index].clone());
+    }
+    Err(Error::new("unsupported INSERT value expression"))
+}
+
+fn strip_update_outer_parens(mut expression: &str) -> &str {
+    loop {
+        let bytes = expression.as_bytes();
+        if bytes.first() != Some(&b'(') || bytes.last() != Some(&b')') {
+            return expression;
+        }
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut closes_at_end = false;
+        for (index, byte) in bytes.iter().enumerate() {
+            if in_string {
+                if *byte == b'\'' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'\'' => in_string = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closes_at_end = index + 1 == bytes.len();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !closes_at_end {
+            return expression;
+        }
+        expression = expression[1..expression.len() - 1].trim();
+    }
+}
+
+fn update_binary_operator(expression: &str, operators: &[u8]) -> Option<(usize, u8)> {
+    let bytes = expression.as_bytes();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut found = None;
+    for (index, byte) in bytes.iter().enumerate() {
+        if in_string {
+            if *byte == b'\'' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'\'' => in_string = true,
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && operators.contains(byte) {
+            let previous = expression[..index].trim_end();
+            let unary = previous.is_empty()
+                || previous
+                    .chars()
+                    .last()
+                    .is_some_and(|ch| matches!(ch, '(' | '+' | '-' | '*' | '/' | '%' | ',' | '='));
+            if !unary {
+                found = Some((index, *byte));
+            }
+        }
+    }
+    found
+}
+
+fn update_numeric_i64(value: &Scalar) -> Option<i64> {
+    match value {
+        Scalar::Byte(value) => Some(i64::from(*value)),
+        Scalar::Short(value) => Some(i64::from(*value)),
+        Scalar::Int(value) => Some(i64::from(*value)),
+        Scalar::Long(value) => Some(*value),
+        Scalar::Date(value) | Scalar::Timestamp(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn update_numeric_f64(value: &Scalar) -> Option<f64> {
+    match value {
+        Scalar::Float(value) => Some(f64::from(*value)),
+        Scalar::Double(value) => Some(*value),
+        other => update_numeric_i64(other).map(|value| value as f64),
+    }
+}
+
+fn update_arithmetic(operator: u8, left: Scalar, right: Scalar) -> Result<Scalar, Error> {
+    if left.is_null() || right.is_null() {
+        return Ok(Scalar::Null);
+    }
+    let real = matches!(left, Scalar::Float(_) | Scalar::Double(_))
+        || matches!(right, Scalar::Float(_) | Scalar::Double(_));
+    if !real {
+        if let (Some(left), Some(right)) = (update_numeric_i64(&left), update_numeric_i64(&right)) {
+            if matches!(operator, b'/' | b'%') && right == 0 {
+                return Ok(Scalar::Null);
+            }
+            let value = match operator {
+                b'+' => left.checked_add(right),
+                b'-' => left.checked_sub(right),
+                b'*' => left.checked_mul(right),
+                b'/' => left.checked_div(right),
+                b'%' => left.checked_rem(right),
+                _ => None,
+            };
+            return value
+                .map(Scalar::Long)
+                .ok_or_else(|| Error::new("integer out of range in UPDATE expression"));
+        }
+    }
+    let (left, right) = match (update_numeric_f64(&left), update_numeric_f64(&right)) {
+        (Some(left), Some(right)) => (left, right),
+        _ => return Err(Error::new("unsupported INSERT value expression")),
+    };
+    if matches!(operator, b'/' | b'%') && right == 0.0 {
+        return Ok(Scalar::Null);
+    }
+    let value = match operator {
+        b'+' => left + right,
+        b'-' => left - right,
+        b'*' => left * right,
+        b'/' => left / right,
+        b'%' => left % right,
+        _ => return Err(Error::new("unsupported INSERT value expression")),
+    };
+    Ok(Scalar::Double(value))
+}
+
+fn apply_update_function(name: &str, mut arguments: Vec<Scalar>) -> Result<Scalar, Error> {
+    let name = name.to_ascii_lowercase();
+    if name == "coalesce" {
+        return Ok(arguments
+            .into_iter()
+            .find(|value| !value.is_null())
+            .unwrap_or(Scalar::Null));
+    }
+    let argument = if arguments.len() == 1 {
+        arguments.remove(0)
+    } else {
+        return Err(Error::new("unsupported INSERT value expression"));
+    };
+    match (name.as_str(), argument) {
+        ("upper", Scalar::Text(text)) => Ok(Scalar::Text(text.to_uppercase())),
+        ("lower", Scalar::Text(text)) => Ok(Scalar::Text(text.to_lowercase())),
+        ("trim", Scalar::Text(text)) => Ok(Scalar::Text(text.trim().to_string())),
+        ("length", Scalar::Text(text)) => Ok(Scalar::Long(text.chars().count() as i64)),
+        ("abs", Scalar::Null) => Ok(Scalar::Null),
+        ("abs", value) => {
+            if let Some(value) = update_numeric_i64(&value) {
+                return Ok(Scalar::Long(value.saturating_abs()));
+            }
+            update_numeric_f64(&value)
+                .map(|value| Scalar::Double(value.abs()))
+                .ok_or_else(|| Error::new("unsupported INSERT value expression"))
+        }
+        ("round", Scalar::Null) => Ok(Scalar::Null),
+        ("round", value) => update_numeric_f64(&value)
+            .map(|value| Scalar::Double(value.round()))
+            .ok_or_else(|| Error::new("unsupported INSERT value expression")),
+        _ => Err(Error::new("unsupported INSERT value expression")),
+    }
 }
 
 fn row_json(columns: &[String], row: &[Scalar]) -> String {
@@ -12398,6 +14851,7 @@ fn postgres_data_type(tag: i32) -> &'static str {
         qdb_types::TAG_FLOAT => "real",
         qdb_types::TAG_DOUBLE => "double precision",
         qdb_types::TAG_STRING | qdb_types::TAG_SYMBOL | qdb_types::TAG_VARCHAR => "text",
+        qdb_types::TAG_LONG256 => "long256",
         _ => "USER-DEFINED",
     }
 }
@@ -12426,9 +14880,16 @@ fn json_select_inner(sql: &str) -> Result<(&str, bool), Error> {
 }
 
 fn is_create(sql: &str) -> bool {
+    let lower = sql.trim_start().to_ascii_lowercase();
+    lower.starts_with("create table")
+        || lower.starts_with("create index")
+        || lower.starts_with("create unique index")
+}
+
+fn is_truncate(sql: &str) -> bool {
     sql.trim_start()
         .to_ascii_lowercase()
-        .starts_with("create table")
+        .starts_with("truncate ")
 }
 
 fn is_alter(sql: &str) -> bool {
@@ -12467,6 +14928,7 @@ fn is_transactional_write(sql: &str) -> bool {
             is_create(statement)
                 || is_alter(statement)
                 || is_insert(statement)
+                || is_truncate(statement)
                 || is_update(statement)
                 || is_delete(statement)
                 || is_drop(statement)
@@ -12659,6 +15121,270 @@ mod tests {
     }
 
     #[test]
+    fn numeric_in_subquery_executes_with_literal_expansion() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE in_subquery_rows (id int, reading double)",
+        )
+        .unwrap();
+        for (id, reading) in [(1, 1.5), (2, 2.5), (3, 3.5)] {
+            execute(
+                &root,
+                &format!("INSERT INTO in_subquery_rows VALUES ({id}, {reading})"),
+            )
+            .unwrap();
+        }
+        let ids = |sql: &str| {
+            execute(&root, sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| match row.first() {
+                    Some(Scalar::Int(id)) => *id,
+                    Some(Scalar::Long(id)) => *id as i32,
+                    other => panic!("unexpected id {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids("SELECT id FROM in_subquery_rows WHERE id IN (SELECT id FROM in_subquery_rows WHERE id > 1) ORDER BY id"),
+            vec![2, 3]
+        );
+        assert_eq!(
+            ids("SELECT id FROM in_subquery_rows WHERE id NOT IN (SELECT id FROM in_subquery_rows WHERE id > 1) ORDER BY id"),
+            vec![1]
+        );
+        assert_eq!(
+            ids("SELECT id FROM in_subquery_rows WHERE reading IN (SELECT reading FROM in_subquery_rows WHERE reading > 2.0) ORDER BY id"),
+            vec![2, 3]
+        );
+        assert!(ids("SELECT id FROM in_subquery_rows WHERE id IN (SELECT id FROM in_subquery_rows WHERE id > 99) ORDER BY id").is_empty());
+        assert_eq!(
+            ids("SELECT id FROM in_subquery_rows WHERE id NOT IN (SELECT id FROM in_subquery_rows WHERE id > 99) ORDER BY id"),
+            vec![1, 2, 3]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn create_table_accepts_designated_timestamp_and_reports_missing_clauses() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE designated_rows (x int, ts timestamp) TIMESTAMP(ts)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO designated_rows VALUES (1, '2020-01-02T03:04:05Z')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO designated_rows VALUES (2, '2020-01-02T03:04:06Z')",
+        )
+        .unwrap();
+        let result = execute(&root, "SELECT x FROM designated_rows").unwrap();
+        assert_eq!(result.rows.len(), 2);
+        let table = open_table(&root, "designated_rows").unwrap();
+        assert_eq!(table.meta.timestamp_index, 1);
+
+        execute(
+            &root,
+            "CREATE TABLE partitioned_rows (x int, ts timestamp) TIMESTAMP(ts) PARTITION BY DAY",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO partitioned_rows VALUES (1, '2020-01-02T03:04:05Z'), (2, '2020-01-02T04:04:05Z'), (3, '2020-01-03T00:00:00Z')",
+        )
+        .unwrap();
+        let result = execute(&root, "SELECT x FROM partitioned_rows").unwrap();
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![Scalar::Int(1)],
+                vec![Scalar::Int(2)],
+                vec![Scalar::Int(3)]
+            ]
+        );
+        let table = open_table(&root, "partitioned_rows").unwrap();
+        assert_eq!(table.meta.partition_by, qdb_types::PARTITION_BY_DAY);
+        assert_eq!(table.meta.timestamp_index, 1);
+        assert_eq!(table.txn.partitions.len(), 2);
+        assert_eq!(table.row_count(), 3);
+
+        execute(
+            &root,
+            "CREATE TABLE weekly_rows (x int, ts timestamp) TIMESTAMP(ts) PARTITION BY WEEK",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO weekly_rows VALUES (1, '2020-12-31T00:00:00Z'), (2, '2021-01-01T00:00:00Z'), (3, '2021-01-04T00:00:00Z')",
+        )
+        .unwrap();
+        let result = execute(&root, "SELECT x FROM weekly_rows").unwrap();
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![Scalar::Int(1)],
+                vec![Scalar::Int(2)],
+                vec![Scalar::Int(3)]
+            ]
+        );
+        let table = open_table(&root, "weekly_rows").unwrap();
+        assert_eq!(table.meta.partition_by, qdb_types::PARTITION_BY_WEEK);
+        assert_eq!(table.txn.partitions.len(), 2);
+        assert_eq!(table.row_count(), 3);
+
+        let error = execute(
+            &root,
+            "CREATE TABLE partitioned_no_ts (x int, ts timestamp) PARTITION BY MONTH",
+        )
+        .unwrap_err();
+        assert!(
+            error.message.contains("designated timestamps"),
+            "{}",
+            error.message
+        );
+        let error = execute(
+            &root,
+            "CREATE TABLE ctas_copy AS (SELECT x FROM designated_rows)",
+        )
+        .unwrap_err();
+        assert!(
+            error.message.contains("AS SELECT is not implemented"),
+            "{}",
+            error.message
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn derived_table_is_queryable_through_its_alias() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE derived_rows (id int)").unwrap();
+        execute(&root, "INSERT INTO derived_rows VALUES (1), (2)").unwrap();
+        let result = execute(
+            &root,
+            "SELECT x.id FROM (SELECT id FROM derived_rows WHERE id > 1) x",
+        )
+        .unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Int(2)]]);
+        let result = execute(
+            &root,
+            "SELECT id FROM (SELECT id FROM derived_rows) x ORDER BY id DESC LIMIT 1",
+        )
+        .unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Int(2)]]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn create_table_accepts_questdb_type_names() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE type_name_rows (x int, y long, g symbol)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO type_name_rows VALUES (1, 2, 'a')").unwrap();
+        let result = execute(&root, "SELECT y, g FROM type_name_rows").unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Long(2), Scalar::Text("a".into())]]
+        );
+        execute(&root, "CREATE TABLE type_name_long256 (x long256)").unwrap();
+        execute(&root, "INSERT INTO type_name_long256 VALUES ('0x0102')").unwrap();
+        let result = execute(&root, "SELECT x FROM type_name_long256").unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Long256([0x0102, 0, 0, 0])]]);
+        execute(&root, "CREATE TABLE type_name_bytea (x bytea)").unwrap();
+        execute(&root, "INSERT INTO type_name_bytea VALUES ('bytes')").unwrap();
+        let result = execute(&root, "SELECT x FROM type_name_bytea").unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Text("bytes".into())]]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn having_filters_aggregates_and_select_aliases() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE having_rows (g text, c int)").unwrap();
+        execute(
+            &root,
+            "INSERT INTO having_rows VALUES ('a', 1), ('a', 2), ('b', 5)",
+        )
+        .unwrap();
+        let result = execute(
+            &root,
+            "SELECT g, count(*) FROM having_rows GROUP BY g HAVING count(*) > 1",
+        )
+        .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Text("a".into()), Scalar::Long(2)]]
+        );
+        let result = execute(
+            &root,
+            "SELECT g, count(*) AS c FROM having_rows GROUP BY g HAVING c > 1",
+        )
+        .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Text("a".into()), Scalar::Long(2)]]
+        );
+        let result = execute(
+            &root,
+            "SELECT g, count(*) AS c FROM having_rows GROUP BY g HAVING c > 100",
+        )
+        .unwrap();
+        assert!(result.rows.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn join_on_accepts_multiple_equality_conditions() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE join_condition_rows (id int, g text)").unwrap();
+        execute(
+            &root,
+            "INSERT INTO join_condition_rows VALUES (1, 'a'), (2, 'b'), (3, 'a')",
+        )
+        .unwrap();
+        let result = execute(
+            &root,
+            "SELECT * FROM join_condition_rows a JOIN join_condition_rows b ON a.id = b.id AND a.g = b.g",
+        )
+        .unwrap();
+        assert_eq!(result.rows.len(), 3);
+        let result = execute(
+            &root,
+            "SELECT * FROM join_condition_rows a JOIN join_condition_rows b ON a.id = b.id AND a.g <> b.g",
+        );
+        assert!(result.is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn boolean_column_compares_against_text_literal() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE bool_text_rows (id int, b boolean)").unwrap();
+        execute(
+            &root,
+            "INSERT INTO bool_text_rows VALUES (1, true), (2, false)",
+        )
+        .unwrap();
+        let result = execute(&root, "SELECT id FROM bool_text_rows WHERE b = 'false'").unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Int(2)]]);
+        let result = execute(&root, "SELECT id FROM bool_text_rows WHERE b = 'true'").unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Int(1)]]);
+        let result = execute(&root, "SELECT id FROM bool_text_rows WHERE b = 'f'").unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Int(2)]]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn creates_native_table_and_insert_returning_persists_rows() {
         let root = data_dir();
         execute(
@@ -12787,6 +15513,66 @@ mod tests {
             open_table(&root, "comments").unwrap().row_count(),
             before_bad_batch
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multi_values_constant_defaults_conflict_atomically_and_release_unique_locks() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE multi_values_expression_default (id bigint PRIMARY KEY, code bigint DEFAULT (2 + 3 * 4) UNIQUE, note text)",
+        )
+        .unwrap();
+        let duplicate_defaults = execute(
+            &root,
+            "INSERT INTO multi_values_expression_default (id, note) VALUES (1, 'uno'), (2, 'dos')",
+        )
+        .unwrap_err();
+        assert_eq!(duplicate_defaults.sqlstate.as_deref(), Some("23505"));
+        assert_eq!(
+            open_table(&root, "multi_values_expression_default")
+                .unwrap()
+                .row_count(),
+            0
+        );
+        let database_key = transaction_database_key(&root);
+        assert!(ROW_WRITE_LOCKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .owners
+            .keys()
+            .all(|(database, _, _)| database != &database_key));
+
+        let inserted = execute(
+            &root,
+            "INSERT INTO multi_values_expression_default (id, code, note) VALUES (10, DEFAULT, 'default'), (11, 15, 'explicit') RETURNING id, code",
+        )
+        .unwrap();
+        assert_eq!(
+            inserted.rows,
+            vec![
+                vec![Scalar::Long(10), Scalar::Long(14)],
+                vec![Scalar::Long(11), Scalar::Long(15)]
+            ]
+        );
+
+        let before_conflict = open_table(&root, "multi_values_expression_default").unwrap();
+        let conflict_with_existing = execute(
+            &root,
+            "INSERT INTO multi_values_expression_default (id, code, note) VALUES (12, 16, 'would be new'), (13, DEFAULT, 'conflicts with default')",
+        )
+        .unwrap_err();
+        assert_eq!(conflict_with_existing.sqlstate.as_deref(), Some("23505"));
+        let after_conflict = open_table(&root, "multi_values_expression_default").unwrap();
+        assert_eq!(after_conflict.row_count(), before_conflict.row_count());
+        assert_eq!(after_conflict.columns, before_conflict.columns);
+        assert!(ROW_WRITE_LOCKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .owners
+            .keys()
+            .all(|(database, _, _)| database != &database_key));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -13250,6 +16036,48 @@ mod tests {
     }
 
     #[test]
+    fn alter_drop_column_rewrites_rows_and_obeys_transaction_rollback() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE removable (id bigint PRIMARY KEY, value text, extra int DEFAULT 7)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO removable VALUES (1, 'kept', 9), (2, 'also kept', 10)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "ALTER TABLE removable DROP COLUMN value")
+            .unwrap();
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        let rolled_back = execute(&root, "SELECT id, value FROM removable ORDER BY id").unwrap();
+        assert_eq!(
+            rolled_back.rows,
+            vec![
+                vec![Scalar::Long(1), Scalar::Text("kept".into())],
+                vec![Scalar::Long(2), Scalar::Text("also kept".into())],
+            ]
+        );
+
+        execute(&root, "ALTER TABLE removable DROP COLUMN extra").unwrap();
+        let selected = execute(&root, "SELECT id, value FROM removable ORDER BY id").unwrap();
+        assert_eq!(selected.columns, ["id", "value"]);
+        assert_eq!(selected.rows, rolled_back.rows);
+        assert!(execute(&root, "SELECT extra FROM removable").is_err());
+        assert!(execute(&root, "ALTER TABLE removable DROP COLUMN IF EXISTS missing").is_ok());
+        assert!(execute(&root, "ALTER TABLE removable DROP COLUMN id").is_err());
+        let stored = open_table(&root, "removable").unwrap();
+        assert_eq!(stored.meta.columns.len(), 2);
+        assert_eq!(stored.row_count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn alter_add_constraint_validates_existing_rows_and_is_transactional() {
         let root = data_dir();
         execute(&root, "CREATE TABLE parents (id bigint PRIMARY KEY)").unwrap();
@@ -13686,16 +16514,177 @@ mod tests {
             1
         );
 
+        execute(&root, "INSERT INTO deferred_children VALUES (2, NULL)").unwrap();
         transaction.execute(&root, "BEGIN").unwrap();
         transaction
-            .execute(&root, "INSERT INTO deferred_children VALUES (2, 99)")
+            .execute(
+                &root,
+                "UPDATE deferred_children SET parent_id = 43 WHERE id = 2",
+            )
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO deferred_parents VALUES (43)")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(transaction.status(), b'I');
+        assert_eq!(
+            open_table(&root, "deferred_children").unwrap().columns[1],
+            vec![Scalar::Long(42), Scalar::Long(43)]
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "INSERT INTO deferred_children VALUES (3, 99)")
             .unwrap();
         assert!(transaction.execute(&root, "COMMIT").is_err());
         assert_eq!(transaction.status(), b'I');
         assert_eq!(
             open_table(&root, "deferred_children").unwrap().row_count(),
-            1
+            2
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn foreign_key_restrict_is_immediate_and_no_action_obeys_deferred_timing() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE no_action_parents (id bigint PRIMARY KEY)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE no_action_children (id bigint PRIMARY KEY, parent_id bigint, CONSTRAINT no_action_fk FOREIGN KEY (parent_id) REFERENCES no_action_parents(id) ON DELETE NO ACTION ON UPDATE NO ACTION DEFERRABLE INITIALLY DEFERRED); CREATE TABLE no_action_cascade_children (id bigint PRIMARY KEY, parent_id bigint REFERENCES no_action_parents(id) ON DELETE CASCADE ON UPDATE CASCADE)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO no_action_parents VALUES (1), (2)").unwrap();
+        execute(&root, "INSERT INTO no_action_children VALUES (10, 1)").unwrap();
+        execute(
+            &root,
+            "INSERT INTO no_action_cascade_children VALUES (20, 1)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "UPDATE no_action_parents SET id = 3 WHERE id = 1")
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE no_action_children SET parent_id = 3 WHERE id = 10",
+            )
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "no_action_parents").unwrap().columns[0],
+            vec![Scalar::Long(3), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "no_action_children").unwrap().columns[1],
+            vec![Scalar::Long(3)]
+        );
+        assert_eq!(
+            open_table(&root, "no_action_cascade_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(3)]
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "SET CONSTRAINTS no_action_fk IMMEDIATE")
+            .unwrap();
+        assert!(transaction
+            .execute(&root, "UPDATE no_action_parents SET id = 4 WHERE id = 3")
+            .is_err());
+        transaction.execute(&root, "ROLLBACK").unwrap();
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "UPDATE no_action_parents SET id = 4 WHERE id = 3")
+            .unwrap();
+        assert!(transaction.execute(&root, "COMMIT").is_err());
+        assert_eq!(
+            open_table(&root, "no_action_parents").unwrap().columns[0],
+            vec![Scalar::Long(3), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "no_action_cascade_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(3)]
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "DELETE FROM no_action_parents WHERE id = 3")
+            .unwrap();
+        assert!(transaction.execute(&root, "COMMIT").is_err());
+        assert_eq!(
+            open_table(&root, "no_action_parents").unwrap().columns[0],
+            vec![Scalar::Long(3), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "no_action_cascade_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(3)]
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "DELETE FROM no_action_children WHERE id = 10")
+            .unwrap();
+        transaction
+            .execute(&root, "DELETE FROM no_action_parents WHERE id = 3")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "no_action_parents").unwrap().columns[0],
+            vec![Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "no_action_cascade_children")
+                .unwrap()
+                .row_count(),
+            0
+        );
+
+        execute(
+            &root,
+            "CREATE TABLE restrict_parents (id bigint PRIMARY KEY)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE restrict_children (id bigint PRIMARY KEY, parent_id bigint, CONSTRAINT restrict_fk FOREIGN KEY (parent_id) REFERENCES restrict_parents(id) ON DELETE RESTRICT ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO restrict_parents VALUES (1)").unwrap();
+        execute(&root, "INSERT INTO restrict_children VALUES (11, 1)").unwrap();
+        transaction.execute(&root, "BEGIN").unwrap();
+        assert!(transaction
+            .execute(&root, "UPDATE restrict_parents SET id = 2 WHERE id = 1")
+            .is_err());
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        transaction.execute(&root, "BEGIN").unwrap();
+        assert!(transaction
+            .execute(&root, "DELETE FROM restrict_parents WHERE id = 1")
+            .is_err());
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "restrict_parents").unwrap().columns[0],
+            vec![Scalar::Long(1)]
+        );
+        execute(
+            &root,
+            "ALTER TABLE restrict_children DROP CONSTRAINT restrict_fk",
+        )
+        .unwrap();
+        execute(&root, "DELETE FROM restrict_parents WHERE id = 1").unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -13788,6 +16777,152 @@ mod tests {
             .is_err());
         assert_eq!(transaction.status(), b'E');
         transaction.execute(&root, "ROLLBACK").unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn set_constraints_immediate_revalidates_deferred_match_full_rows() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE match_full_timing_parents (a bigint, b bigint, PRIMARY KEY (a, b)); INSERT INTO match_full_timing_parents VALUES (1, 10); CREATE TABLE match_full_timing_children (id bigint PRIMARY KEY, x bigint, y bigint, CONSTRAINT match_full_timing_fk FOREIGN KEY (x, y) REFERENCES match_full_timing_parents(a, b) MATCH FULL DEFERRABLE INITIALLY IMMEDIATE)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "SET CONSTRAINTS match_full_timing_fk DEFERRED")
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "INSERT INTO match_full_timing_children VALUES (1, NULL, 10)",
+            )
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE match_full_timing_children SET x = 1 WHERE id = 1",
+            )
+            .unwrap();
+        transaction
+            .execute(&root, "SET CONSTRAINTS match_full_timing_fk IMMEDIATE")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_timing_children")
+                .unwrap()
+                .columns[1..],
+            [vec![Scalar::Long(1)], vec![Scalar::Long(10)]]
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "SET CONSTRAINTS ALL DEFERRED")
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "INSERT INTO match_full_timing_children VALUES (2, NULL, 10)",
+            )
+            .unwrap();
+        let error = transaction
+            .execute(&root, "SET CONSTRAINTS match_full_timing_fk IMMEDIATE")
+            .unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("23503"));
+        assert_eq!(transaction.status(), b'E');
+        let aborted = transaction
+            .execute(&root, "SELECT id FROM match_full_timing_children")
+            .unwrap_err();
+        assert_eq!(aborted.sqlstate.as_deref(), Some("25P02"));
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_timing_children")
+                .unwrap()
+                .row_count(),
+            1
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn match_full_constraint_modes_follow_savepoint_rollback_and_release() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE match_full_savepoint_parents (a bigint, b bigint, PRIMARY KEY (a, b)); INSERT INTO match_full_savepoint_parents VALUES (1, 10); CREATE TABLE match_full_savepoint_children (id bigint PRIMARY KEY, x bigint, y bigint, CONSTRAINT match_full_savepoint_fk FOREIGN KEY (x, y) REFERENCES match_full_savepoint_parents(a, b) MATCH FULL DEFERRABLE INITIALLY IMMEDIATE)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "SET CONSTRAINTS match_full_savepoint_fk DEFERRED")
+            .unwrap();
+        transaction
+            .execute(&root, "SAVEPOINT deferred_mode")
+            .unwrap();
+        transaction
+            .execute(&root, "SET CONSTRAINTS match_full_savepoint_fk IMMEDIATE")
+            .unwrap();
+        transaction
+            .execute(&root, "ROLLBACK TO SAVEPOINT deferred_mode")
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "INSERT INTO match_full_savepoint_children VALUES (1, NULL, 10)",
+            )
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE match_full_savepoint_children SET x = 1 WHERE id = 1",
+            )
+            .unwrap();
+        transaction
+            .execute(&root, "RELEASE SAVEPOINT deferred_mode")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_savepoint_children")
+                .unwrap()
+                .columns[1..],
+            [vec![Scalar::Long(1)], vec![Scalar::Long(10)]]
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "SAVEPOINT immediate_mode")
+            .unwrap();
+        transaction
+            .execute(&root, "SET CONSTRAINTS match_full_savepoint_fk DEFERRED")
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "INSERT INTO match_full_savepoint_children VALUES (2, NULL, 10)",
+            )
+            .unwrap();
+        transaction
+            .execute(&root, "ROLLBACK TO immediate_mode")
+            .unwrap();
+        let error = transaction
+            .execute(
+                &root,
+                "INSERT INTO match_full_savepoint_children VALUES (3, NULL, 10)",
+            )
+            .unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("23503"));
+        assert_eq!(transaction.status(), b'E');
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_savepoint_children")
+                .unwrap()
+                .row_count(),
+            1
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -14102,6 +17237,477 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_deferred_foreign_key_update_is_checked_at_commit() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE deferred_update_fk_parent (id bigint PRIMARY KEY); CREATE TABLE deferred_update_fk_child (id bigint PRIMARY KEY, parent_id bigint, marker bigint, CONSTRAINT deferred_update_fk_child_parent FOREIGN KEY (parent_id) REFERENCES deferred_update_fk_parent(id) DEFERRABLE INITIALLY DEFERRED); INSERT INTO deferred_update_fk_parent VALUES (1); INSERT INTO deferred_update_fk_child VALUES (10, NULL, 0)",
+        )
+        .unwrap();
+        let mut deleting = Session::new();
+        let mut updating = Session::new();
+        deleting.execute(&root, "BEGIN").unwrap();
+        updating.execute(&root, "BEGIN").unwrap();
+        deleting
+            .execute(&root, "DELETE FROM deferred_update_fk_parent WHERE id = 1")
+            .unwrap();
+        updating
+            .execute(
+                &root,
+                "UPDATE deferred_update_fk_child SET parent_id = 1, marker = 1 WHERE id = 10",
+            )
+            .unwrap();
+
+        deleting.execute(&root, "COMMIT").unwrap();
+        let error = updating.execute(&root, "COMMIT").unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("23503"));
+        assert_eq!(updating.status(), b'I');
+        assert_eq!(
+            open_table(&root, "deferred_update_fk_parent")
+                .unwrap()
+                .row_count(),
+            0
+        );
+        let child = open_table(&root, "deferred_update_fk_child").unwrap();
+        assert_eq!(child.row_count(), 1);
+        assert_eq!(child.columns[1], vec![Scalar::Null]);
+        assert_eq!(child.columns[2], vec![Scalar::Long(0)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn foreign_key_on_delete_set_null_updates_children_and_is_transactional() {
+        let root = data_dir();
+        execute(
+            &root,
+            "BEGIN; CREATE TABLE set_null_parents (id bigint PRIMARY KEY); CREATE TABLE set_null_composite_parents (a bigint, b bigint, PRIMARY KEY (a, b)); CREATE TABLE set_null_children (id bigint PRIMARY KEY, parent_id bigint REFERENCES set_null_parents(id) ON DELETE SET NULL); CREATE TABLE set_null_composite_children (id bigint PRIMARY KEY, parent_a bigint, parent_b bigint, CONSTRAINT set_null_composite_fk FOREIGN KEY (parent_a, parent_b) REFERENCES set_null_composite_parents(a, b) ON DELETE SET NULL); CREATE TABLE set_null_grandchildren (id bigint PRIMARY KEY, child_id bigint REFERENCES set_null_children(id)); INSERT INTO set_null_parents VALUES (1), (2); INSERT INTO set_null_composite_parents VALUES (10, 100), (20, 200); INSERT INTO set_null_children VALUES (11, 1), (22, 2); INSERT INTO set_null_composite_children VALUES (111, 10, 100), (222, 20, 200); INSERT INTO set_null_grandchildren VALUES (1111, 11); COMMIT",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE set_null_alter_children (id bigint PRIMARY KEY, parent_id bigint); ALTER TABLE set_null_alter_children ADD CONSTRAINT set_null_alter_fk FOREIGN KEY (parent_id) REFERENCES set_null_parents(id) ON DELETE SET NULL; INSERT INTO set_null_alter_children VALUES (12, 1)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE set_null_strict_children (id bigint PRIMARY KEY, parent_id bigint NOT NULL REFERENCES set_null_parents(id) ON DELETE SET NULL)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO set_null_strict_children VALUES (22, 2)").unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "DELETE FROM set_null_parents WHERE id = 1")
+            .unwrap();
+        transaction
+            .execute(&root, "DELETE FROM set_null_composite_parents WHERE a = 10")
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_id FROM set_null_children WHERE id = 11"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Null]]
+        );
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_a, parent_b FROM set_null_composite_children WHERE id = 111"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Null, Scalar::Null]]
+        );
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_id FROM set_null_alter_children WHERE id = 12"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Null]]
+        );
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT child_id FROM set_null_grandchildren WHERE id = 1111"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(11)]]
+        );
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "set_null_children").unwrap().columns[1],
+            vec![Scalar::Long(1), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "set_null_composite_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(10), Scalar::Long(20)]
+        );
+        assert_eq!(
+            open_table(&root, "set_null_alter_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(1)]
+        );
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "DELETE FROM set_null_parents WHERE id = 1")
+            .unwrap();
+        transaction
+            .execute(&root, "DELETE FROM set_null_composite_parents WHERE a = 10")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "set_null_children").unwrap().columns[1],
+            vec![Scalar::Null, Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "set_null_composite_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Null, Scalar::Long(20)]
+        );
+        assert_eq!(
+            open_table(&root, "set_null_alter_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Null]
+        );
+        assert!(execute(&root, "DELETE FROM set_null_parents WHERE id = 2").is_err());
+        assert_eq!(
+            open_table(&root, "set_null_parents").unwrap().row_count(),
+            1
+        );
+        assert_eq!(
+            open_table(&root, "set_null_children").unwrap().columns[1][1],
+            Scalar::Long(2)
+        );
+        assert_eq!(
+            open_table(&root, "set_null_strict_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(2)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn foreign_key_on_update_set_null_updates_children_and_is_transactional() {
+        let root = data_dir();
+        execute(
+            &root,
+            "BEGIN; CREATE TABLE set_null_update_parents (id bigint PRIMARY KEY); CREATE TABLE set_null_update_composite_parents (a bigint, b bigint, PRIMARY KEY (a, b)); CREATE TABLE set_null_update_children (id bigint PRIMARY KEY, parent_id bigint UNIQUE REFERENCES set_null_update_parents(id) ON UPDATE SET NULL); CREATE TABLE set_null_update_composite_children (id bigint PRIMARY KEY, parent_a bigint, parent_b bigint, CONSTRAINT set_null_update_composite_fk FOREIGN KEY (parent_a, parent_b) REFERENCES set_null_update_composite_parents(a, b) ON UPDATE SET NULL); CREATE TABLE set_null_update_grandchildren (id bigint PRIMARY KEY, parent_id bigint REFERENCES set_null_update_children(parent_id) ON UPDATE SET NULL); INSERT INTO set_null_update_parents VALUES (1), (2); INSERT INTO set_null_update_composite_parents VALUES (10, 100), (20, 200); INSERT INTO set_null_update_children VALUES (11, 1), (22, 2); INSERT INTO set_null_update_composite_children VALUES (111, 10, 100), (222, 20, 200); INSERT INTO set_null_update_grandchildren VALUES (1111, 1), (2222, 2); COMMIT",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE set_null_update_alter_children (id bigint PRIMARY KEY, parent_id bigint); ALTER TABLE set_null_update_alter_children ADD CONSTRAINT set_null_update_alter_fk FOREIGN KEY (parent_id) REFERENCES set_null_update_parents(id) ON UPDATE SET NULL; INSERT INTO set_null_update_alter_children VALUES (12, 1)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE set_null_update_strict_children (id bigint PRIMARY KEY, parent_id bigint NOT NULL REFERENCES set_null_update_parents(id) ON UPDATE SET NULL)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO set_null_update_strict_children VALUES (22, 2)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE set_null_update_parents SET id = 3 WHERE id = 1",
+            )
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE set_null_update_composite_parents SET a = 30 WHERE a = 10",
+            )
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_id FROM set_null_update_children WHERE id = 11"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Null]]
+        );
+        assert_eq!(
+            transaction
+                .execute(&root, "SELECT parent_a, parent_b FROM set_null_update_composite_children WHERE id = 111")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Null, Scalar::Null]]
+        );
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_id FROM set_null_update_alter_children WHERE id = 12"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Null]]
+        );
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_id FROM set_null_update_grandchildren WHERE id = 1111"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Null]]
+        );
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "set_null_update_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(1), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "set_null_update_composite_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(10), Scalar::Long(20)]
+        );
+        assert_eq!(
+            open_table(&root, "set_null_update_alter_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(1)]
+        );
+        assert_eq!(
+            open_table(&root, "set_null_update_grandchildren")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(1), Scalar::Long(2)]
+        );
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE set_null_update_parents SET id = 3 WHERE id = 1",
+            )
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE set_null_update_composite_parents SET a = 30 WHERE a = 10",
+            )
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "set_null_update_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Null, Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "set_null_update_composite_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Null, Scalar::Long(20)]
+        );
+        assert_eq!(
+            open_table(&root, "set_null_update_alter_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Null]
+        );
+        assert_eq!(
+            open_table(&root, "set_null_update_grandchildren")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Null, Scalar::Long(2)]
+        );
+        assert!(execute(
+            &root,
+            "UPDATE set_null_update_parents SET id = 3 WHERE id = 2",
+        )
+        .is_err());
+        assert_eq!(
+            open_table(&root, "set_null_update_parents")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(3), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "set_null_update_children")
+                .unwrap()
+                .columns[1][1],
+            Scalar::Long(2)
+        );
+        assert_eq!(
+            open_table(&root, "set_null_update_strict_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "set_null_update_grandchildren")
+                .unwrap()
+                .columns[1][1],
+            Scalar::Long(2)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn foreign_key_on_delete_set_default_applies_defaults_transactionally() {
+        let root = data_dir();
+        execute(
+            &root,
+            "BEGIN; CREATE TABLE set_default_parents (id bigint PRIMARY KEY); CREATE TABLE set_default_composite_parents (a bigint, b bigint, PRIMARY KEY (a, b)); CREATE TABLE set_default_children (id bigint PRIMARY KEY, parent_id bigint DEFAULT 0 REFERENCES set_default_parents(id) ON DELETE SET DEFAULT); CREATE TABLE set_default_null_children (id bigint PRIMARY KEY, parent_id bigint REFERENCES set_default_parents(id) ON DELETE SET DEFAULT); CREATE TABLE set_default_invalid_children (id bigint PRIMARY KEY, parent_id bigint DEFAULT 99 REFERENCES set_default_parents(id) ON DELETE SET DEFAULT); CREATE TABLE set_default_composite_children (id bigint PRIMARY KEY, parent_a bigint DEFAULT 0, parent_b bigint DEFAULT 0, CONSTRAINT set_default_composite_fk FOREIGN KEY (parent_a, parent_b) REFERENCES set_default_composite_parents(a, b) ON DELETE SET DEFAULT); CREATE TABLE set_default_strict_children (id bigint PRIMARY KEY, parent_id bigint NOT NULL REFERENCES set_default_parents(id) ON DELETE SET DEFAULT); INSERT INTO set_default_parents VALUES (0), (1), (2); INSERT INTO set_default_composite_parents VALUES (0, 0), (1, 10); INSERT INTO set_default_children VALUES (11, 1), (22, 2); INSERT INTO set_default_null_children VALUES (12, 1); INSERT INTO set_default_invalid_children VALUES (23, 2); INSERT INTO set_default_composite_children VALUES (101, 1, 10); INSERT INTO set_default_strict_children VALUES (24, 2); COMMIT",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE set_default_alter_children (id bigint PRIMARY KEY, parent_id bigint DEFAULT 0); ALTER TABLE set_default_alter_children ADD CONSTRAINT set_default_alter_fk FOREIGN KEY (parent_id) REFERENCES set_default_parents(id) ON DELETE SET DEFAULT; INSERT INTO set_default_alter_children VALUES (31, 1)",
+        )
+        .unwrap();
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "DELETE FROM set_default_parents WHERE id = 1")
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "DELETE FROM set_default_composite_parents WHERE a = 1",
+            )
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_id FROM set_default_children WHERE id = 11"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(0)]]
+        );
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_id FROM set_default_null_children WHERE id = 12"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Null]]
+        );
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_a, parent_b FROM set_default_composite_children WHERE id = 101"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(0), Scalar::Long(0)]]
+        );
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_id FROM set_default_alter_children WHERE id = 31"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(0)]]
+        );
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "set_default_children").unwrap().columns[1],
+            vec![Scalar::Long(1), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "set_default_composite_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(1)]
+        );
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "DELETE FROM set_default_parents WHERE id = 1")
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "DELETE FROM set_default_composite_parents WHERE a = 1",
+            )
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "set_default_children").unwrap().columns[1],
+            vec![Scalar::Long(0), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "set_default_null_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Null]
+        );
+        assert_eq!(
+            open_table(&root, "set_default_composite_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(0)]
+        );
+        assert_eq!(
+            open_table(&root, "set_default_alter_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(0)]
+        );
+
+        assert!(execute(&root, "DELETE FROM set_default_parents WHERE id = 2",).is_err());
+        assert_eq!(
+            open_table(&root, "set_default_parents").unwrap().columns[0],
+            vec![Scalar::Long(0), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "set_default_invalid_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "set_default_strict_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(2)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn foreign_key_cascade_actions_apply_recursively_and_rollback_atomically() {
         let root = data_dir();
         execute(
@@ -14109,11 +17715,11 @@ mod tests {
             "BEGIN; CREATE TABLE parents (id bigint PRIMARY KEY); CREATE TABLE children (id bigint PRIMARY KEY, parent_id bigint, CONSTRAINT children_parent_fk FOREIGN KEY (parent_id) REFERENCES parents(id) ON DELETE CASCADE ON UPDATE CASCADE); CREATE TABLE grandchildren (id bigint PRIMARY KEY, child_id bigint REFERENCES children(id) ON DELETE CASCADE ON UPDATE CASCADE); INSERT INTO parents VALUES (1), (2); INSERT INTO children VALUES (10, 1), (20, 2); INSERT INTO grandchildren VALUES (100, 10), (200, 20); COMMIT",
         )
         .unwrap();
-        assert!(execute(
+        execute(
             &root,
-            "CREATE TABLE unsupported_action (id bigint REFERENCES parents(id) ON DELETE SET NULL)",
+            "CREATE TABLE set_null_action (id bigint REFERENCES parents(id) ON DELETE SET NULL)",
         )
-        .is_err());
+        .unwrap();
 
         execute(&root, "UPDATE parents SET id = 22 WHERE id = 2").unwrap();
         assert_eq!(
@@ -14265,6 +17871,724 @@ mod tests {
             "ALTER TABLE altered_child DROP CONSTRAINT altered_child_fk",
         )
         .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn composite_foreign_key_match_full_rejects_partial_nulls() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE match_full_parents (a bigint, b bigint, PRIMARY KEY (a, b)); INSERT INTO match_full_parents VALUES (1, 10), (2, 20)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE match_full_children (id bigint PRIMARY KEY, x bigint, y bigint, CONSTRAINT match_full_fk FOREIGN KEY (x, y) REFERENCES match_full_parents(a, b) MATCH FULL); CREATE TABLE match_simple_children (id bigint PRIMARY KEY, x bigint, y bigint, FOREIGN KEY (x, y) REFERENCES match_full_parents(a, b)); CREATE TABLE match_full_deferred_children (id bigint PRIMARY KEY, x bigint, y bigint, CONSTRAINT match_full_deferred_fk FOREIGN KEY (x, y) REFERENCES match_full_parents(a, b) MATCH FULL DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .unwrap();
+
+        execute(
+            &root,
+            "INSERT INTO match_full_children VALUES (1, NULL, NULL), (2, 1, 10)",
+        )
+        .unwrap();
+        assert!(execute(
+            &root,
+            "INSERT INTO match_full_children VALUES (3, NULL, 10)"
+        )
+        .is_err());
+        assert!(execute(&root, "INSERT INTO match_full_children VALUES (4, 1, NULL)").is_err());
+        assert!(execute(&root, "INSERT INTO match_full_children VALUES (5, 1, 99)").is_err());
+        execute(
+            &root,
+            "INSERT INTO match_simple_children VALUES (1, NULL, 10)",
+        )
+        .unwrap();
+
+        execute(
+            &root,
+            "CREATE TABLE match_full_alter_children (id bigint PRIMARY KEY, x bigint, y bigint); ALTER TABLE match_full_alter_children ADD CONSTRAINT match_full_alter_fk FOREIGN KEY (x, y) REFERENCES match_full_parents(a, b) MATCH FULL; INSERT INTO match_full_alter_children VALUES (1, NULL, NULL)",
+        )
+        .unwrap();
+        assert!(execute(
+            &root,
+            "INSERT INTO match_full_alter_children VALUES (2, NULL, 10)",
+        )
+        .is_err());
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "ALTER TABLE match_full_alter_children DROP CONSTRAINT match_full_alter_fk",
+            )
+            .unwrap();
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert!(execute(
+            &root,
+            "INSERT INTO match_full_alter_children VALUES (3, NULL, 10)",
+        )
+        .is_err());
+        execute(
+            &root,
+            "ALTER TABLE match_full_alter_children DROP CONSTRAINT match_full_alter_fk",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO match_full_alter_children VALUES (4, NULL, 10)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "INSERT INTO match_full_deferred_children VALUES (1, NULL, 10)",
+            )
+            .unwrap();
+        assert!(transaction.execute(&root, "COMMIT").is_err());
+        assert_eq!(
+            open_table(&root, "match_full_deferred_children")
+                .unwrap()
+                .row_count(),
+            0
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "INSERT INTO match_full_deferred_children VALUES (2, NULL, NULL)",
+            )
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_deferred_children")
+                .unwrap()
+                .row_count(),
+            1
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn alter_add_match_full_validates_existing_rows_atomically() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE alter_match_full_parents (a bigint, b bigint, PRIMARY KEY (a, b)); INSERT INTO alter_match_full_parents VALUES (1, 10), (2, 20); CREATE TABLE alter_match_full_children (id bigint PRIMARY KEY, x bigint, y bigint); INSERT INTO alter_match_full_children VALUES (1, NULL, NULL), (2, 1, 10), (3, NULL, 20)",
+        )
+        .unwrap();
+
+        let error = execute(
+            &root,
+            "ALTER TABLE alter_match_full_children ADD CONSTRAINT alter_match_full_fk FOREIGN KEY (x, y) REFERENCES alter_match_full_parents(a, b) MATCH FULL",
+        )
+        .unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("23503"));
+        assert_eq!(
+            open_table(&root, "alter_match_full_children")
+                .unwrap()
+                .row_count(),
+            3
+        );
+        execute(
+            &root,
+            "INSERT INTO alter_match_full_children VALUES (4, 99, 99)",
+        )
+        .unwrap();
+
+        execute(
+            &root,
+            "DELETE FROM alter_match_full_children WHERE id IN (3, 4)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "ALTER TABLE alter_match_full_children ADD CONSTRAINT alter_match_full_fk FOREIGN KEY (x, y) REFERENCES alter_match_full_parents(a, b) MATCH FULL",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO alter_match_full_children VALUES (5, NULL, NULL), (6, 2, 20)",
+        )
+        .unwrap();
+        assert!(execute(
+            &root,
+            "INSERT INTO alter_match_full_children VALUES (7, NULL, 10)",
+        )
+        .is_err());
+        assert_eq!(
+            open_table(&root, "alter_match_full_children")
+                .unwrap()
+                .row_count(),
+            4
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn alter_add_match_full_obeys_transaction_rollback_and_commit() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE alter_match_full_tx_parents (a bigint, b bigint, PRIMARY KEY (a, b)); INSERT INTO alter_match_full_tx_parents VALUES (1, 10); CREATE TABLE alter_match_full_tx_children (id bigint PRIMARY KEY, x bigint, y bigint); INSERT INTO alter_match_full_tx_children VALUES (1, NULL, NULL), (2, 1, 10)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "ALTER TABLE alter_match_full_tx_children ADD CONSTRAINT alter_match_full_tx_fk FOREIGN KEY (x, y) REFERENCES alter_match_full_tx_parents(a, b) MATCH FULL",
+            )
+            .unwrap();
+        let error = transaction
+            .execute(
+                &root,
+                "INSERT INTO alter_match_full_tx_children VALUES (3, NULL, 10)",
+            )
+            .unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("23503"));
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        execute(
+            &root,
+            "INSERT INTO alter_match_full_tx_children VALUES (4, 99, 99)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "DELETE FROM alter_match_full_tx_children WHERE id = 4",
+        )
+        .unwrap();
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "ALTER TABLE alter_match_full_tx_children ADD CONSTRAINT alter_match_full_tx_fk FOREIGN KEY (x, y) REFERENCES alter_match_full_tx_parents(a, b) MATCH FULL",
+            )
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "INSERT INTO alter_match_full_tx_children VALUES (5, NULL, NULL), (6, 1, 10)",
+            )
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "alter_match_full_tx_children")
+                .unwrap()
+                .row_count(),
+            4
+        );
+        assert!(execute(
+            &root,
+            "INSERT INTO alter_match_full_tx_children VALUES (7, NULL, 10)",
+        )
+        .is_err());
+        assert!(execute(
+            &root,
+            "INSERT INTO alter_match_full_tx_children VALUES (8, 99, 99)",
+        )
+        .is_err());
+        assert_eq!(
+            open_table(&root, "alter_match_full_tx_children")
+                .unwrap()
+                .row_count(),
+            4
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn foreign_key_match_simple_is_explicitly_supported_and_partial_rejected() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE match_mode_parents (a bigint, b bigint, PRIMARY KEY (a, b)); INSERT INTO match_mode_parents VALUES (1, 10); CREATE TABLE match_simple_explicit (id bigint PRIMARY KEY, x bigint, y bigint, CONSTRAINT match_simple_explicit_fk FOREIGN KEY (x, y) REFERENCES match_mode_parents(a, b) MATCH SIMPLE); INSERT INTO match_simple_explicit VALUES (1, NULL, 10)",
+        )
+        .unwrap();
+
+        for sql in [
+            "CREATE TABLE match_partial_inline (id bigint PRIMARY KEY, parent_id bigint REFERENCES match_mode_parents(a) MATCH PARTIAL)",
+            "CREATE TABLE match_partial_table (id bigint PRIMARY KEY, x bigint, y bigint, CONSTRAINT match_partial_fk FOREIGN KEY (x, y) REFERENCES match_mode_parents(a, b) MATCH PARTIAL)",
+            "CREATE TABLE match_partial_alter (id bigint PRIMARY KEY, x bigint, y bigint); ALTER TABLE match_partial_alter ADD CONSTRAINT match_partial_alter_fk FOREIGN KEY (x, y) REFERENCES match_mode_parents(a, b) MATCH PARTIAL",
+        ] {
+            let error = execute(&root, sql).unwrap_err();
+            assert_eq!(error.message, "unsupported FOREIGN KEY MATCH mode");
+        }
+
+        let error = execute(
+            &root,
+            "CREATE TABLE match_duplicate_clause (id bigint PRIMARY KEY, x bigint, y bigint, FOREIGN KEY (x, y) REFERENCES match_mode_parents(a, b) MATCH SIMPLE MATCH FULL)",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message,
+            "MATCH may only be specified once in a FOREIGN KEY"
+        );
+        assert_eq!(
+            open_table(&root, "match_simple_explicit").unwrap().columns[1],
+            vec![Scalar::Null]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn match_full_interacts_atomically_with_set_null_and_set_default_actions() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE match_full_action_parents (a bigint, b bigint, PRIMARY KEY (a, b)); CREATE TABLE match_full_delete_null (id bigint PRIMARY KEY, x bigint, y bigint, FOREIGN KEY (x, y) REFERENCES match_full_action_parents(a, b) MATCH FULL ON DELETE SET NULL); CREATE TABLE match_full_update_null (id bigint PRIMARY KEY, x bigint, y bigint, FOREIGN KEY (x, y) REFERENCES match_full_action_parents(a, b) MATCH FULL ON UPDATE SET NULL); CREATE TABLE match_full_delete_default (id bigint PRIMARY KEY, x bigint DEFAULT 0, y bigint DEFAULT 0, FOREIGN KEY (x, y) REFERENCES match_full_action_parents(a, b) MATCH FULL ON DELETE SET DEFAULT); CREATE TABLE match_full_update_default (id bigint PRIMARY KEY, x bigint DEFAULT 0, y bigint DEFAULT 0, FOREIGN KEY (x, y) REFERENCES match_full_action_parents(a, b) MATCH FULL ON UPDATE SET DEFAULT); CREATE TABLE match_full_delete_partial_default (id bigint PRIMARY KEY, x bigint DEFAULT NULL, y bigint DEFAULT 0, FOREIGN KEY (x, y) REFERENCES match_full_action_parents(a, b) MATCH FULL ON DELETE SET DEFAULT); CREATE TABLE match_full_update_partial_default (id bigint PRIMARY KEY, x bigint DEFAULT 0, y bigint DEFAULT NULL, FOREIGN KEY (x, y) REFERENCES match_full_action_parents(a, b) MATCH FULL ON UPDATE SET DEFAULT); INSERT INTO match_full_action_parents VALUES (0, 0), (1, 10), (2, 20); INSERT INTO match_full_delete_null VALUES (11, 1, 10); INSERT INTO match_full_update_null VALUES (12, 2, 20); INSERT INTO match_full_delete_default VALUES (21, 1, 10); INSERT INTO match_full_update_default VALUES (22, 2, 20); INSERT INTO match_full_delete_partial_default VALUES (31, 1, 10); INSERT INTO match_full_update_partial_default VALUES (32, 2, 20)",
+        )
+        .unwrap();
+
+        assert!(execute(&root, "DELETE FROM match_full_action_parents WHERE a = 1").is_err());
+        assert_eq!(
+            open_table(&root, "match_full_action_parents")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(0), Scalar::Long(1), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_delete_null").unwrap().columns[1],
+            vec![Scalar::Long(1)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_delete_default")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(1)]
+        );
+        execute(&root, "DELETE FROM match_full_delete_partial_default").unwrap();
+        execute(&root, "DELETE FROM match_full_action_parents WHERE a = 1").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_delete_null").unwrap().columns[1],
+            vec![Scalar::Null]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_delete_null").unwrap().columns[2],
+            vec![Scalar::Null]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_delete_default")
+                .unwrap()
+                .columns[1..],
+            [vec![Scalar::Long(0)], vec![Scalar::Long(0)]]
+        );
+
+        assert!(execute(
+            &root,
+            "UPDATE match_full_action_parents SET a = 3, b = 30 WHERE a = 2",
+        )
+        .is_err());
+        assert_eq!(
+            open_table(&root, "match_full_action_parents")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(0), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_update_null").unwrap().columns[1],
+            vec![Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_update_default")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(2)]
+        );
+        execute(&root, "DELETE FROM match_full_update_partial_default").unwrap();
+        execute(
+            &root,
+            "UPDATE match_full_action_parents SET a = 3, b = 30 WHERE a = 2",
+        )
+        .unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_update_null").unwrap().columns[1..],
+            [vec![Scalar::Null], vec![Scalar::Null]]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_update_default")
+                .unwrap()
+                .columns[1..],
+            [vec![Scalar::Long(0)], vec![Scalar::Long(0)]]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn match_full_interacts_with_cascade_restrict_and_deferred_no_action() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE match_full_rule_parents (a bigint, b bigint, PRIMARY KEY (a, b)); CREATE TABLE match_full_cascade_children (id bigint PRIMARY KEY, x bigint, y bigint, FOREIGN KEY (x, y) REFERENCES match_full_rule_parents(a, b) MATCH FULL ON DELETE CASCADE ON UPDATE CASCADE); CREATE TABLE match_full_restrict_children (id bigint PRIMARY KEY, x bigint, y bigint, CONSTRAINT match_full_restrict_fk FOREIGN KEY (x, y) REFERENCES match_full_rule_parents(a, b) MATCH FULL ON DELETE RESTRICT ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED); CREATE TABLE match_full_no_action_children (id bigint PRIMARY KEY, x bigint, y bigint, CONSTRAINT match_full_no_action_fk FOREIGN KEY (x, y) REFERENCES match_full_rule_parents(a, b) MATCH FULL ON DELETE NO ACTION ON UPDATE NO ACTION DEFERRABLE INITIALLY DEFERRED); INSERT INTO match_full_rule_parents VALUES (1, 10), (2, 20), (3, 30); INSERT INTO match_full_cascade_children VALUES (11, 1, 10); INSERT INTO match_full_restrict_children VALUES (21, 2, 20); INSERT INTO match_full_no_action_children VALUES (31, 3, 30)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        assert!(transaction
+            .execute(
+                &root,
+                "UPDATE match_full_rule_parents SET a = 22, b = 220 WHERE a = 2",
+            )
+            .is_err());
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_rule_parents")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(1), Scalar::Long(2), Scalar::Long(3)]
+        );
+
+        execute(&root, "DELETE FROM match_full_restrict_children").unwrap();
+        execute(
+            &root,
+            "UPDATE match_full_rule_parents SET a = 11, b = 110 WHERE a = 1",
+        )
+        .unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_cascade_children")
+                .unwrap()
+                .columns[1..],
+            [vec![Scalar::Long(11)], vec![Scalar::Long(110)]]
+        );
+        execute(&root, "DELETE FROM match_full_rule_parents WHERE a = 11").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_cascade_children")
+                .unwrap()
+                .row_count(),
+            0
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE match_full_rule_parents SET a = 4, b = 40 WHERE a = 3",
+            )
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE match_full_no_action_children SET x = 4, y = 40 WHERE id = 31",
+            )
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_no_action_children")
+                .unwrap()
+                .columns[1..],
+            [vec![Scalar::Long(4)], vec![Scalar::Long(40)]]
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE match_full_rule_parents SET a = 5, b = 50 WHERE a = 4",
+            )
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE match_full_no_action_children SET x = NULL WHERE id = 31",
+            )
+            .unwrap();
+        let error = transaction.execute(&root, "COMMIT").unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("23503"));
+        assert_eq!(
+            open_table(&root, "match_full_rule_parents")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(2), Scalar::Long(4)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_no_action_children")
+                .unwrap()
+                .columns[1..],
+            [vec![Scalar::Long(4)], vec![Scalar::Long(40)]]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn match_full_composite_cascades_are_transitive_and_transactional() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE match_full_chain_roots (a bigint, b bigint, PRIMARY KEY (a, b)); CREATE TABLE match_full_chain_middle (a bigint, b bigint, label text, PRIMARY KEY (a, b), FOREIGN KEY (a, b) REFERENCES match_full_chain_roots(a, b) MATCH FULL ON DELETE CASCADE ON UPDATE CASCADE); CREATE TABLE match_full_chain_leaves (id bigint PRIMARY KEY, x bigint, y bigint, FOREIGN KEY (x, y) REFERENCES match_full_chain_middle(a, b) MATCH FULL ON DELETE CASCADE ON UPDATE CASCADE); INSERT INTO match_full_chain_roots VALUES (1, 10), (2, 20); INSERT INTO match_full_chain_middle VALUES (1, 10, 'first'), (2, 20, 'second'); INSERT INTO match_full_chain_leaves VALUES (101, 1, 10), (201, 2, 20)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE match_full_chain_roots SET a = 11, b = 110 WHERE a = 1",
+            )
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT x, y FROM match_full_chain_leaves WHERE id = 101"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(11), Scalar::Long(110)]]
+        );
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_chain_roots").unwrap().columns[0],
+            vec![Scalar::Long(1), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_chain_middle")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(10), Scalar::Long(20)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_chain_leaves")
+                .unwrap()
+                .columns[2],
+            vec![Scalar::Long(10), Scalar::Long(20)]
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "DELETE FROM match_full_chain_roots WHERE a = 1")
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute(&root, "SELECT count() FROM match_full_chain_middle")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(1)]]
+        );
+        assert_eq!(
+            transaction
+                .execute(&root, "SELECT count() FROM match_full_chain_leaves")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(1)]]
+        );
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_chain_middle")
+                .unwrap()
+                .row_count(),
+            2
+        );
+        assert_eq!(
+            open_table(&root, "match_full_chain_leaves")
+                .unwrap()
+                .row_count(),
+            2
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE match_full_chain_roots SET a = 11, b = 110 WHERE a = 1",
+            )
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_chain_middle")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(11), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_chain_middle")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(110), Scalar::Long(20)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_chain_leaves")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(11), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_chain_leaves")
+                .unwrap()
+                .columns[2],
+            vec![Scalar::Long(110), Scalar::Long(20)]
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "DELETE FROM match_full_chain_roots WHERE a = 11")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_chain_roots").unwrap().columns[0],
+            vec![Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_chain_middle")
+                .unwrap()
+                .row_count(),
+            1
+        );
+        assert_eq!(
+            open_table(&root, "match_full_chain_leaves")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(201)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn match_full_mixed_cascade_and_deferred_no_action_is_atomic() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE match_full_mixed_roots (a bigint, b bigint, PRIMARY KEY (a, b)); CREATE TABLE match_full_mixed_middle (a bigint, b bigint, PRIMARY KEY (a, b), FOREIGN KEY (a, b) REFERENCES match_full_mixed_roots(a, b) MATCH FULL ON DELETE CASCADE ON UPDATE CASCADE); CREATE TABLE match_full_mixed_leaves (id bigint PRIMARY KEY, x bigint, y bigint, CONSTRAINT match_full_mixed_leaf_fk FOREIGN KEY (x, y) REFERENCES match_full_mixed_middle(a, b) MATCH FULL ON DELETE NO ACTION ON UPDATE NO ACTION DEFERRABLE INITIALLY DEFERRED); INSERT INTO match_full_mixed_roots VALUES (1, 10); INSERT INTO match_full_mixed_middle VALUES (1, 10); INSERT INTO match_full_mixed_leaves VALUES (101, 1, 10)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE match_full_mixed_roots SET a = 2, b = 20 WHERE a = 1",
+            )
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute(&root, "SELECT a, b FROM match_full_mixed_middle")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(2), Scalar::Long(20)]]
+        );
+        assert_eq!(
+            transaction
+                .execute(&root, "SELECT x, y FROM match_full_mixed_leaves")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(1), Scalar::Long(10)]]
+        );
+        transaction
+            .execute(
+                &root,
+                "UPDATE match_full_mixed_leaves SET x = 2, y = 20 WHERE id = 101",
+            )
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_mixed_roots").unwrap().columns[0],
+            vec![Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_mixed_middle")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(20)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_mixed_leaves")
+                .unwrap()
+                .columns[1..],
+            [vec![Scalar::Long(2)], vec![Scalar::Long(20)]]
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE match_full_mixed_roots SET a = 3, b = 30 WHERE a = 2",
+            )
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE match_full_mixed_leaves SET x = NULL WHERE id = 101",
+            )
+            .unwrap();
+        let error = transaction.execute(&root, "COMMIT").unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("23503"));
+        assert_eq!(
+            open_table(&root, "match_full_mixed_roots").unwrap().columns[0],
+            vec![Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_mixed_middle")
+                .unwrap()
+                .columns[0..2],
+            [vec![Scalar::Long(2)], vec![Scalar::Long(20)]]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_mixed_leaves")
+                .unwrap()
+                .columns[1..],
+            [vec![Scalar::Long(2)], vec![Scalar::Long(20)]]
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "DELETE FROM match_full_mixed_roots WHERE a = 2")
+            .unwrap();
+        let error = transaction.execute(&root, "COMMIT").unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("23503"));
+        assert_eq!(
+            open_table(&root, "match_full_mixed_roots").unwrap().columns[0],
+            vec![Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "match_full_mixed_middle")
+                .unwrap()
+                .row_count(),
+            1
+        );
+        assert_eq!(
+            open_table(&root, "match_full_mixed_leaves")
+                .unwrap()
+                .row_count(),
+            1
+        );
+
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(&root, "DELETE FROM match_full_mixed_leaves WHERE id = 101")
+            .unwrap();
+        transaction
+            .execute(&root, "DELETE FROM match_full_mixed_roots WHERE a = 2")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "match_full_mixed_roots")
+                .unwrap()
+                .row_count(),
+            0
+        );
+        assert_eq!(
+            open_table(&root, "match_full_mixed_middle")
+                .unwrap()
+                .row_count(),
+            0
+        );
+        assert_eq!(
+            open_table(&root, "match_full_mixed_leaves")
+                .unwrap()
+                .row_count(),
+            0
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -15422,6 +19746,265 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_unique_expression_default_reserves_key_until_commit_or_rollback() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE concurrent_unique_expression_default (id bigint PRIMARY KEY, code bigint DEFAULT (2 + 3 * 4) UNIQUE)",
+        )
+        .unwrap();
+
+        let mut default_writer = Session::new();
+        let mut explicit_writer = Session::new();
+        default_writer.execute(&root, "BEGIN").unwrap();
+        explicit_writer.execute(&root, "BEGIN").unwrap();
+        default_writer
+            .execute(
+                &root,
+                "INSERT INTO concurrent_unique_expression_default (id) VALUES (1)",
+            )
+            .unwrap();
+        let explicit_owner = explicit_writer.transaction_root.as_ref().unwrap().clone();
+        let thread_root = root.clone();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = explicit_writer.execute(
+                &thread_root,
+                "INSERT INTO concurrent_unique_expression_default (id, code) VALUES (2, 14)",
+            );
+            let outcome = match result {
+                Ok(_) => {
+                    explicit_writer.execute(&thread_root, "COMMIT").unwrap();
+                    (None, explicit_writer.status())
+                }
+                Err(error) => {
+                    let sqlstate = error.sqlstate;
+                    let status = explicit_writer.status();
+                    explicit_writer.execute(&thread_root, "ROLLBACK").unwrap();
+                    (sqlstate, status)
+                }
+            };
+            result_tx.send(outcome).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&explicit_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "explicit INSERT did not wait for the expression default key"
+            );
+            std::thread::yield_now();
+        }
+        default_writer.execute(&root, "COMMIT").unwrap();
+        let (sqlstate, status) = result_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sqlstate.as_deref(), Some("23505"));
+        assert_eq!(status, b'E');
+        worker.join().unwrap();
+        assert_eq!(
+            open_table(&root, "concurrent_unique_expression_default")
+                .unwrap()
+                .columns,
+            vec![vec![Scalar::Long(1)], vec![Scalar::Long(14)]]
+        );
+
+        execute(
+            &root,
+            "DELETE FROM concurrent_unique_expression_default WHERE id = 1",
+        )
+        .unwrap();
+        let mut default_writer = Session::new();
+        let mut explicit_writer = Session::new();
+        default_writer.execute(&root, "BEGIN").unwrap();
+        explicit_writer.execute(&root, "BEGIN").unwrap();
+        default_writer
+            .execute(
+                &root,
+                "INSERT INTO concurrent_unique_expression_default (id) VALUES (3)",
+            )
+            .unwrap();
+        let explicit_owner = explicit_writer.transaction_root.as_ref().unwrap().clone();
+        let thread_root = root.clone();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            explicit_writer
+                .execute(
+                    &thread_root,
+                    "INSERT INTO concurrent_unique_expression_default (id, code) VALUES (4, 14)",
+                )
+                .unwrap();
+            explicit_writer.execute(&thread_root, "COMMIT").unwrap();
+            result_tx.send(explicit_writer.status()).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&explicit_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "explicit INSERT did not wait for the expression default key"
+            );
+            std::thread::yield_now();
+        }
+        default_writer.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            result_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            b'I'
+        );
+        worker.join().unwrap();
+        assert_eq!(
+            open_table(&root, "concurrent_unique_expression_default")
+                .unwrap()
+                .columns,
+            vec![vec![Scalar::Long(4)], vec![Scalar::Long(14)]]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_multivalue_expression_default_is_atomic_after_waiting() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE concurrent_multivalue_expression_default (id bigint PRIMARY KEY, code bigint DEFAULT (2 + 3 * 4) UNIQUE, note text)",
+        )
+        .unwrap();
+        let wait_for_lock = |owner: &PathBuf| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let is_waiting = ROW_WRITE_LOCKS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .waits_for
+                    .contains_key(owner);
+                if is_waiting {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "multi-value INSERT did not wait for the expression default key"
+                );
+                std::thread::yield_now();
+            }
+        };
+
+        let mut default_writer = Session::new();
+        let mut batch_writer = Session::new();
+        default_writer.execute(&root, "BEGIN").unwrap();
+        batch_writer.execute(&root, "BEGIN").unwrap();
+        default_writer
+            .execute(
+                &root,
+                "INSERT INTO concurrent_multivalue_expression_default (id, note) VALUES (1, 'owner')",
+            )
+            .unwrap();
+        let batch_owner = batch_writer.transaction_root.as_ref().unwrap().clone();
+        let thread_root = root.clone();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = batch_writer.execute(
+                &thread_root,
+                "INSERT INTO concurrent_multivalue_expression_default (id, code, note) VALUES (2, DEFAULT, 'conflicting'), (3, 15, 'would be independent')",
+            );
+            let outcome = match result {
+                Ok(_) => {
+                    batch_writer.execute(&thread_root, "COMMIT").unwrap();
+                    (None, batch_writer.status())
+                }
+                Err(error) => {
+                    let sqlstate = error.sqlstate;
+                    let status = batch_writer.status();
+                    batch_writer.execute(&thread_root, "ROLLBACK").unwrap();
+                    (sqlstate, status)
+                }
+            };
+            result_tx.send(outcome).unwrap();
+        });
+        wait_for_lock(&batch_owner);
+        default_writer.execute(&root, "COMMIT").unwrap();
+        let (sqlstate, status) = result_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sqlstate.as_deref(), Some("23505"));
+        assert_eq!(status, b'E');
+        worker.join().unwrap();
+        let after_conflict = open_table(&root, "concurrent_multivalue_expression_default").unwrap();
+        assert_eq!(after_conflict.row_count(), 1);
+        assert_eq!(after_conflict.columns[0], vec![Scalar::Long(1)]);
+        assert_eq!(after_conflict.columns[1], vec![Scalar::Long(14)]);
+
+        execute(
+            &root,
+            "DELETE FROM concurrent_multivalue_expression_default WHERE id = 1",
+        )
+        .unwrap();
+        let mut default_writer = Session::new();
+        let mut batch_writer = Session::new();
+        default_writer.execute(&root, "BEGIN").unwrap();
+        batch_writer.execute(&root, "BEGIN").unwrap();
+        default_writer
+            .execute(
+                &root,
+                "INSERT INTO concurrent_multivalue_expression_default (id, note) VALUES (4, 'owner rollback')",
+            )
+            .unwrap();
+        let batch_owner = batch_writer.transaction_root.as_ref().unwrap().clone();
+        let thread_root = root.clone();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            batch_writer
+                .execute(
+                    &thread_root,
+                    "INSERT INTO concurrent_multivalue_expression_default (id, code, note) VALUES (5, DEFAULT, 'default'), (6, 15, 'explicit')",
+                )
+                .unwrap();
+            batch_writer.execute(&thread_root, "COMMIT").unwrap();
+            result_tx.send(batch_writer.status()).unwrap();
+        });
+        wait_for_lock(&batch_owner);
+        default_writer.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            result_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            b'I'
+        );
+        worker.join().unwrap();
+        let after_rollback = open_table(&root, "concurrent_multivalue_expression_default").unwrap();
+        assert_eq!(after_rollback.row_count(), 2);
+        assert_eq!(
+            after_rollback.columns[0],
+            vec![Scalar::Long(5), Scalar::Long(6)]
+        );
+        assert_eq!(
+            after_rollback.columns[1],
+            vec![Scalar::Long(14), Scalar::Long(15)]
+        );
+        assert_eq!(
+            after_rollback.columns[2],
+            vec![
+                Scalar::Text("default".into()),
+                Scalar::Text("explicit".into())
+            ]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn lock_timeout_is_applied_per_row_lock_acquisition() {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
@@ -16394,6 +20977,109 @@ mod tests {
             open_table(&root, "concurrent_update_rows").unwrap().columns[1],
             vec![Scalar::Long(10)]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn row_write_lock_targets_cover_more_than_4096_rows() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE large_update_lock_targets (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        let values = (1..=4097)
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        execute(
+            &root,
+            &format!("INSERT INTO large_update_lock_targets VALUES {values}"),
+        )
+        .unwrap();
+
+        let targets = row_write_lock_targets(
+            &root,
+            &root,
+            "UPDATE large_update_lock_targets SET value = 1",
+        );
+        assert_eq!(targets.locks.len(), 4097);
+        assert_eq!(targets.tables.len(), 1);
+        assert_eq!(targets.tables.values().next().unwrap().rows.len(), 4097);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_committed_large_update_waits_for_a_row_lock() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE large_concurrent_update_rows (id bigint PRIMARY KEY, value bigint)",
+        )
+        .unwrap();
+        let values = (1..=4097)
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        execute(
+            &root,
+            &format!("INSERT INTO large_concurrent_update_rows VALUES {values}"),
+        )
+        .unwrap();
+
+        let mut first = Session::new();
+        let mut second = Session::new();
+        first.execute(&root, "BEGIN").unwrap();
+        second.execute(&root, "BEGIN").unwrap();
+        first
+            .execute(
+                &root,
+                "UPDATE large_concurrent_update_rows SET value = 1 WHERE id = 1",
+            )
+            .unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root_for_thread = root.clone();
+        let second_owner = second.transaction_root.as_ref().unwrap().clone();
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = second
+                .execute(
+                    &root_for_thread,
+                    "UPDATE large_concurrent_update_rows SET value = 2",
+                )
+                .and_then(|_| second.execute(&root_for_thread, "COMMIT"));
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let is_waiting = ROW_WRITE_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waits_for
+                .contains_key(&second_owner);
+            if is_waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "large UPDATE did not wait for its first row lock"
+            );
+            std::thread::yield_now();
+        }
+
+        first.execute(&root, "COMMIT").unwrap();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(90))
+            .unwrap()
+            .unwrap();
+        let table = open_table(&root, "large_concurrent_update_rows").unwrap();
+        assert_eq!(table.row_count(), 4097);
+        assert!(table.columns[1]
+            .iter()
+            .all(|value| *value == Scalar::Long(2)));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -18522,7 +23208,1509 @@ mod tests {
                 .as_deref(),
             Some("40001")
         );
+
+        execute(
+            &root,
+            "UPDATE ssi_heap_guard SET active = true WHERE id = 1",
+        )
+        .unwrap();
+        let mut reader = Session::new();
+        let mut writer = Session::new();
+        reader
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        writer
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "SELECT payload FROM ssi_heap_predicate WHERE note + 1 = 13",
+            )
+            .unwrap();
+        writer
+            .execute(&root, "SELECT active FROM ssi_heap_guard WHERE id = 1")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "UPDATE ssi_heap_guard SET active = false WHERE id = 1",
+            )
+            .unwrap();
+        writer
+            .execute(
+                &root,
+                "INSERT INTO ssi_heap_predicate VALUES (12, 'expression phantom')",
+            )
+            .unwrap();
+        reader.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            writer
+                .execute(&root, "COMMIT")
+                .unwrap_err()
+                .sqlstate
+                .as_deref(),
+            Some("40001")
+        );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_is_null_checks_track_heap_transitions_precisely() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_null_rows (id bigint, value bigint)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_null_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO ssi_null_rows VALUES (1, NULL), (2, 9); INSERT INTO ssi_null_guard VALUES (1, true)").unwrap();
+
+        for (predicate, mutation, should_abort) in [
+            (
+                "value IS NULL",
+                "UPDATE ssi_null_rows SET value = 7 WHERE id = 1",
+                true,
+            ),
+            (
+                "value IS NOT NULL",
+                "UPDATE ssi_null_rows SET value = NULL WHERE id = 2",
+                true,
+            ),
+            (
+                "value IS NULL",
+                "UPDATE ssi_null_rows SET value = 10 WHERE id = 2",
+                false,
+            ),
+            (
+                "NOT (value IS NULL)",
+                "UPDATE ssi_null_rows SET value = NULL WHERE id = 2",
+                true,
+            ),
+            (
+                "NOT (value IS NOT NULL)",
+                "UPDATE ssi_null_rows SET value = 7 WHERE id = 1",
+                true,
+            ),
+            (
+                "NOT (value IS NULL AND value IS NOT NULL)",
+                "UPDATE ssi_null_rows SET value = 10 WHERE id = 2",
+                true,
+            ),
+        ] {
+            execute(
+                &root,
+                "UPDATE ssi_null_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    &format!("SELECT id FROM ssi_null_rows WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(&root, "SELECT active FROM ssi_null_guard WHERE id = 1")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_null_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(&root, mutation).unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{predicate}: {mutation}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_not_with_unrecognized_branch_keeps_table_read() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_not_unrecognized (value bigint, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_not_unrecognized_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_not_unrecognized VALUES (NULL, 'x'); INSERT INTO ssi_not_unrecognized_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        let mut reader = Session::new();
+        let mut writer = Session::new();
+        reader
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        writer
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "SELECT payload FROM ssi_not_unrecognized WHERE NOT (value IS NULL AND payload LIKE 'x%')",
+            )
+            .unwrap();
+        writer
+            .execute(
+                &root,
+                "SELECT active FROM ssi_not_unrecognized_guard WHERE id = 1",
+            )
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "UPDATE ssi_not_unrecognized_guard SET active = false WHERE id = 1",
+            )
+            .unwrap();
+        writer
+            .execute(&root, "INSERT INTO ssi_not_unrecognized VALUES (NULL, 'x')")
+            .unwrap();
+        reader.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            writer
+                .execute(&root, "COMMIT")
+                .unwrap_err()
+                .sqlstate
+                .as_deref(),
+            Some("40001")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_negated_like_and_between_track_ranges_and_fallbacks() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_negated_predicates (value bigint, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_negated_predicates_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_negated_predicates VALUES (1, 'old'); INSERT INTO ssi_negated_predicates_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (predicate, insert, should_abort) in [
+            (
+                "payload NOT LIKE 'z%'",
+                "INSERT INTO ssi_negated_predicates VALUES (4, 'zebra')",
+                true,
+            ),
+            (
+                "value NOT BETWEEN 10 AND 20",
+                "INSERT INTO ssi_negated_predicates VALUES (15, 'outside BETWEEN complement')",
+                false,
+            ),
+            (
+                "value NOT BETWEEN 10 AND 20",
+                "INSERT INTO ssi_negated_predicates VALUES (10, 'inclusive lower edge')",
+                false,
+            ),
+            (
+                "value NOT BETWEEN 10 AND 20",
+                "INSERT INTO ssi_negated_predicates VALUES (NULL, 'NULL is included')",
+                true,
+            ),
+            (
+                "value NOT BETWEEN 10 AND 20",
+                "INSERT INTO ssi_negated_predicates VALUES (21, 'upper complement')",
+                true,
+            ),
+            (
+                "value NOT BETWEEN 20 AND 10",
+                "INSERT INTO ssi_negated_predicates VALUES (15, 'reversed interval')",
+                false,
+            ),
+        ] {
+            execute(
+                &root,
+                "UPDATE ssi_negated_predicates_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    &format!("SELECT payload FROM ssi_negated_predicates WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_negated_predicates_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_negated_predicates_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(&root, insert).unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{predicate}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+
+        fn update_cycle(root: &Path, mutation: &str, should_abort: bool) {
+            execute(
+                root,
+                "UPDATE ssi_negated_predicates_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    "SELECT payload FROM ssi_negated_predicates WHERE value NOT BETWEEN 10 AND 20",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    root,
+                    "SELECT active FROM ssi_negated_predicates_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    "UPDATE ssi_negated_predicates_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(root, mutation).unwrap();
+            reader.execute(root, "COMMIT").unwrap();
+            let outcome = writer.execute(root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{mutation}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        update_cycle(
+            &root,
+            "UPDATE ssi_negated_predicates SET payload = 'outside update' WHERE value = 15",
+            false,
+        );
+        update_cycle(
+            &root,
+            "DELETE FROM ssi_negated_predicates WHERE value = 15",
+            false,
+        );
+        update_cycle(
+            &root,
+            "UPDATE ssi_negated_predicates SET value = 15 WHERE value = 1",
+            true,
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_negated_in_tracks_integer_complements_and_nulls() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_not_in (value bigint, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_not_in_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_not_in VALUES (1, 'one'), (2, 'two'); INSERT INTO ssi_not_in_guard VALUES (1, true)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_not_in_temporal (event_date date, event_ts timestamp, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_not_in_temporal VALUES ('2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', 'seed')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_not_in_domains (string_value string, varchar_value varchar, float_value float, double_value double, payload string)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_not_in_domains VALUES ('alpha', 'var_alpha', 2.5, 2.5, 'excluded'), ('beta', 'var_beta', 1.0, 3.5, 'included')",
+        )
+        .unwrap();
+
+        fn insert_cycle(root: &Path, predicate: &str, value: &str, should_abort: bool) {
+            execute(
+                root,
+                "UPDATE ssi_not_in_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    &format!("SELECT payload FROM ssi_not_in WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(root, "SELECT active FROM ssi_not_in_guard WHERE id = 1")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    "UPDATE ssi_not_in_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    root,
+                    &format!("INSERT INTO ssi_not_in VALUES ({value}, 'candidate')"),
+                )
+                .unwrap();
+            reader.execute(root, "COMMIT").unwrap();
+            let outcome = writer.execute(root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{predicate}: {value}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+
+        fn mutation_cycle(root: &Path, mutation: &str, should_abort: bool) {
+            execute(
+                root,
+                "UPDATE ssi_not_in_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    "SELECT payload FROM ssi_not_in WHERE value NOT IN (2, 3)",
+                )
+                .unwrap();
+            writer
+                .execute(root, "SELECT active FROM ssi_not_in_guard WHERE id = 1")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    "UPDATE ssi_not_in_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(root, mutation).unwrap();
+            reader.execute(root, "COMMIT").unwrap();
+            let outcome = writer.execute(root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{mutation}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        mutation_cycle(
+            &root,
+            "UPDATE ssi_not_in SET value = 4 WHERE value = 2",
+            true,
+        );
+        mutation_cycle(
+            &root,
+            "UPDATE ssi_not_in SET value = 2 WHERE value = 1",
+            true,
+        );
+        mutation_cycle(
+            &root,
+            "UPDATE ssi_not_in SET payload = 'still excluded' WHERE value = 2",
+            false,
+        );
+        mutation_cycle(&root, "DELETE FROM ssi_not_in WHERE value = 2", false);
+
+        insert_cycle(&root, "value NOT IN (2, 3)", "2", false);
+        insert_cycle(&root, "value NOT IN (2, 3)", "4", true);
+        insert_cycle(&root, "value NOT IN (2, 3)", "NULL", true);
+        insert_cycle(&root, "value NOT IN (2, NULL)", "2", false);
+        insert_cycle(&root, "value NOT IN (2, NULL)", "4", true);
+        insert_cycle(&root, "value NOT IN (2, NULL)", "NULL", false);
+        insert_cycle(
+            &root,
+            "value NOT IN (2, 3) OR value NOT IN (3, 4)",
+            "3",
+            false,
+        );
+        insert_cycle(
+            &root,
+            "value NOT IN (2, 3) OR value NOT IN (3, 4)",
+            "2",
+            true,
+        );
+        insert_cycle(&root, "value NOT IN (2, 3) OR payload = 'old'", "2", true);
+        insert_cycle(
+            &root,
+            "value NOT IN (2, 3) AND payload = 'candidate'",
+            "4",
+            true,
+        );
+
+        fn domain_insert_cycle(root: &Path, predicate: &str, values: &str, should_abort: bool) {
+            execute(
+                root,
+                "UPDATE ssi_not_in_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    &format!("SELECT payload FROM ssi_not_in_domains WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(root, "SELECT active FROM ssi_not_in_guard WHERE id = 1")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    "UPDATE ssi_not_in_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    root,
+                    &format!("INSERT INTO ssi_not_in_domains VALUES ({values})"),
+                )
+                .unwrap();
+            reader.execute(root, "COMMIT").unwrap();
+            let outcome = writer.execute(root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{predicate}: {values}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fn domain_mutation_cycle(root: &Path, predicate: &str, mutation: &str, should_abort: bool) {
+            execute(
+                root,
+                "UPDATE ssi_not_in_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    &format!("SELECT payload FROM ssi_not_in_domains WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(root, "SELECT active FROM ssi_not_in_guard WHERE id = 1")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    "UPDATE ssi_not_in_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(root, mutation).unwrap();
+            reader.execute(root, "COMMIT").unwrap();
+            let outcome = writer.execute(root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{predicate}: {mutation}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        let candidate = |text: &str, varchar: &str, float: &str, double: &str| {
+            format!("'{text}', '{varchar}', {float}, {double}, 'candidate'")
+        };
+        domain_mutation_cycle(
+            &root,
+            "string_value NOT IN ('alpha', NULL)",
+            "UPDATE ssi_not_in_domains SET payload = 'unchanged predicate' WHERE string_value = 'alpha'",
+            false,
+        );
+        domain_mutation_cycle(
+            &root,
+            "string_value NOT IN ('alpha', NULL)",
+            "UPDATE ssi_not_in_domains SET string_value = 'gamma' WHERE string_value = 'alpha'",
+            true,
+        );
+        domain_mutation_cycle(
+            &root,
+            "varchar_value NOT IN ('var_alpha', NULL)",
+            "UPDATE ssi_not_in_domains SET varchar_value = 'var_gamma' WHERE varchar_value = 'var_alpha'",
+            true,
+        );
+        domain_mutation_cycle(
+            &root,
+            "float_value NOT IN (2.5, NULL)",
+            "UPDATE ssi_not_in_domains SET float_value = 4.5 WHERE float_value = 2.5",
+            true,
+        );
+        domain_mutation_cycle(
+            &root,
+            "double_value NOT IN (2.5, NULL)",
+            "UPDATE ssi_not_in_domains SET double_value = 2.5 WHERE double_value = 3.5",
+            true,
+        );
+        domain_insert_cycle(
+            &root,
+            "string_value NOT IN ('alpha', NULL)",
+            &candidate("alpha", "var", "2.5", "2.5"),
+            false,
+        );
+        domain_insert_cycle(
+            &root,
+            "string_value NOT IN ('alpha', NULL)",
+            &candidate("beta", "var", "2.5", "2.5"),
+            true,
+        );
+        domain_insert_cycle(
+            &root,
+            "string_value NOT IN ('alpha')",
+            "NULL, 'var', 2.5, 2.5, 'candidate'",
+            true,
+        );
+        domain_insert_cycle(
+            &root,
+            "string_value NOT IN ('😀', '')",
+            &candidate("🦀", "var", "2.5", "2.5"),
+            true,
+        );
+        domain_insert_cycle(
+            &root,
+            "varchar_value NOT IN ('', '😀')",
+            &candidate("text", "🦀", "2.5", "2.5"),
+            true,
+        );
+        domain_insert_cycle(
+            &root,
+            "varchar_value NOT IN ('varA', NULL)",
+            &candidate("text", "varA", "2.5", "2.5"),
+            false,
+        );
+        domain_insert_cycle(
+            &root,
+            "varchar_value NOT IN ('varA', NULL)",
+            &candidate("text", "varB", "2.5", "2.5"),
+            true,
+        );
+        domain_insert_cycle(
+            &root,
+            "float_value NOT IN (2.5, NULL)",
+            &candidate("text", "var", "2.5", "3.5"),
+            false,
+        );
+        domain_insert_cycle(
+            &root,
+            "float_value NOT IN (2.5, NULL)",
+            &candidate("text", "var", "3.5", "2.5"),
+            true,
+        );
+        domain_insert_cycle(
+            &root,
+            "float_value NOT IN (2, NULL)",
+            &candidate("text", "var", "2.0", "3.5"),
+            false,
+        );
+        domain_insert_cycle(
+            &root,
+            "float_value NOT IN (2, NULL)",
+            &candidate("text", "var", "3.0", "3.5"),
+            true,
+        );
+        domain_insert_cycle(
+            &root,
+            "float_value NOT IN (16777217)",
+            &candidate("text", "var", "16777216.0", "3.5"),
+            true,
+        );
+        domain_insert_cycle(
+            &root,
+            "float_value NOT IN (9007199254740993)",
+            &candidate("text", "var", "9007199254740992.0", "3.5"),
+            false,
+        );
+        domain_insert_cycle(
+            &root,
+            "float_value NOT IN (9007199254740994)",
+            &candidate("text", "var", "9007199254740992.0", "3.5"),
+            true,
+        );
+        domain_insert_cycle(
+            &root,
+            "double_value NOT IN (2.5, NULL)",
+            &candidate("text", "var", "3.5", "2.5"),
+            false,
+        );
+        domain_insert_cycle(
+            &root,
+            "double_value NOT IN (2.5, NULL)",
+            &candidate("text", "var", "3.5", "3.5"),
+            true,
+        );
+        domain_insert_cycle(
+            &root,
+            "double_value NOT IN (9007199254740993)",
+            &candidate("text", "var", "3.5", "9007199254740994.0"),
+            true,
+        );
+        domain_insert_cycle(
+            &root,
+            "double_value NOT IN (9007199254740993)",
+            &candidate("text", "var", "3.5", "9007199254740992.0"),
+            false,
+        );
+        domain_insert_cycle(
+            &root,
+            "double_value NOT IN (0.0)",
+            &candidate("text", "var", "3.5", "-0.0"),
+            false,
+        );
+        domain_insert_cycle(
+            &root,
+            "double_value NOT IN ('NaN')",
+            &candidate("text", "var", "3.5", "3.5"),
+            true,
+        );
+
+        fn temporal_insert_cycle(root: &Path, predicate: &str, values: &str, should_abort: bool) {
+            execute(
+                root,
+                "UPDATE ssi_not_in_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    &format!("SELECT payload FROM ssi_not_in_temporal WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(root, "SELECT active FROM ssi_not_in_guard WHERE id = 1")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    "UPDATE ssi_not_in_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    root,
+                    &format!("INSERT INTO ssi_not_in_temporal VALUES ({values})"),
+                )
+                .unwrap();
+            reader.execute(root, "COMMIT").unwrap();
+            let outcome = writer.execute(root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{predicate}: {values}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        temporal_insert_cycle(
+            &root,
+            "event_date NOT IN ('2020-01-02T00:00:00Z', NULL)",
+            "'2020-01-02T00:00:00Z', '2020-01-03T00:00:00Z', 'excluded date'",
+            false,
+        );
+        temporal_insert_cycle(
+            &root,
+            "event_date NOT IN ('2020-01-02T00:00:00Z', NULL)",
+            "'2020-01-03T00:00:00Z', '2020-01-03T00:00:00Z', 'included date'",
+            true,
+        );
+        temporal_insert_cycle(
+            &root,
+            "event_ts NOT IN ('2020-01-02T00:00:00Z', NULL)",
+            "'2020-01-03T00:00:00Z', '2020-01-02T00:00:00Z', 'excluded timestamp'",
+            false,
+        );
+        temporal_insert_cycle(
+            &root,
+            "event_ts NOT IN ('2020-01-02T00:00:00Z', NULL)",
+            "'2020-01-03T00:00:00Z', '2020-01-03T00:00:00Z', 'included timestamp'",
+            true,
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_negated_in_range_expansion_obeys_key_limit() {
+        let table = Table {
+            name: "ssi_not_in_limit".to_owned(),
+            meta: qdb_storage::TableMeta {
+                column_count: 1,
+                partition_by: qdb_types::PARTITION_BY_NONE,
+                timestamp_index: -1,
+                version: qdb_types::METADATA_VERSION_10_1_0,
+                table_id: 1,
+                wal_enabled: false,
+                columns: vec![ColumnMeta {
+                    name: "value".to_owned(),
+                    raw_type: TAG_LONG,
+                    tag: TAG_LONG,
+                    symbol_index: None,
+                }],
+            },
+            txn: qdb_storage::TxnHeader {
+                txn: 0,
+                transient_row_count: 0,
+                fixed_row_count: 0,
+                min_timestamp: 0,
+                max_timestamp: 0,
+                symbol_counts: Vec::new(),
+                partitions: Vec::new(),
+            },
+            columns: vec![Vec::new()],
+            symbol_maps: Vec::new(),
+        };
+        let list = |count: usize, offset: i64| Filter::InList {
+            column: "value".to_owned(),
+            items: (0..count)
+                .map(|value| Scalar::Long(offset + value as i64))
+                .collect(),
+            item_positions: Vec::new(),
+            negated: true,
+            position: 0,
+        };
+
+        let within_budget = list(MAX_SERIALIZABLE_POINT_TARGETS - 2, 0);
+        let keys = serializable_filter_negated_in(&within_budget, &table).unwrap();
+        assert_eq!(keys.len(), MAX_SERIALIZABLE_POINT_TARGETS);
+
+        let beyond_budget = list(MAX_SERIALIZABLE_POINT_TARGETS - 1, 0);
+        assert!(serializable_filter_negated_in(&beyond_budget, &table).is_none());
+
+        let disjoint_or = Filter::Or(
+            Box::new(list(MAX_SERIALIZABLE_POINT_TARGETS / 2 - 1, 0)),
+            Box::new(list(
+                MAX_SERIALIZABLE_POINT_TARGETS / 2 - 1,
+                MAX_SERIALIZABLE_POINT_TARGETS as i64,
+            )),
+        );
+        assert!(serializable_filter_negated_in(&disjoint_or, &table).is_none());
+    }
+
+    #[test]
+    fn serializable_negated_between_tracks_date_and_timestamp_phantoms() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_negated_temporal_between (event_date date, event_ts timestamp, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_negated_temporal_between_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_negated_temporal_between VALUES ('2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', 'origin'); INSERT INTO ssi_negated_temporal_between_guard VALUES (1, true)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_negated_temporal_between VALUES ('2020-01-03T00:00:00Z', '2020-01-03T00:00:00Z', 'inside both'), (NULL, '2020-01-05T00:00:00Z', 'null date')",
+        )
+        .unwrap();
+        let date_result = execute(
+            &root,
+            "SELECT payload FROM ssi_negated_temporal_between WHERE event_date NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-04T00:00:00Z' ORDER BY event_ts",
+        )
+        .unwrap();
+        assert_eq!(date_result.rows.len(), 2);
+        let timestamp_result = execute(
+            &root,
+            "SELECT payload FROM ssi_negated_temporal_between WHERE event_ts NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-04T00:00:00Z' ORDER BY event_ts",
+        )
+        .unwrap();
+        assert_eq!(timestamp_result.rows.len(), 2);
+
+        for (predicate, values, should_abort) in [
+            (
+                "event_date NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-04T00:00:00Z'",
+                "'2020-01-03T00:00:00Z', '2020-01-01T00:00:00Z', 'inside date interval'",
+                false,
+            ),
+            (
+                "event_date NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-04T00:00:00Z'",
+                "'2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', 'outside date interval'",
+                true,
+            ),
+            (
+                "event_date NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-04T00:00:00Z'",
+                "NULL, '2020-01-01T00:00:00Z', 'null date'",
+                true,
+            ),
+            (
+                "event_ts NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-04T00:00:00Z'",
+                "'2020-01-01T00:00:00Z', '2020-01-03T00:00:00Z', 'inside timestamp interval'",
+                false,
+            ),
+            (
+                "event_ts NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-04T00:00:00Z'",
+                "'2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', 'outside timestamp interval'",
+                true,
+            ),
+            (
+                "event_ts NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-04T00:00:00Z'",
+                "'2020-01-01T00:00:00Z', NULL, 'null timestamp'",
+                true,
+            ),
+        ] {
+            execute(
+                &root,
+                "UPDATE ssi_negated_temporal_between_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    &format!("SELECT payload FROM ssi_negated_temporal_between WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_negated_temporal_between_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_negated_temporal_between_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!("INSERT INTO ssi_negated_temporal_between VALUES ({values})"),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{predicate}: {values}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+
+        fn run_mutation_cycle(root: &Path, predicate: &str, mutation: &str, should_abort: bool) {
+            execute(
+                root,
+                "UPDATE ssi_negated_temporal_between_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    &format!("SELECT payload FROM ssi_negated_temporal_between WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(
+                    root,
+                    "SELECT active FROM ssi_negated_temporal_between_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    "UPDATE ssi_negated_temporal_between_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(root, mutation).unwrap();
+            reader.execute(root, "COMMIT").unwrap();
+            let outcome = writer.execute(root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{predicate}: {mutation}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        run_mutation_cycle(
+            &root,
+            "event_date NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-04T00:00:00Z'",
+            "UPDATE ssi_negated_temporal_between SET payload = 'outside date interval changed' WHERE payload = 'inside both'",
+            false,
+        );
+        run_mutation_cycle(
+            &root,
+            "event_ts NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-04T00:00:00Z'",
+            "DELETE FROM ssi_negated_temporal_between WHERE payload = 'inside both'",
+            false,
+        );
+        run_mutation_cycle(
+            &root,
+            "event_date NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-04T00:00:00Z'",
+            "UPDATE ssi_negated_temporal_between SET event_date = '2020-01-03T00:00:00Z' WHERE payload = 'origin'",
+            true,
+        );
+        run_mutation_cycle(
+            &root,
+            "event_ts NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-04T00:00:00Z'",
+            "UPDATE ssi_negated_temporal_between SET event_ts = '2020-01-03T00:00:00Z' WHERE payload = 'origin'",
+            true,
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_column_equality_tracks_updates_and_deletes_precisely() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_column_equality_rows (left_value bigint, right_value bigint, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_column_equality_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_column_equality_rows VALUES (1, 1, 'match'), (2, 3, 'different'); INSERT INTO ssi_column_equality_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (mutation, should_abort) in [
+            (
+                "UPDATE ssi_column_equality_rows SET payload = 'changed' WHERE left_value = 2",
+                false,
+            ),
+            (
+                "UPDATE ssi_column_equality_rows SET right_value = 2 WHERE left_value = 2",
+                true,
+            ),
+            (
+                "DELETE FROM ssi_column_equality_rows WHERE left_value = 1 AND right_value = 1",
+                true,
+            ),
+            (
+                "INSERT INTO ssi_column_equality_rows VALUES (4, 4, 'inserted match')",
+                true,
+            ),
+        ] {
+            execute(
+                &root,
+                "UPDATE ssi_column_equality_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT payload FROM ssi_column_equality_rows WHERE left_value = right_value",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_column_equality_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_column_equality_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(&root, mutation).unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{mutation}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_column_order_tracks_rows_entering_and_leaving_predicate() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_column_order_rows (left_value bigint, right_value bigint, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_column_order_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_column_order_rows VALUES (1, 3, 'match'), (4, 2, 'different'); INSERT INTO ssi_column_order_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (mutation, should_abort) in [
+            (
+                "UPDATE ssi_column_order_rows SET payload = 'changed' WHERE left_value = 4",
+                false,
+            ),
+            (
+                "UPDATE ssi_column_order_rows SET right_value = 5 WHERE left_value = 4",
+                true,
+            ),
+            (
+                "UPDATE ssi_column_order_rows SET right_value = 0 WHERE left_value = 1",
+                true,
+            ),
+            (
+                "DELETE FROM ssi_column_order_rows WHERE left_value = 1 AND right_value = 3",
+                true,
+            ),
+            (
+                "INSERT INTO ssi_column_order_rows VALUES (8, 9, 'inserted match')",
+                true,
+            ),
+        ] {
+            execute(
+                &root,
+                "UPDATE ssi_column_order_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT payload FROM ssi_column_order_rows WHERE left_value < right_value",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_column_order_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_column_order_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(&root, mutation).unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{mutation}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_column_not_equal_tracks_crud_transitions() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_column_not_equal_rows (left_value bigint, right_value bigint, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_column_not_equal_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_column_not_equal_rows VALUES (1, 2, 'match'), (3, 3, 'equal'); INSERT INTO ssi_column_not_equal_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (mutation, should_abort) in [
+            (
+                "UPDATE ssi_column_not_equal_rows SET payload = 'changed' WHERE left_value = 3",
+                false,
+            ),
+            (
+                "UPDATE ssi_column_not_equal_rows SET right_value = 4 WHERE left_value = 3",
+                true,
+            ),
+            (
+                "UPDATE ssi_column_not_equal_rows SET right_value = 1 WHERE left_value = 1",
+                true,
+            ),
+            (
+                "DELETE FROM ssi_column_not_equal_rows WHERE left_value = 1 AND right_value = 2",
+                true,
+            ),
+            (
+                "INSERT INTO ssi_column_not_equal_rows VALUES (8, 9, 'inserted match')",
+                true,
+            ),
+        ] {
+            execute(
+                &root,
+                "UPDATE ssi_column_not_equal_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT payload FROM ssi_column_not_equal_rows WHERE left_value <> right_value",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_column_not_equal_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_column_not_equal_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(&root, mutation).unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{mutation}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_boolean_and_text_column_comparisons_track_writes() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_boolean_text_columns (left_flag boolean, right_flag boolean, left_text text, right_text text, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_boolean_text_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_boolean_text_columns VALUES (true, false, 'alpha', 'beta', 'original'); INSERT INTO ssi_boolean_text_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (predicate, mutation, should_abort) in [
+            (
+                "left_flag = right_flag",
+                "UPDATE ssi_boolean_text_columns SET left_flag = false",
+                true,
+            ),
+            (
+                "left_flag = right_flag",
+                "UPDATE ssi_boolean_text_columns SET payload = 'still unequal'",
+                false,
+            ),
+            (
+                "left_flag <> right_flag",
+                "UPDATE ssi_boolean_text_columns SET left_flag = false",
+                true,
+            ),
+            (
+                "left_text = right_text",
+                "UPDATE ssi_boolean_text_columns SET right_text = 'alpha'",
+                true,
+            ),
+            (
+                "left_text = right_text",
+                "UPDATE ssi_boolean_text_columns SET payload = 'still different'",
+                false,
+            ),
+            (
+                "left_text <> right_text",
+                "UPDATE ssi_boolean_text_columns SET right_text = 'alpha'",
+                true,
+            ),
+        ] {
+            execute(
+                &root,
+                "UPDATE ssi_boolean_text_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    &format!("SELECT payload FROM ssi_boolean_text_columns WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_boolean_text_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_boolean_text_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(&root, mutation).unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{predicate}: {mutation}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_char_real_and_null_column_comparisons_match_sql_values() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_char_real_null_columns (left_real double, right_real double, left_float float, right_float float, left_integer bigint, right_integer bigint, left_char char, right_char char, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_char_real_null_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_char_real_null_columns VALUES (-0.0, 0.0, -0.0, 0.0, NULL, NULL, NULL, NULL, 'zero'); INSERT INTO ssi_char_real_null_columns VALUES (2.0, 3.0, 2.0, 3.0, NULL, 1, 'A', 'B', 'other'); INSERT INTO ssi_char_real_null_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (predicate, mutation, should_abort) in [
+            (
+                "left_real = right_real",
+                "UPDATE ssi_char_real_null_columns SET right_real = 1.0 WHERE left_real = 0.0",
+                true,
+            ),
+            (
+                "left_real = right_real",
+                "UPDATE ssi_char_real_null_columns SET payload = 'still unequal' WHERE left_real = 2.0",
+                false,
+            ),
+            (
+                "left_real < right_real",
+                "UPDATE ssi_char_real_null_columns SET right_real = 1.0 WHERE left_real = 2.0",
+                true,
+            ),
+            (
+                "left_real <> right_real",
+                "UPDATE ssi_char_real_null_columns SET right_real = 2.0 WHERE left_real = 2.0",
+                true,
+            ),
+            (
+                "left_float = right_float",
+                "UPDATE ssi_char_real_null_columns SET right_float = 1.0 WHERE left_float = 0.0",
+                true,
+            ),
+            (
+                "left_integer = right_integer",
+                "UPDATE ssi_char_real_null_columns SET right_integer = 5 WHERE left_integer IS NULL AND right_integer IS NULL",
+                true,
+            ),
+            (
+                "left_integer <> right_integer",
+                "UPDATE ssi_char_real_null_columns SET left_integer = 1 WHERE right_integer = 1",
+                true,
+            ),
+            (
+                "left_char = right_char",
+                "UPDATE ssi_char_real_null_columns SET right_char = 'A' WHERE left_char = 'A'",
+                true,
+            ),
+            (
+                "left_char = right_char",
+                "UPDATE ssi_char_real_null_columns SET right_char = 'x' WHERE left_real = 0.0",
+                true,
+            ),
+        ] {
+            execute(
+                &root,
+                "UPDATE ssi_char_real_null_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    &format!("SELECT payload FROM ssi_char_real_null_columns WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_char_real_null_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_char_real_null_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(&root, mutation).unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{predicate}: {mutation}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_nan_column_comparisons_keep_conservative_dependency() {
+        let nan = CascadeValueKey::Double(f64::NAN.to_bits());
+        let finite = CascadeValueKey::Double(1.0f64.to_bits());
+        for op in [
+            PredicateComparisonOp::Eq,
+            PredicateComparisonOp::Ne,
+            PredicateComparisonOp::Lt,
+            PredicateComparisonOp::GtEq,
+        ] {
+            assert!(serializable_column_comparison(
+                &nan, &finite, TAG_DOUBLE, op
+            ));
+        }
     }
 
     #[test]
@@ -19589,6 +25777,401 @@ mod tests {
     }
 
     #[test]
+    fn serializable_multi_real_ranges_track_heap_phantoms() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_multi_real_range (score_float float, score_double double, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_multi_real_range_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_multi_real_range VALUES (0.0, 0.0, 'old')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_multi_real_range_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (float_score, double_score, should_abort) in [
+            ("15.5", "15.5", true),
+            ("25.0", "15.5", false),
+            ("15.5", "25.0", false),
+        ] {
+            execute(
+                &root,
+                "UPDATE ssi_heap_multi_real_range_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT payload FROM ssi_heap_multi_real_range WHERE score_float >= 10.0 AND score_float < 20.0 AND score_double >= 10.0 AND score_double < 20.0",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_heap_multi_real_range_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_heap_multi_real_range_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!(
+                        "INSERT INTO ssi_heap_multi_real_range VALUES ({float_score}, {double_score}, 'new')"
+                    ),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(
+                outcome.is_err(),
+                should_abort,
+                "{float_score}/{double_score}"
+            );
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_or_with_incompatible_heap_range_branches_tracks_each_branch() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_or_range_branches (score_float float, score_double double, age int, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_or_range_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_or_range_branches VALUES (0.0, 0.0, 0, 'old')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_or_range_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        for (float_score, double_score, age, should_abort) in [
+            ("15.5", "15.5", 8, true),
+            ("0.0", "0.0", 7, true),
+            ("25.0", "25.0", 8, false),
+        ] {
+            execute(
+                &root,
+                "UPDATE ssi_heap_or_range_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "SELECT payload FROM ssi_heap_or_range_branches WHERE (score_float >= 10.0 AND score_float < 20.0 AND score_double >= 10.0 AND score_double < 20.0) OR age = 7",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_heap_or_range_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_heap_or_range_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!(
+                        "INSERT INTO ssi_heap_or_range_branches VALUES ({float_score}, {double_score}, {age}, 'new')"
+                    ),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(
+                outcome.is_err(),
+                should_abort,
+                "{float_score}/{double_score}/{age}"
+            );
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_or_with_unrecognized_branch_keeps_conservative_read() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_or_unrecognized_branch (score float, active boolean, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_heap_or_unrecognized_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_or_unrecognized_branch VALUES (0.0, false, 'old')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_heap_or_unrecognized_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        let mut reader = Session::new();
+        let mut writer = Session::new();
+        reader
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        writer
+            .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "SELECT payload FROM ssi_heap_or_unrecognized_branch WHERE (score >= 10.0 AND score < 20.0) OR active",
+            )
+            .unwrap();
+        writer
+            .execute(
+                &root,
+                "SELECT active FROM ssi_heap_or_unrecognized_guard WHERE id = 1",
+            )
+            .unwrap();
+        reader
+            .execute(
+                &root,
+                "UPDATE ssi_heap_or_unrecognized_guard SET active = false WHERE id = 1",
+            )
+            .unwrap();
+        writer
+            .execute(
+                &root,
+                "INSERT INTO ssi_heap_or_unrecognized_branch VALUES (25.0, true, 'phantom')",
+            )
+            .unwrap();
+        reader.execute(&root, "COMMIT").unwrap();
+        let outcome = writer.execute(&root, "COMMIT");
+        assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_or_branches_preserve_outer_and_predicates() {
+        fn run_cycle(root: &Path, table: &str, predicate: &str, insert: &str, should_abort: bool) {
+            execute(
+                root,
+                "UPDATE ssi_or_outer_and_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    &format!("SELECT payload FROM {table} WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(
+                    root,
+                    "SELECT active FROM ssi_or_outer_and_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    "UPDATE ssi_or_outer_and_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(root, insert).unwrap();
+            reader.execute(root, "COMMIT").unwrap();
+            let outcome = writer.execute(root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{insert}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_or_outer_and_heap (tenant int, score float, active boolean, payload text)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_or_outer_and_composite (tenant int, id int, active boolean, payload text, PRIMARY KEY (tenant, id))",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_or_outer_and_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_or_outer_and_heap VALUES (7, 0.0, false, 'old')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_or_outer_and_composite VALUES (7, 0, false, 'old')",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO ssi_or_outer_and_guard VALUES (1, true)").unwrap();
+
+        for (tenant, should_abort) in [(7, true), (8, false)] {
+            run_cycle(
+                &root,
+                "ssi_or_outer_and_heap",
+                "tenant = 7 AND ((score >= 10.0 AND score < 20.0) OR active)",
+                &format!(
+                    "INSERT INTO ssi_or_outer_and_heap VALUES ({tenant}, 25.0, true, 'phantom')"
+                ),
+                should_abort,
+            );
+            run_cycle(
+                &root,
+                "ssi_or_outer_and_composite",
+                "tenant = 7 AND ((id >= 10 AND id < 20) OR active)",
+                &format!(
+                    "INSERT INTO ssi_or_outer_and_composite VALUES ({tenant}, 25, true, 'phantom')"
+                ),
+                should_abort,
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_composite_or_ranges_union_overlaps_and_ignore_empty_branches() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_composite_or_union (tenant int, id int, payload text, PRIMARY KEY (tenant, id))",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_composite_or_union_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_composite_or_union VALUES (7, 0, 'old')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_composite_or_union_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        let predicate = "tenant = 7 AND ((id >= 10 AND id < 30) OR (id >= 20 AND id < 40) OR (id >= 10 AND id < 30) OR (id >= 50 AND id < 40))";
+        for (tenant, id, should_abort) in [(7, 25, true), (7, 45, false), (8, 25, false)] {
+            execute(
+                &root,
+                "UPDATE ssi_composite_or_union_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    &format!("SELECT payload FROM ssi_composite_or_union WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_composite_or_union_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_composite_or_union_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!(
+                        "INSERT INTO ssi_composite_or_union VALUES ({tenant}, {id}, 'phantom')"
+                    ),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{tenant}/{id}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn serializable_unique_secondary_ranges_detect_only_matching_phantoms() {
         fn run_range_cycle(
             root: &Path,
@@ -19794,6 +26377,318 @@ mod tests {
     }
 
     #[test]
+    fn serializable_unique_secondary_or_ranges_track_updates_into_and_out_of_union() {
+        fn run_cycle(root: &Path, predicate: &str, update: &str, should_abort: bool) {
+            execute(
+                root,
+                "UPDATE ssi_unique_or_update_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    &format!("SELECT id FROM ssi_unique_or_update_rows WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(
+                    root,
+                    "SELECT active FROM ssi_unique_or_update_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    "UPDATE ssi_unique_or_update_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(root, update).unwrap();
+            reader.execute(root, "COMMIT").unwrap();
+            let outcome = writer.execute(root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "{update}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_or_update_rows (id bigint PRIMARY KEY, score bigint UNIQUE, tenant text, bucket bigint, ordinal bigint, CONSTRAINT ssi_unique_or_update_tenant_bucket_ordinal_key UNIQUE (tenant, bucket, ordinal))",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_or_update_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_unique_or_update_rows VALUES (1, 15, 'west', 15, 1), (2, 26, 'west', 25, 2), (3, 35, 'east', 35, 3)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_unique_or_update_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        let simple_or = "(score >= 10 AND score < 20) OR (score >= 30 AND score < 40)";
+        run_cycle(
+            &root,
+            simple_or,
+            "UPDATE ssi_unique_or_update_rows SET score = 25 WHERE id = 1",
+            true,
+        );
+        run_cycle(
+            &root,
+            simple_or,
+            "UPDATE ssi_unique_or_update_rows SET score = 34 WHERE id = 2",
+            true,
+        );
+        run_cycle(
+            &root,
+            simple_or,
+            "UPDATE ssi_unique_or_update_rows SET score = 28 WHERE id = 2",
+            false,
+        );
+
+        let composite_or = "tenant = 'west' AND ((bucket >= 10 AND bucket < 20) OR (bucket >= 30 AND bucket < 40))";
+        run_cycle(
+            &root,
+            composite_or,
+            "UPDATE ssi_unique_or_update_rows SET bucket = 26 WHERE id = 1",
+            true,
+        );
+        run_cycle(
+            &root,
+            composite_or,
+            "UPDATE ssi_unique_or_update_rows SET bucket = 35 WHERE id = 2",
+            true,
+        );
+        run_cycle(
+            &root,
+            composite_or,
+            "UPDATE ssi_unique_or_update_rows SET bucket = 28 WHERE id = 2",
+            false,
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_unique_secondary_or_ranges_track_deletes_from_union() {
+        fn run_cycle(root: &Path, predicate: &str, row_id: i64, should_abort: bool) {
+            execute(
+                root,
+                "UPDATE ssi_unique_or_delete_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    &format!("SELECT id FROM ssi_unique_or_delete_rows WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(
+                    root,
+                    "SELECT active FROM ssi_unique_or_delete_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    "UPDATE ssi_unique_or_delete_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    root,
+                    &format!("DELETE FROM ssi_unique_or_delete_rows WHERE id = {row_id}"),
+                )
+                .unwrap();
+            reader.execute(root, "COMMIT").unwrap();
+            let outcome = writer.execute(root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "delete row {row_id}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_or_delete_rows (id bigint PRIMARY KEY, score bigint UNIQUE, tenant text, bucket bigint, ordinal bigint, CONSTRAINT ssi_unique_or_delete_tenant_bucket_ordinal_key UNIQUE (tenant, bucket, ordinal))",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_or_delete_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_unique_or_delete_rows VALUES (1, 15, 'west', 15, 1), (2, 25, 'west', 25, 2), (3, 35, 'west', 35, 3), (4, 45, 'east', 35, 4)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_unique_or_delete_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        let simple_or = "(score >= 10 AND score < 20) OR (score >= 30 AND score < 40)";
+        run_cycle(&root, simple_or, 1, true);
+        run_cycle(&root, simple_or, 2, false);
+        run_cycle(&root, simple_or, 3, true);
+        run_cycle(&root, simple_or, 4, false);
+
+        let composite_or = "tenant = 'west' AND ((bucket >= 10 AND bucket < 20) OR (bucket >= 30 AND bucket < 40))";
+        run_cycle(&root, composite_or, 3, true);
+        run_cycle(&root, composite_or, 4, false);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_unique_secondary_or_ranges_track_batch_writes() {
+        fn run_cycle(root: &Path, predicate: &str, mutation: &str, should_abort: bool) {
+            execute(
+                root,
+                "UPDATE ssi_unique_or_batch_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    &format!("SELECT id FROM ssi_unique_or_batch_rows WHERE {predicate}"),
+                )
+                .unwrap();
+            writer
+                .execute(
+                    root,
+                    "SELECT active FROM ssi_unique_or_batch_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    root,
+                    "UPDATE ssi_unique_or_batch_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer.execute(root, mutation).unwrap();
+            reader.execute(root, "COMMIT").unwrap();
+            let outcome = writer.execute(root, "COMMIT");
+            assert_eq!(
+                outcome.is_err(),
+                should_abort,
+                "{mutation} under {predicate}: {outcome:?}"
+            );
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_or_batch_rows (id bigint PRIMARY KEY, score bigint UNIQUE, tenant text, bucket bigint, ordinal bigint, active boolean, CONSTRAINT ssi_unique_or_batch_tenant_bucket_ordinal_key UNIQUE (tenant, bucket, ordinal))",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_or_batch_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_unique_or_batch_rows VALUES (1, 15, 'west', 15, 1, true), (2, 35, 'west', 35, 2, true)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_unique_or_batch_guard VALUES (1, true)",
+        )
+        .unwrap();
+
+        let simple_or = "(score >= 10 AND score < 20) OR (score >= 30 AND score < 40)";
+        run_cycle(
+            &root,
+            simple_or,
+            "INSERT INTO ssi_unique_or_batch_rows VALUES (3, 16, 'west', 16, 3, true), (4, 36, 'west', 36, 4, true)",
+            true,
+        );
+        run_cycle(
+            &root,
+            simple_or,
+            "INSERT INTO ssi_unique_or_batch_rows VALUES (3, 22, 'west', 22, 3, true), (4, 23, 'west', 23, 4, true)",
+            false,
+        );
+        run_cycle(
+            &root,
+            simple_or,
+            "UPDATE ssi_unique_or_batch_rows SET active = false WHERE (score >= 10 AND score < 20) OR (score >= 30 AND score < 40)",
+            true,
+        );
+        run_cycle(
+            &root,
+            simple_or,
+            "UPDATE ssi_unique_or_batch_rows SET active = false WHERE id IN (3, 4)",
+            false,
+        );
+
+        let composite_or = "tenant = 'west' AND ((bucket >= 10 AND bucket < 20) OR (bucket >= 30 AND bucket < 40))";
+        run_cycle(
+            &root,
+            composite_or,
+            "INSERT INTO ssi_unique_or_batch_rows VALUES (5, 45, 'west', 16, 5, true), (6, 46, 'west', 36, 6, true)",
+            true,
+        );
+        run_cycle(
+            &root,
+            composite_or,
+            "INSERT INTO ssi_unique_or_batch_rows VALUES (5, 47, 'west', 22, 5, true), (6, 48, 'west', 23, 6, true)",
+            false,
+        );
+        run_cycle(
+            &root,
+            composite_or,
+            "UPDATE ssi_unique_or_batch_rows SET active = false WHERE tenant = 'west' AND ((bucket >= 10 AND bucket < 20) OR (bucket >= 30 AND bucket < 40))",
+            true,
+        );
+        run_cycle(
+            &root,
+            composite_or,
+            "UPDATE ssi_unique_or_batch_rows SET active = true WHERE id IN (3, 4)",
+            false,
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn serializable_unique_secondary_ranges_track_deletes_into_and_out_of_range() {
         let root = data_dir();
         execute(
@@ -19950,6 +26845,281 @@ mod tests {
                 .columns[0],
             vec![Scalar::Long(1)]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_primary_key_in_list_tracks_more_than_4096_points() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_wide_in_rows (id bigint PRIMARY KEY)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_wide_in_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO ssi_wide_in_guard VALUES (1, true)").unwrap();
+        let keys = (1..=5000)
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!("SELECT id FROM ssi_wide_in_rows WHERE id IN ({keys})");
+
+        for (insert_id, should_abort) in [(5001, false), (5000, true)] {
+            execute(
+                &root,
+                "UPDATE ssi_wide_in_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader.execute(&root, &query).unwrap();
+            writer
+                .execute(&root, "SELECT active FROM ssi_wide_in_guard WHERE id = 1")
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_wide_in_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!("INSERT INTO ssi_wide_in_rows VALUES ({insert_id})"),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "insert {insert_id}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_unique_secondary_in_list_tracks_more_than_4096_points() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_wide_in_rows (id bigint PRIMARY KEY, code text UNIQUE)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_unique_wide_in_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_unique_wide_in_guard VALUES (1, true)",
+        )
+        .unwrap();
+        let keys = (1..=5000)
+            .map(|id| format!("'k{id:04}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!("SELECT id FROM ssi_unique_wide_in_rows WHERE code IN ({keys})");
+
+        for (insert_id, code, should_abort) in [(1, "outside", false), (2, "k5000", true)] {
+            execute(
+                &root,
+                "UPDATE ssi_unique_wide_in_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader.execute(&root, &query).unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_unique_wide_in_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_unique_wide_in_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!("INSERT INTO ssi_unique_wide_in_rows VALUES ({insert_id}, '{code}')"),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "insert {code}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_composite_primary_key_large_single_in_axis_is_precise() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_composite_wide_in_rows (tenant bigint, id bigint, PRIMARY KEY (tenant, id))",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_composite_wide_in_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ssi_composite_wide_in_guard VALUES (1, true)",
+        )
+        .unwrap();
+        let keys = (1..=5000)
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!(
+            "SELECT id FROM ssi_composite_wide_in_rows WHERE tenant = 1 AND id IN ({keys})"
+        );
+
+        for (tenant, insert_id, should_abort) in [(2, 5000, false), (1, 5000, true)] {
+            execute(
+                &root,
+                "UPDATE ssi_composite_wide_in_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader.execute(&root, &query).unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_composite_wide_in_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_composite_wide_in_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!(
+                        "INSERT INTO ssi_composite_wide_in_rows VALUES ({tenant}, {insert_id})"
+                    ),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(
+                outcome.is_err(),
+                should_abort,
+                "insert {tenant}/{insert_id}"
+            );
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serializable_composite_primary_key_tracks_large_or_range_union() {
+        fn balanced_or(start: i64, end: i64) -> String {
+            if end - start == 1 {
+                return format!("id = {start}");
+            }
+            let middle = start + (end - start) / 2;
+            format!(
+                "({} OR {})",
+                balanced_or(start, middle),
+                balanced_or(middle, end)
+            )
+        }
+
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ssi_composite_or_rows (tenant bigint, id bigint, PRIMARY KEY (tenant, id))",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ssi_composite_or_guard (id bigint PRIMARY KEY, active boolean)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO ssi_composite_or_guard VALUES (1, true)").unwrap();
+        let alternatives = balanced_or(1, 5001);
+        let query =
+            format!("SELECT id FROM ssi_composite_or_rows WHERE tenant = 7 AND {alternatives}");
+
+        for (insert_id, should_abort) in [(5001, false), (5000, true)] {
+            execute(
+                &root,
+                "UPDATE ssi_composite_or_guard SET active = true WHERE id = 1",
+            )
+            .unwrap();
+            let mut reader = Session::new();
+            let mut writer = Session::new();
+            reader
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            writer
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+            reader.execute(&root, &query).unwrap();
+            writer
+                .execute(
+                    &root,
+                    "SELECT active FROM ssi_composite_or_guard WHERE id = 1",
+                )
+                .unwrap();
+            reader
+                .execute(
+                    &root,
+                    "UPDATE ssi_composite_or_guard SET active = false WHERE id = 1",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    &root,
+                    &format!("INSERT INTO ssi_composite_or_rows VALUES (7, {insert_id})"),
+                )
+                .unwrap();
+            reader.execute(&root, "COMMIT").unwrap();
+            let outcome = writer.execute(&root, "COMMIT");
+            assert_eq!(outcome.is_err(), should_abort, "insert {insert_id}");
+            if should_abort {
+                assert_eq!(outcome.unwrap_err().sqlstate.as_deref(), Some("40001"));
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -20453,6 +27623,777 @@ mod tests {
                 .unwrap()
                 .row_count(),
             1
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn constant_expression_defaults_apply_to_insert_and_set_default_transactionally() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE expression_default_parents (id bigint PRIMARY KEY); INSERT INTO expression_default_parents VALUES (1), (14); CREATE TABLE expression_default_children (id bigint PRIMARY KEY, parent_id bigint DEFAULT (2 + 3 * 4) REFERENCES expression_default_parents(id) ON DELETE SET DEFAULT)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO expression_default_children (id, parent_id) VALUES (10, DEFAULT), (11, 1)",
+        )
+        .unwrap();
+        assert_eq!(
+            open_table(&root, "expression_default_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(14), Scalar::Long(1)]
+        );
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "INSERT INTO expression_default_children (id, parent_id) VALUES (12, DEFAULT)",
+            )
+            .unwrap();
+        transaction
+            .execute(&root, "DELETE FROM expression_default_parents WHERE id = 1")
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_id FROM expression_default_children ORDER BY id"
+                )
+                .unwrap()
+                .rows,
+            vec![
+                vec![Scalar::Long(14)],
+                vec![Scalar::Long(14)],
+                vec![Scalar::Long(14)]
+            ]
+        );
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "expression_default_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(14), Scalar::Long(1)]
+        );
+        assert_eq!(
+            open_table(&root, "expression_default_parents")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(1), Scalar::Long(14)]
+        );
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "INSERT INTO expression_default_children (id, parent_id) VALUES (13, DEFAULT)",
+            )
+            .unwrap();
+        transaction
+            .execute(&root, "DELETE FROM expression_default_parents WHERE id = 1")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "expression_default_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(14), Scalar::Long(14), Scalar::Long(14)]
+        );
+        assert_eq!(
+            open_table(&root, "expression_default_parents")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(14)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn constant_expression_defaults_apply_across_update_and_alter_transactionally() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE expression_update_parents (id bigint PRIMARY KEY); INSERT INTO expression_update_parents VALUES (1), (14); CREATE TABLE expression_update_children (id bigint PRIMARY KEY, parent_id bigint DEFAULT (2 + 3 * 4) REFERENCES expression_update_parents(id) ON UPDATE SET DEFAULT); INSERT INTO expression_update_children VALUES (10, 1); CREATE TABLE expression_alter_rows (id bigint PRIMARY KEY); INSERT INTO expression_alter_rows VALUES (1), (2)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE expression_update_parents SET id = 2 WHERE id = 1",
+            )
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute(&root, "SELECT parent_id FROM expression_update_children")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(14)]]
+        );
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "expression_update_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(1)]
+        );
+        assert_eq!(
+            open_table(&root, "expression_update_parents")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(1), Scalar::Long(14)]
+        );
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE expression_update_parents SET id = 3 WHERE id = 1",
+            )
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "expression_update_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(14)]
+        );
+        assert_eq!(
+            open_table(&root, "expression_update_parents")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Long(3), Scalar::Long(14)]
+        );
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "ALTER TABLE expression_alter_rows ADD COLUMN value bigint DEFAULT (2 + 3 * 4)",
+            )
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute(&root, "SELECT value FROM expression_alter_rows ORDER BY id")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(14)], vec![Scalar::Long(14)]]
+        );
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "expression_alter_rows")
+                .unwrap()
+                .meta
+                .column_count,
+            1
+        );
+        assert_eq!(
+            open_table(&root, "expression_alter_rows").unwrap().columns,
+            vec![vec![Scalar::Long(1), Scalar::Long(2)]]
+        );
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "ALTER TABLE expression_alter_rows ADD COLUMN value bigint DEFAULT (2 + 3 * 4)",
+            )
+            .unwrap();
+        transaction
+            .execute(&root, "INSERT INTO expression_alter_rows (id) VALUES (3)")
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "expression_alter_rows").unwrap().columns[1],
+            vec![Scalar::Long(14), Scalar::Long(14), Scalar::Long(14)]
+        );
+        execute(&root, "INSERT INTO expression_alter_rows (id) VALUES (4)").unwrap();
+        assert_eq!(
+            open_table(&root, "expression_alter_rows").unwrap().columns[1],
+            vec![
+                Scalar::Long(14),
+                Scalar::Long(14),
+                Scalar::Long(14),
+                Scalar::Long(14)
+            ]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn constant_expression_defaults_validate_coercions_and_fail_atomically() {
+        let root = data_dir();
+        for (table, sql) in [
+            (
+                "default_expression_overflow",
+                "CREATE TABLE default_expression_overflow (value bigint DEFAULT (9223372036854775807 + 1))",
+            ),
+            (
+                "default_expression_negative_overflow",
+                "CREATE TABLE default_expression_negative_overflow (value bigint DEFAULT (-9223372036854775809))",
+            ),
+            (
+                "default_expression_divide_zero",
+                "CREATE TABLE default_expression_divide_zero (value bigint DEFAULT (1 / 0))",
+            ),
+            (
+                "default_expression_modulo_zero",
+                "CREATE TABLE default_expression_modulo_zero (value bigint DEFAULT (1 % 0))",
+            ),
+            (
+                "default_expression_invalid_cast",
+                "CREATE TABLE default_expression_invalid_cast (value int DEFAULT (2147483648))",
+            ),
+        ] {
+            assert!(execute(&root, sql).is_err(), "{sql}");
+            assert!(open_table(&root, table).is_err(), "{table} was published");
+        }
+
+        execute(
+            &root,
+            "CREATE TABLE default_expression_rows (id bigint PRIMARY KEY); INSERT INTO default_expression_rows VALUES (1), (2); CREATE TABLE default_expression_valid_coercions (id bigint, small_value int DEFAULT (2 + 3), float_value float DEFAULT (3.5 + 0.25), double_value double DEFAULT (1.5 + 2.25)); INSERT INTO default_expression_valid_coercions (id) VALUES (1)",
+        )
+        .unwrap();
+        assert_eq!(
+            open_table(&root, "default_expression_valid_coercions")
+                .unwrap()
+                .columns,
+            vec![
+                vec![Scalar::Long(1)],
+                vec![Scalar::Int(5)],
+                vec![Scalar::Float(3.75)],
+                vec![Scalar::Double(3.75)],
+            ]
+        );
+
+        for (name, expression) in [
+            ("bad_overflow", "9223372036854775807 + 1"),
+            ("bad_divide_zero", "1 / 0"),
+            ("bad_modulo_zero", "1 % 0"),
+            ("bad_cast", "2147483648"),
+        ] {
+            let sql = format!(
+                "ALTER TABLE default_expression_rows ADD COLUMN {name} int DEFAULT ({expression})"
+            );
+            assert!(execute(&root, &sql).is_err(), "{sql}");
+            let table = open_table(&root, "default_expression_rows").unwrap();
+            assert_eq!(table.meta.column_count, 1, "{sql}");
+            assert_eq!(table.columns, vec![vec![Scalar::Long(1), Scalar::Long(2)]]);
+        }
+
+        execute(
+            &root,
+            "CREATE TABLE default_expression_insert_rows (id int PRIMARY KEY); INSERT INTO default_expression_insert_rows VALUES (1)",
+        )
+        .unwrap();
+        assert!(execute(
+            &root,
+            "INSERT INTO default_expression_insert_rows VALUES (2147483648)",
+        )
+        .is_err());
+        assert_eq!(
+            open_table(&root, "default_expression_insert_rows")
+                .unwrap()
+                .columns[0],
+            vec![Scalar::Int(1)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn constant_expression_defaults_handle_integer_minimum_exponents_and_fractions() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE numeric_default_boundaries (id bigint, min_value bigint DEFAULT (-9223372036854775808 + 1), exponent_value double DEFAULT (1.25e2 + 5e-1), fraction_value double DEFAULT (.5 + .25), trailing_decimal double DEFAULT (1. + 2.), negative_zero double DEFAULT (-0.0)); INSERT INTO numeric_default_boundaries (id) VALUES (1)",
+        )
+        .unwrap();
+        let table = open_table(&root, "numeric_default_boundaries").unwrap();
+        assert_eq!(table.columns[1], vec![Scalar::Long(i64::MIN + 1)]);
+        assert_eq!(table.columns[2], vec![Scalar::Double(125.5)]);
+        assert_eq!(table.columns[3], vec![Scalar::Double(0.75)]);
+        assert_eq!(table.columns[4], vec![Scalar::Double(3.0)]);
+        assert_eq!(table.columns[5], vec![Scalar::Double(-0.0)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn constant_expression_defaults_define_non_finite_underflow_and_float_coercion() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE numeric_default_float_edges (id bigint, overflow_double double DEFAULT (1e308 * 1e308), nan_double double DEFAULT ((1e308 * 1e308) - (1e308 * 1e308)), underflow_double double DEFAULT (1e-300 * 1e-100), negative_underflow_double double DEFAULT (-1e-300 * 1e-100), overflow_float float DEFAULT (1e300), underflow_float float DEFAULT (1e-300), integer_float float DEFAULT (16777217)); INSERT INTO numeric_default_float_edges (id) VALUES (1)",
+        )
+        .unwrap();
+        let table = open_table(&root, "numeric_default_float_edges").unwrap();
+        assert_eq!(table.columns[1], vec![Scalar::Double(f64::INFINITY)]);
+        assert_eq!(table.columns[2], vec![Scalar::Null]);
+        assert_eq!(table.columns[3], vec![Scalar::Double(0.0)]);
+        assert_eq!(table.columns[4], vec![Scalar::Double(-0.0)]);
+        assert_eq!(table.columns[5], vec![Scalar::Float(f32::INFINITY)]);
+        assert_eq!(table.columns[6], vec![Scalar::Float(0.0)]);
+        assert_eq!(table.columns[7], vec![Scalar::Float(16_777_216.0)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn foreign_key_on_update_set_default_applies_defaults_transactionally() {
+        let root = data_dir();
+        execute(
+            &root,
+            "BEGIN; CREATE TABLE update_default_parents (id bigint PRIMARY KEY); CREATE TABLE update_default_composite_parents (a bigint, b bigint, PRIMARY KEY (a, b)); CREATE TABLE update_default_children (id bigint PRIMARY KEY, parent_id bigint DEFAULT 0 UNIQUE REFERENCES update_default_parents(id) ON UPDATE SET DEFAULT); CREATE TABLE update_default_grandchildren (id bigint PRIMARY KEY, parent_id bigint REFERENCES update_default_children(parent_id) ON UPDATE CASCADE); CREATE TABLE update_default_null_children (id bigint PRIMARY KEY, parent_id bigint REFERENCES update_default_parents(id) ON UPDATE SET DEFAULT); CREATE TABLE update_default_invalid_children (id bigint PRIMARY KEY, parent_id bigint DEFAULT 99 REFERENCES update_default_parents(id) ON UPDATE SET DEFAULT); CREATE TABLE update_default_composite_children (id bigint PRIMARY KEY, parent_a bigint DEFAULT 0, parent_b bigint DEFAULT 0, CONSTRAINT update_default_composite_fk FOREIGN KEY (parent_a, parent_b) REFERENCES update_default_composite_parents(a, b) ON UPDATE SET DEFAULT); CREATE TABLE update_default_strict_children (id bigint PRIMARY KEY, parent_id bigint NOT NULL REFERENCES update_default_parents(id) ON UPDATE SET DEFAULT); INSERT INTO update_default_parents VALUES (0), (1), (2); INSERT INTO update_default_composite_parents VALUES (0, 0), (1, 10); INSERT INTO update_default_children VALUES (11, 1); INSERT INTO update_default_grandchildren VALUES (111, 1); INSERT INTO update_default_null_children VALUES (12, 1); INSERT INTO update_default_invalid_children VALUES (23, 2); INSERT INTO update_default_composite_children VALUES (101, 1, 10); INSERT INTO update_default_strict_children VALUES (24, 2); COMMIT",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE update_default_alter_children (id bigint PRIMARY KEY, parent_id bigint DEFAULT 0); ALTER TABLE update_default_alter_children ADD CONSTRAINT update_default_alter_fk FOREIGN KEY (parent_id) REFERENCES update_default_parents(id) ON UPDATE SET DEFAULT; INSERT INTO update_default_alter_children VALUES (31, 1)",
+        )
+        .unwrap();
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE update_default_parents SET id = 3 WHERE id = 1",
+            )
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE update_default_composite_parents SET a = 2, b = 20 WHERE a = 1",
+            )
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_id FROM update_default_children WHERE id = 11"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(0)]]
+        );
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_id FROM update_default_null_children WHERE id = 12"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Null]]
+        );
+        assert_eq!(
+            transaction
+                .execute(&root, "SELECT parent_a, parent_b FROM update_default_composite_children WHERE id = 101")
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(0), Scalar::Long(0)]]
+        );
+        assert_eq!(
+            transaction
+                .execute(
+                    &root,
+                    "SELECT parent_id FROM update_default_alter_children WHERE id = 31"
+                )
+                .unwrap()
+                .rows,
+            vec![vec![Scalar::Long(0)]]
+        );
+        transaction.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "update_default_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(1)]
+        );
+        assert_eq!(
+            open_table(&root, "update_default_composite_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(1)]
+        );
+
+        let mut transaction = Session::new();
+        transaction.execute(&root, "BEGIN").unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE update_default_parents SET id = 3 WHERE id = 1",
+            )
+            .unwrap();
+        transaction
+            .execute(
+                &root,
+                "UPDATE update_default_composite_parents SET a = 2, b = 20 WHERE a = 1",
+            )
+            .unwrap();
+        transaction.execute(&root, "COMMIT").unwrap();
+        assert_eq!(
+            open_table(&root, "update_default_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(0)]
+        );
+        assert_eq!(
+            open_table(&root, "update_default_grandchildren")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(0)]
+        );
+        assert_eq!(
+            open_table(&root, "update_default_null_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Null]
+        );
+        assert_eq!(
+            open_table(&root, "update_default_composite_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(0)]
+        );
+        assert_eq!(
+            open_table(&root, "update_default_alter_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(0)]
+        );
+
+        assert!(execute(
+            &root,
+            "UPDATE update_default_parents SET id = 4 WHERE id = 2",
+        )
+        .is_err());
+        assert_eq!(
+            open_table(&root, "update_default_parents").unwrap().columns[0],
+            vec![Scalar::Long(0), Scalar::Long(3), Scalar::Long(2)]
+        );
+        execute(&root, "DELETE FROM update_default_invalid_children").unwrap();
+        assert!(execute(
+            &root,
+            "UPDATE update_default_parents SET id = 4 WHERE id = 2",
+        )
+        .is_err());
+        assert_eq!(
+            open_table(&root, "update_default_parents").unwrap().columns[0],
+            vec![Scalar::Long(0), Scalar::Long(3), Scalar::Long(2)]
+        );
+        assert_eq!(
+            open_table(&root, "update_default_strict_children")
+                .unwrap()
+                .columns[1],
+            vec![Scalar::Long(2)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn select_without_from_projects_literals_and_version() {
+        let root = data_dir();
+        let result = execute(&root, "SELECT 1").unwrap();
+        assert_eq!(result.columns, vec!["1"]);
+        assert_eq!(result.column_types, vec![TAG_INT]);
+        assert_eq!(result.rows, vec![vec![Scalar::Int(1)]]);
+
+        let result = execute(&root, "SELECT 1 AS one, 'x' AS label").unwrap();
+        assert_eq!(result.columns, vec!["one", "label"]);
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Int(1), Scalar::Text("x".into())]]
+        );
+
+        let result = execute(&root, "SELECT version()").unwrap();
+        assert!(matches!(
+            &result.rows[0][0],
+            Scalar::Text(text) if text.contains("PostgreSQL")
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn distinct_deduplicates_rows_and_count_distinct_counts() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE dt (id int, g text)").unwrap();
+        execute(&root, "INSERT INTO dt VALUES (1, 'a'), (2, 'a'), (3, NULL)").unwrap();
+        let result = execute(&root, "SELECT DISTINCT g FROM dt").unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Text("a".into())], vec![Scalar::Null]]
+        );
+        let result = execute(&root, "SELECT count(DISTINCT g) FROM dt").unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Long(1)]]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multiple_aggregates_in_one_select_list() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE ma (id int)").unwrap();
+        execute(&root, "INSERT INTO ma VALUES (1), (2), (3)").unwrap();
+        let result = execute(&root, "SELECT min(id), max(id), sum(id) FROM ma").unwrap();
+        assert_eq!(result.columns, vec!["min(id)", "max(id)", "sum(id)"]);
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Int(1), Scalar::Int(3), Scalar::Long(6)]]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn offset_without_limit_and_positional_order_by() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE pos (id int)").unwrap();
+        execute(&root, "INSERT INTO pos VALUES (3), (1), (2)").unwrap();
+        let result = execute(&root, "SELECT id FROM pos ORDER BY 1").unwrap();
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![Scalar::Int(1)],
+                vec![Scalar::Int(2)],
+                vec![Scalar::Int(3)]
+            ]
+        );
+        let result = execute(&root, "SELECT id FROM pos ORDER BY 1 OFFSET 1").unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Int(2)], vec![Scalar::Int(3)]]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn any_array_is_rewritten_to_in_list() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE any_rows (id int)").unwrap();
+        execute(&root, "INSERT INTO any_rows VALUES (1), (2), (3)").unwrap();
+        let result = execute(&root, "SELECT id FROM any_rows WHERE id = ANY(ARRAY[1, 3])").unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Int(1)], vec![Scalar::Int(3)]]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn update_set_evaluates_expressions_against_the_old_row() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE counters (id long, n long, name text)").unwrap();
+        execute(&root, "INSERT INTO counters VALUES (1, 2, 'ab')").unwrap();
+        execute(
+            &root,
+            "UPDATE counters SET n = n + 1, name = upper(name) WHERE id = 1",
+        )
+        .unwrap();
+        let result = execute(&root, "SELECT n, name FROM counters").unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Long(3), Scalar::Text("AB".into())]]
+        );
+        execute(&root, "UPDATE counters SET id = n, n = 10 WHERE id = 1").unwrap();
+        let result = execute(&root, "SELECT id, n FROM counters").unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Long(3), Scalar::Long(10)]]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn create_index_truncate_and_rename_are_supported() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE ddl_rows (id int, g text)").unwrap();
+        execute(&root, "INSERT INTO ddl_rows VALUES (1, 'a')").unwrap();
+        execute(&root, "CREATE INDEX ddl_rows_g ON ddl_rows (g)").unwrap();
+        execute(&root, "CREATE UNIQUE INDEX ddl_rows_id ON ddl_rows (id)").unwrap();
+        execute(&root, "ALTER TABLE ddl_rows RENAME COLUMN g TO label").unwrap();
+        let result = execute(&root, "SELECT label FROM ddl_rows").unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Text("a".into())]]);
+        execute(&root, "ALTER TABLE ddl_rows RENAME TO renamed_rows").unwrap();
+        let result = execute(&root, "SELECT label FROM renamed_rows").unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Text("a".into())]]);
+        assert!(execute(&root, "SELECT * FROM ddl_rows").is_err());
+        execute(&root, "TRUNCATE TABLE renamed_rows").unwrap();
+        let result = execute(&root, "SELECT label FROM renamed_rows").unwrap();
+        assert!(result.rows.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn correlated_in_resolves_reused_alias_in_the_inner_scope() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE v_articles (id int, user_id int)").unwrap();
+        execute(&root, "CREATE TABLE v_users (id int, active boolean)").unwrap();
+        execute(
+            &root,
+            "INSERT INTO v_articles VALUES (1, 10), (2, 20), (3, 10)",
+        )
+        .unwrap();
+        execute(&root, "INSERT INTO v_users VALUES (10, true)").unwrap();
+        let result = execute(
+            &root,
+            "SELECT t.id FROM v_articles t WHERE t.user_id IN (SELECT t.id FROM v_users t WHERE t.id = v_articles.user_id) ORDER BY t.id",
+        )
+        .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Int(1)], vec![Scalar::Int(3)]]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn correlated_in_and_exists_text_execute_and_numeric_in_correlated_substitutes_outer_row() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE cip_parent (id int, g text, code int)").unwrap();
+        execute(
+            &root,
+            "CREATE TABLE cip_child (id int, pid int, g text, code int, tag text)",
+        )
+        .unwrap();
+        for sql in [
+            "INSERT INTO cip_parent VALUES (1, 'a', 10), (2, 'a', 10), (3, 'b', 20), (4, 'z', 99)",
+            "INSERT INTO cip_child VALUES (100, 1, 'a', 10, 'x'), (101, 1, 'b', 20, 'y'), (102, 3, 'b', 20, 'x')",
+        ] {
+            execute(&root, sql).unwrap();
+        }
+        let ids = |sql: &str| {
+            execute(&root, sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| match row.first() {
+                    Some(Scalar::Int(id)) => *id,
+                    Some(Scalar::Long(id)) => *id as i32,
+                    other => panic!("unexpected id {other:?} for {sql}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        // Correlación por texto en IN (columna de texto, no numérica).
+        assert_eq!(
+            ids("SELECT id FROM cip_parent WHERE g IN (SELECT g FROM cip_child u WHERE u.pid = cip_parent.id) ORDER BY id"),
+            vec![1, 3],
+        );
+        // Correlación cruzada numérica en IN: code coincide y grupo del hijo = grupo del padre.
+        assert_eq!(
+            ids("SELECT id FROM cip_parent WHERE code IN (SELECT code FROM cip_child u WHERE u.g = cip_parent.g) ORDER BY id"),
+            vec![1, 2, 3],
+        );
+        // Negación.
+        assert_eq!(
+            ids("SELECT id FROM cip_parent WHERE g NOT IN (SELECT g FROM cip_child u WHERE u.pid = cip_parent.id) ORDER BY id"),
+            vec![2, 4],
+        );
+        // EXISTS correlacionado por texto (tag) deja de rechazarse.
+        assert_eq!(
+            ids("SELECT id FROM cip_parent WHERE EXISTS (SELECT 1 FROM cip_child u WHERE u.tag = cip_parent.g) ORDER BY id"),
+            vec![],
+        );
+        assert_eq!(
+            ids("SELECT id FROM cip_parent WHERE EXISTS (SELECT 1 FROM cip_child u WHERE u.pid = cip_parent.id AND u.tag = 'x') ORDER BY id"),
+            vec![1, 3],
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exists_subquery_filters_non_correlated_and_correlated() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE ex_parent (id int)").unwrap();
+        execute(&root, "CREATE TABLE ex_child (id int, pid int)").unwrap();
+        execute(&root, "INSERT INTO ex_parent VALUES (1), (2)").unwrap();
+        execute(&root, "INSERT INTO ex_child VALUES (10, 1)").unwrap();
+        let result = execute(
+            &root,
+            "SELECT id FROM ex_parent WHERE EXISTS (SELECT 1 FROM ex_child c WHERE c.pid = ex_parent.id)",
+        )
+        .unwrap();
+        assert_eq!(result.rows, vec![vec![Scalar::Int(1)]]);
+        let result = execute(
+            &root,
+            "SELECT id FROM ex_parent WHERE EXISTS (SELECT 1 FROM ex_child WHERE pid = 999)",
+        )
+        .unwrap();
+        assert!(result.rows.is_empty());
+        let result = execute(
+            &root,
+            "SELECT id FROM ex_parent WHERE EXISTS (SELECT 1 FROM ex_child)",
+        )
+        .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Int(1)], vec![Scalar::Int(2)]]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn union_and_union_all_combine_result_sets() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE un (id int)").unwrap();
+        execute(&root, "INSERT INTO un VALUES (1), (2)").unwrap();
+        let result = execute(&root, "SELECT id FROM un UNION SELECT id FROM un").unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Scalar::Int(1)], vec![Scalar::Int(2)]]
+        );
+        let result = execute(&root, "SELECT id FROM un UNION ALL SELECT id FROM un").unwrap();
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![Scalar::Int(1)],
+                vec![Scalar::Int(2)],
+                vec![Scalar::Int(1)],
+                vec![Scalar::Int(2)]
+            ]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn insert_select_and_on_conflict_do_nothing() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE ins_src (id int, g text)").unwrap();
+        execute(&root, "CREATE TABLE ins_dst (id int PRIMARY KEY, g text)").unwrap();
+        execute(&root, "INSERT INTO ins_src VALUES (1, 'a'), (2, 'b')").unwrap();
+        execute(
+            &root,
+            "INSERT INTO ins_dst (id, g) SELECT id, g FROM ins_src",
+        )
+        .unwrap();
+        let result = execute(&root, "SELECT id, g FROM ins_dst ORDER BY 1").unwrap();
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![Scalar::Int(1), Scalar::Text("a".into())],
+                vec![Scalar::Int(2), Scalar::Text("b".into())]
+            ]
+        );
+        execute(
+            &root,
+            "INSERT INTO ins_dst (id, g) VALUES (1, 'z') ON CONFLICT DO NOTHING",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ins_dst (id, g) SELECT id, g FROM ins_src ON CONFLICT DO NOTHING",
+        )
+        .unwrap();
+        let result = execute(&root, "SELECT id, g FROM ins_dst ORDER BY 1").unwrap();
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![Scalar::Int(1), Scalar::Text("a".into())],
+                vec![Scalar::Int(2), Scalar::Text("b".into())]
+            ]
         );
         fs::remove_dir_all(root).unwrap();
     }

@@ -34,6 +34,37 @@ pub struct Query {
     pub generate_series: Option<GenerateSeries>,
     /// `JOIN` clauses, in order, each of the shape `a JOIN b ON a.col = b.col`.
     pub join: Vec<EquiJoin>,
+    /// `HAVING` predicate evaluated against grouped output.
+    pub having: Option<HavingExpr>,
+    /// Alias of the FROM table, if any. Kept so correlated subqueries can
+    /// resolve `alias.column` references against the outer row.
+    pub table_alias: Option<String>,
+}
+
+/// One side of a `HAVING` comparison: an aggregate call or an output column
+/// alias (a SELECT alias or a group key).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HavingOperand {
+    Aggregate {
+        func: AggFunc,
+        column: Option<String>,
+        /// Canonical call text, such as `count()` or `sum(x)`.
+        source: String,
+    },
+    Output(String),
+}
+
+/// The supported `HAVING` grammar: comparisons joined with `AND`/`OR`/`NOT`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HavingExpr {
+    Compare {
+        operand: HavingOperand,
+        op: CmpOp,
+        literal: Scalar,
+    },
+    And(Box<HavingExpr>, Box<HavingExpr>),
+    Or(Box<HavingExpr>, Box<HavingExpr>),
+    Not(Box<HavingExpr>),
 }
 
 /// Equijoin parsed from `alias JOIN table alias ON left = right`.
@@ -50,6 +81,8 @@ pub struct EquiJoin {
     pub right_outer: bool,
     /// `CROSS JOIN` pairs every left row with every right row and has no `ON`.
     pub cross: bool,
+    /// Additional equality conditions from `ON a.x = b.x AND a.y = b.y`.
+    pub extra_conditions: Vec<(String, String)>,
 }
 
 /// Inclusive numeric series produced by `generate_series`.
@@ -1775,6 +1808,22 @@ fn filter_expression_label(filter: &Filter) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Filter::InSubquery {
+            value,
+            subquery,
+            negated,
+            ..
+        } => format!(
+            "{} {}in ({})",
+            filter_operand_label(value),
+            if *negated { "not " } else { "" },
+            subquery
+        ),
+        Filter::ExistsSubquery { subquery, negated } => format!(
+            "{}exists ({})",
+            if *negated { "not " } else { "" },
+            subquery
+        ),
         Filter::Like {
             column,
             pattern,
@@ -2156,6 +2205,21 @@ pub enum Filter {
         item_positions: Vec<usize>,
         negated: bool,
         position: usize,
+    },
+    /// `value IN (subquery)` kept for per-row evaluation: the subquery may
+    /// reference the outer row, so it cannot be expanded once up front.
+    /// `subquery` is the inner SELECT text without surrounding parentheses.
+    InSubquery {
+        value: FilterOperand,
+        subquery: String,
+        negated: bool,
+        position: usize,
+    },
+    /// `EXISTS (subquery)` kept for per-row evaluation (correlated).
+    /// `subquery` is the inner SELECT text without surrounding parentheses.
+    ExistsSubquery {
+        subquery: String,
+        negated: bool,
     },
     Like {
         column: String,
@@ -3191,6 +3255,17 @@ fn strip_filter_alias(filter: &mut Filter, alias: &str) {
                 *name = strip_table_alias(name, alias);
             }
         }
+        // The LHS follows the same alias stripping as other predicates; the
+        // subquery text keeps its own (inner) qualifiers untouched.
+        Filter::InSubquery { value, negated, .. } => {
+            let _ = negated;
+            match value {
+                FilterOperand::Projection(expr) => strip_filter_expr_alias(expr, alias),
+                FilterOperand::Arithmetic(expr) => strip_filter_arithmetic_alias(expr, alias),
+                FilterOperand::Literal(_) => {}
+            }
+        }
+        Filter::ExistsSubquery { .. } => {}
         Filter::BooleanLiteral(_) | Filter::NonBooleanLiteral { .. } => {}
         Filter::Not(inner) => strip_filter_alias(inner, alias),
         Filter::And(left, right) | Filter::Or(left, right) => {
@@ -3453,7 +3528,32 @@ pub fn parse_query(sql: &str) -> Result<Query, Error> {
     };
     parser.skip();
     parser.expect_keyword("select")?;
+    parser.skip();
+    // `DISTINCT ON (...)` is executed by rewriting the query, so the parser
+    // only needs to skip it and parse the remaining select list.
+    let distinct_pos = parser.pos;
+    if parser.eat_keyword("distinct") {
+        parser.skip();
+        if parser.eat_keyword("on") {
+            parser.skip();
+            if parser.eat(b'(') {
+                let mut depth = 1usize;
+                while parser.pos < parser.src.len() && depth > 0 {
+                    match parser.src[parser.pos] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    parser.pos += 1;
+                }
+            }
+        } else {
+            parser.pos = distinct_pos;
+        }
+    }
+    let projection_start = parser.pos;
     let mut columns = parser.parse_select_list()?;
+    let projection_end = parser.pos;
     parser.expect_keyword("from")?;
     parser.skip();
     let (table, long_sequence, generate_series) = if parser.starts_named_call("long_sequence") {
@@ -3529,12 +3629,33 @@ pub fn parse_query(sql: &str) -> Result<Query, Error> {
         }
         group_by = Some(keys);
     }
+    let mut having = None;
+    parser.skip();
+    if parser.eat_keyword("having") {
+        having = Some(parser.parse_having()?);
+        parser.skip();
+    }
+    let select_text = std::str::from_utf8(&parser.src[projection_start..projection_end])
+        .unwrap_or("")
+        .to_string();
     if parser.eat_keyword("order") {
         parser.expect_keyword("by")?;
         loop {
             parser.skip();
             let position = parser.pos;
-            let column = if parser.starts_concat_call() {
+            let ordinal = if parser.starts_limit_int() {
+                Some(parser.parse_limit_int()?)
+            } else {
+                None
+            };
+            let column = if let Some(ordinal) = ordinal {
+                select_list_label(&columns, &select_text, ordinal).ok_or_else(|| {
+                    Error::at(
+                        format!("ORDER BY position {ordinal} is not in select list"),
+                        position,
+                    )
+                })?
+            } else if parser.starts_concat_call() {
                 parser.parse_concat()?.label
             } else if parser.starts_length_call() {
                 parser.parse_length()?.label
@@ -3801,6 +3922,27 @@ pub fn parse_query(sql: &str) -> Result<Query, Error> {
         limit = Some(parser.parse_limit()?);
         parser.skip();
     }
+    if parser.eat_keyword("offset") {
+        parser.skip();
+        let offset = parser.parse_limit_int()?;
+        if offset < 0 {
+            return Err(Error::new("OFFSET must not be negative"));
+        }
+        parser.skip();
+        if parser.eat_keyword("rows") || parser.eat_keyword("row") {
+            parser.skip();
+        }
+        limit = Some(match limit {
+            Some(limit) => Limit {
+                lo: limit.lo.saturating_add(offset),
+                hi: limit.hi.saturating_add(offset),
+            },
+            None => Limit {
+                lo: offset,
+                hi: i64::MAX,
+            },
+        });
+    }
     if parser.eat(b';') {
         parser.skip();
     }
@@ -3820,8 +3962,8 @@ pub fn parse_query(sql: &str) -> Result<Query, Error> {
                 alias,
             );
         }
-    } else if let Some(alias) = table_alias {
-        join[0].left_alias = alias;
+    } else if let Some(alias) = &table_alias {
+        join[0].left_alias = alias.clone();
     }
     if let (SelectList::Grouped(grouped), Some(group_by)) = (&columns, &mut group_by) {
         for group_expr in group_by {
@@ -3868,7 +4010,69 @@ pub fn parse_query(sql: &str) -> Result<Query, Error> {
         long_sequence,
         generate_series,
         join,
+        having,
+        table_alias,
     })
+}
+
+/// Resolves a positional `ORDER BY n` to the output label of the n-th select
+/// item. `select_text` is the raw projection text used for expression items.
+fn select_list_label(columns: &SelectList, select_text: &str, ordinal: i64) -> Option<String> {
+    let index = usize::try_from(ordinal.checked_sub(1)?).ok()?;
+    match columns {
+        SelectList::Star => None,
+        SelectList::Columns(items) => items.get(index).map(|item| item.label.clone()),
+        SelectList::Aggregate(aggregate) => (index == 0).then(|| aggregate.label.clone()),
+        SelectList::Grouped(grouped) => grouped.select_order.get(index).map(|item| match item {
+            GroupedSelectItem::Key(key) => grouped.keys[*key].label.clone(),
+            GroupedSelectItem::Aggregate(aggregate) => grouped.aggregates[*aggregate].label.clone(),
+        }),
+        SelectList::Projection(_) => {
+            let item = split_select_items(select_text).into_iter().nth(index)?;
+            let (expression, alias) = split_select_alias(item);
+            Some(
+                alias
+                    .map(str::to_string)
+                    .unwrap_or_else(|| expression.to_string()),
+            )
+        }
+    }
+}
+
+fn split_select_items(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\'' {
+                if bytes.get(index + 1) == Some(&b'\'') {
+                    index += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\'' => in_string = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                items.push(text[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    items.push(text[start..].trim());
+    items
 }
 
 fn parse_filter_projection(source: &str) -> Result<Proj, Error> {
@@ -4760,7 +4964,7 @@ fn group_by_expr_end(source: &[u8], start: usize) -> usize {
             b',' if !quoted && depth == 0 => return pos,
             b';' if !quoted && depth == 0 => return pos,
             _ if !quoted && depth == 0 => {
-                for keyword in ["order", "limit"] {
+                for keyword in ["order", "limit", "having"] {
                     let end = pos + keyword.len();
                     if source
                         .get(pos..end)
@@ -5263,9 +5467,9 @@ fn long_sequence_count(args: &[ConcatArg]) -> Result<i64, Error> {
             Ok(number) => Ok(number.max(0)),
             Err(_) => Err(Error::new("invalid arguments")),
         },
-        ConcatArg::Literal(Scalar::Char(_) | Scalar::Date(_) | Scalar::Timestamp(_)) => {
-            Err(Error::new("invalid arguments"))
-        }
+        ConcatArg::Literal(
+            Scalar::Char(_) | Scalar::Date(_) | Scalar::Timestamp(_) | Scalar::Long256(_),
+        ) => Err(Error::new("invalid arguments")),
     }
 }
 
@@ -5429,6 +5633,7 @@ fn series_type_name(arg: &ConcatArg) -> &'static str {
         ConcatArg::Literal(Scalar::Double(_)) => "DOUBLE",
         ConcatArg::Literal(Scalar::Date(_)) => "DATE",
         ConcatArg::Literal(Scalar::Timestamp(_)) => "TIMESTAMP",
+        ConcatArg::Literal(Scalar::Long256(_)) => "LONG256",
         ConcatArg::Literal(Scalar::Text(text)) => {
             if text.chars().count() == 1 {
                 "CHAR"
@@ -5867,6 +6072,107 @@ impl<'a> Parser<'a> {
         )
     }
 
+    fn parse_having(&mut self) -> Result<HavingExpr, Error> {
+        let mut expression = self.parse_having_and()?;
+        loop {
+            let saved = self.pos;
+            self.skip();
+            if self.eat_keyword("or") {
+                let right = self.parse_having_and()?;
+                expression = HavingExpr::Or(Box::new(expression), Box::new(right));
+            } else {
+                self.pos = saved;
+                break;
+            }
+        }
+        Ok(expression)
+    }
+
+    fn parse_having_and(&mut self) -> Result<HavingExpr, Error> {
+        let mut expression = self.parse_having_not()?;
+        loop {
+            let saved = self.pos;
+            self.skip();
+            if self.eat_keyword("and") {
+                let right = self.parse_having_not()?;
+                expression = HavingExpr::And(Box::new(expression), Box::new(right));
+            } else {
+                self.pos = saved;
+                break;
+            }
+        }
+        Ok(expression)
+    }
+
+    fn parse_having_not(&mut self) -> Result<HavingExpr, Error> {
+        self.skip();
+        if self.eat_keyword("not") {
+            return Ok(HavingExpr::Not(Box::new(self.parse_having_not()?)));
+        }
+        self.parse_having_compare()
+    }
+
+    fn parse_having_compare(&mut self) -> Result<HavingExpr, Error> {
+        self.skip();
+        if self.eat(b'(') {
+            let expression = self.parse_having()?;
+            self.skip();
+            if !self.eat(b')') {
+                return Err(Error::new("expected `)` in HAVING"));
+            }
+            return Ok(expression);
+        }
+        let operand = if self.starts_aggregate_call() {
+            let aggregate = self.parse_aggregate()?;
+            HavingOperand::Aggregate {
+                func: aggregate.func,
+                column: aggregate.column.clone(),
+                source: aggregate.label.clone(),
+            }
+        } else {
+            let mut name = self.ident()?;
+            self.skip();
+            if self.eat(b'.') {
+                name.push('.');
+                name.push_str(&self.ident()?);
+            }
+            HavingOperand::Output(name)
+        };
+        self.skip();
+        let op = if self.eat(b'=') {
+            CmpOp::Eq
+        } else if self.eat(b'<') {
+            if self.eat(b'>') {
+                CmpOp::NotEq
+            } else if self.eat(b'=') {
+                CmpOp::LtEq
+            } else {
+                CmpOp::Lt
+            }
+        } else if self.eat(b'>') {
+            if self.eat(b'=') {
+                CmpOp::GtEq
+            } else {
+                CmpOp::Gt
+            }
+        } else if self.eat(b'!') {
+            if self.eat(b'=') {
+                CmpOp::NotEq
+            } else {
+                return Err(Error::new("expected `=` after `!` in HAVING"));
+            }
+        } else {
+            return Err(Error::new("expected comparison operator in HAVING"));
+        };
+        self.skip();
+        let literal = self.parse_literal()?;
+        Ok(HavingExpr::Compare {
+            operand,
+            op,
+            literal,
+        })
+    }
+
     fn parse_equi_join(&mut self) -> Result<Option<EquiJoin>, Error> {
         self.skip();
         let left_outer = self.eat_keyword("left");
@@ -5918,6 +6224,7 @@ impl<'a> Parser<'a> {
                 left_outer: false,
                 right_outer: false,
                 cross: true,
+                extra_conditions: Vec::new(),
             }));
         }
         if !self.eat_keyword("on") {
@@ -5929,6 +6236,29 @@ impl<'a> Parser<'a> {
             return Err(Error::new("unsupported: expected ="));
         }
         let right_name = self.qualified_ident()?;
+        let mut extra_conditions = Vec::new();
+        loop {
+            let saved = self.pos;
+            self.skip();
+            if self.eat_keyword("or") {
+                return Err(Error::new(
+                    "unsupported: OR in JOIN ON; use AND-ed equalities",
+                ));
+            }
+            if !self.eat_keyword("and") {
+                self.pos = saved;
+                break;
+            }
+            let extra_left = self.qualified_ident()?;
+            self.skip();
+            if !self.eat(b'=') {
+                return Err(Error::new(
+                    "unsupported: JOIN ON conditions must be equalities",
+                ));
+            }
+            let extra_right = self.qualified_ident()?;
+            extra_conditions.push((extra_left, extra_right));
+        }
         Ok(Some(EquiJoin {
             left_alias: String::new(),
             right_table,
@@ -5942,13 +6272,14 @@ impl<'a> Parser<'a> {
             left_outer: left_outer || full,
             right_outer: right_outer || full,
             cross: false,
+            extra_conditions,
         }))
     }
 
     fn clause_keyword_ahead(&mut self) -> bool {
         [
-            "where", "group", "order", "limit", "join", "inner", "left", "right", "full", "cross",
-            "as",
+            "where", "group", "order", "limit", "offset", "join", "inner", "left", "right", "full",
+            "cross", "as", "having",
         ]
         .into_iter()
         .any(|word| {
@@ -5997,6 +6328,18 @@ impl<'a> Parser<'a> {
 
     fn parse_select_list(&mut self) -> Result<SelectList, Error> {
         self.skip();
+        // Qualified star, e.g. `t.*`.
+        let saved_pos = self.pos;
+        if self.ident_spelling().is_ok() {
+            self.skip();
+            if self.eat(b'.') {
+                self.skip();
+                if self.eat(b'*') {
+                    return Ok(SelectList::Star);
+                }
+            }
+        }
+        self.pos = saved_pos;
         if self.eat(b'*') {
             return Ok(SelectList::Star);
         }
@@ -6007,6 +6350,11 @@ impl<'a> Parser<'a> {
             && !self.starts_tilde()
             && !is_boolean_projection(first_item.trim())
             && top_level_arithmetic(first_item.trim().as_bytes()).is_none()
+            && !first_item
+                .trim()
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
         {
             return Err(Error::new(
                 "unsupported: SELECT list must name columns or `*`",
@@ -6299,6 +6647,30 @@ impl<'a> Parser<'a> {
                 pieces.push(SelectPiece::Neg(self.parse_unary_minus()?));
             } else if self.starts_tilde() {
                 pieces.push(SelectPiece::BitNot(self.parse_tilde()?));
+            } else if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                let literal_text = expression.to_string();
+                let scalar = parse_filter_operand(&literal_text, self.pos)
+                    .ok()
+                    .and_then(|operand| match operand {
+                        FilterOperand::Literal(value) => Some(value),
+                        _ => None,
+                    })
+                    .unwrap_or(Scalar::Long(0));
+                let operand = FilterOperand::Arithmetic(Box::new(FilterArithmetic {
+                    left: FilterOperand::Literal(scalar),
+                    op: ArithOp::Add,
+                    right: FilterOperand::Literal(Scalar::Long(0)),
+                    position: self.pos,
+                }));
+                pieces.push(SelectPiece::Arithmetic(ArithmeticExpr {
+                    label: alias
+                        .map(str::to_string)
+                        .unwrap_or_else(|| literal_text.clone()),
+                    source: literal_text,
+                    position: self.pos,
+                    operand,
+                }));
+                self.pos = item_end;
             } else {
                 let mut name = self.ident_spelling()?;
                 self.skip();
@@ -12891,6 +13263,43 @@ impl<'a> Parser<'a> {
 
     fn parse_filter_atom(&mut self) -> Result<Filter, Error> {
         self.skip();
+        if self.eat_keyword("exists") {
+            self.skip();
+            if !self.eat(b'(') {
+                return Err(Error::new("unsupported: expected '(' after exists"));
+            }
+            let inner_start = self.pos;
+            let mut depth = 1usize;
+            let mut quoted = false;
+            let mut index = inner_start;
+            while index < self.src.len() && depth > 0 {
+                match self.src[index] {
+                    b'\'' => {
+                        if quoted && self.src.get(index + 1) == Some(&b'\'') {
+                            index += 2;
+                            continue;
+                        }
+                        quoted = !quoted;
+                    }
+                    b'(' if !quoted => depth += 1,
+                    b')' if !quoted => depth -= 1,
+                    _ => {}
+                }
+                index += 1;
+            }
+            if depth != 0 {
+                return Err(Error::new("unsupported: unterminated EXISTS subquery"));
+            }
+            let inner = std::str::from_utf8(&self.src[inner_start..index - 1])
+                .map_err(|_| Error::new("unsupported expression in WHERE EXISTS"))?
+                .trim()
+                .to_string();
+            self.pos = index;
+            return Ok(Filter::ExistsSubquery {
+                subquery: inner,
+                negated: false,
+            });
+        }
         if self.eat_keyword("not") {
             return Ok(Filter::Not(Box::new(self.parse_filter_atom()?)));
         }
@@ -12949,6 +13358,61 @@ impl<'a> Parser<'a> {
         }
         let in_position = self.pos;
         if self.eat_keyword("in") {
+            self.skip();
+            let after_paren = self.pos;
+            if matches!(self.peek(), Some(b'(')) && {
+                let mut scan = after_paren + 1;
+                while scan < self.src.len() && self.src[scan].is_ascii_whitespace() {
+                    scan += 1;
+                }
+                self.src
+                    .get(scan..scan + 6)
+                    .is_some_and(|word| word.eq_ignore_ascii_case(b"select"))
+                    && self
+                        .src
+                        .get(scan + 6)
+                        .is_none_or(|byte| !is_filter_keyword_byte(*byte))
+            } {
+                self.pos = after_paren;
+                if !self.eat(b'(') {
+                    return Err(Error::new("unsupported: expected '(' after in"));
+                }
+                let inner_start = self.pos;
+                let mut depth = 1usize;
+                let mut quoted = false;
+                let mut index = inner_start;
+                while index < self.src.len() && depth > 0 {
+                    match self.src[index] {
+                        b'\'' => {
+                            if quoted && self.src.get(index + 1) == Some(&b'\'') {
+                                index += 2;
+                                continue;
+                            }
+                            quoted = !quoted;
+                        }
+                        b'(' if !quoted => depth += 1,
+                        b')' if !quoted => depth -= 1,
+                        _ => {}
+                    }
+                    index += 1;
+                }
+                if depth != 0 {
+                    return Err(Error::new("unsupported: unterminated IN subquery"));
+                }
+                let inner_end = index - 1;
+                let inner = std::str::from_utf8(&self.src[inner_start..inner_end])
+                    .map_err(|_| Error::new("unsupported expression in WHERE IN"))?
+                    .trim()
+                    .to_string();
+                self.pos = index;
+                return Ok(Filter::InSubquery {
+                    value: FilterOperand::Projection(Box::new(Proj::Column(column))),
+                    subquery: inner,
+                    negated,
+                    position: in_position,
+                });
+            }
+            self.pos = in_position + "in".len();
             if !self.eat(b'(') {
                 return Err(Error::new("unsupported: expected '(' after in"));
             }
@@ -13137,6 +13601,24 @@ impl<'a> Parser<'a> {
                     .count();
                 let value = parse_filter_operand(left_text, start + left_leading)?;
                 let items_end = filter_expr_end(self.src, items_start);
+                let items_text = std::str::from_utf8(&self.src[items_start..items_end])
+                    .map_err(|_| Error::new("unsupported expression in WHERE IN"))?
+                    .trim();
+                if let Some(inner) = items_text
+                    .strip_prefix('(')
+                    .and_then(|rest| rest.strip_suffix(')'))
+                {
+                    let inner = inner.trim();
+                    if inner.to_ascii_lowercase().starts_with("select") {
+                        self.pos = items_end;
+                        return Ok(Some(Filter::InSubquery {
+                            value,
+                            subquery: inner.to_string(),
+                            negated,
+                            position: in_position,
+                        }));
+                    }
+                }
                 let mut parser = Parser {
                     src: &self.src[items_start..items_end],
                     pos: 0,

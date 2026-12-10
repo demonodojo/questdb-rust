@@ -118,6 +118,9 @@ compare_captured "$ROOT_DIR/tests/fixtures/h1" \
   where_not_in "SELECT id FROM sensors WHERE id NOT IN (1, -1) ORDER BY ts" \
   where_in_null "SELECT id FROM sensors WHERE id IN (NULL, 1) ORDER BY ts" \
   where_not_in_null "SELECT id FROM sensors WHERE id NOT IN (NULL, 1) ORDER BY ts" \
+  where_not_in_null_member_only "SELECT id FROM sensors WHERE id NOT IN (99, NULL) ORDER BY ts" \
+  where_not_in_float_int "SELECT ts, score FROM sensors WHERE score NOT IN (2) ORDER BY ts" \
+  where_not_in_float_int_null "SELECT ts, score FROM sensors WHERE score NOT IN (2, NULL) ORDER BY ts" \
   where_in_alias "SELECT s.id FROM sensors AS s WHERE s.id IN (1, -1) ORDER BY s.ts" \
   where_in_duplicates "SELECT id FROM sensors WHERE id IN (1, 1) ORDER BY ts" \
   where_in_and "SELECT id FROM sensors WHERE id IN (1, -1) AND ok = false ORDER BY ts" \
@@ -3888,6 +3891,7 @@ compare_captured "$ROOT_DIR/tests/fixtures/h1" "${boolean_projection_args[@]}"
 
 compare_captured "$ROOT_DIR/tests/fixtures/h2" \
   select_star "SELECT * FROM days ORDER BY ts" \
+  nb_temporal_days "SELECT id FROM days WHERE ts NOT BETWEEN '2020-01-02T00:00:00Z' AND '2020-01-03T00:00:00Z' ORDER BY ts" \
   madrid "SELECT id, note FROM days WHERE location = 'madrid' ORDER BY ts" \
   id_null "SELECT id FROM days WHERE id = NULL" \
   notes "SELECT note FROM days ORDER BY ts" \
