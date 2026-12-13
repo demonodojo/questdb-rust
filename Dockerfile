@@ -17,6 +17,8 @@ COPY --from=build /build/target/release/qdb /usr/local/bin/qdb
 
 # El comando por defecto expone HTTP de lectura y health. PostgreSQL Wire
 # habilita el CRUD transaccional y puede crear tablas nativas en esta raíz.
+COPY LICENSE.txt NOTICE THIRD_PARTY_LICENSES.txt /usr/share/doc/questdb-rust/
+
 USER qdb
 WORKDIR /var/lib/qdb
 VOLUME ["/var/lib/qdb"]
