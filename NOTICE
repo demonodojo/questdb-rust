@@ -1,9 +1,17 @@
-questdb-rust is an independent reimplementation of the QuestDB 10.1.0
-open-source database engine.
+questdb-rust
 
-QuestDB is copyright QuestDB and licensed under the Apache License, Version 2.0.
-The pinned source used as the behavior reference lives in reference/questdb
-(gitignored) at commit e11c837f8a169b533540bd6fa57ef3d520b68ad9.
-That tree is not linked into the Rust binary.
+Copyright (c) 2026 Jose Miguel Díez de la Lastra Jimeno
+for original contributions to this project.
 
-This port is licensed under the Apache License, Version 2.0.
+Unofficial Rust port and reimplementation of QuestDB OSS 10.1.0.
+The gitignored reference/questdb source tree is not linked into the Rust binary.
+
+Original upstream: https://github.com/questdb/questdb
+QuestDB OSS 10.1.0 reference commit: e11c837f8a169b533540bd6fa57ef3d520b68ad9
+
+Applicable upstream copyright notices include:
+Copyright (c) 2014-2019 Appsicle
+Copyright (c) 2019-2026 QuestDB
+
+Licensed under the Apache License, Version 2.0. See LICENSE.txt.
+This project is unofficial and is not affiliated with or endorsed by QuestDB.

@@ -1,0 +1,4 @@
+Third-party license inventory (pending verification; not a complete license bundle)
+
+Direct external dependencies: fancy-regex 0.19.2, regex 1.13.1, fs4 0.13.1, unicode-segmentation 1.12.0. See Cargo.lock for resolved transitive dependencies.
+Generate and verify applicable full texts and notices before redistributing binaries. See docs/LICENSING.md.
