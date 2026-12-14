@@ -31,7 +31,8 @@ pub use writer::{
     append_fixed_row, drop_table, replace_table_rows, replace_table_schema, DatabaseLock,
 };
 
-/// Resolves a pending native database-directory publication before server startup or use.
+/// Resolve directory publications and appends under an exclusive database lock.
 pub fn recover_data_directory(data_dir: &std::path::Path) -> Result<(), qdb_types::Error> {
-    writer::recover_database_rewrite(data_dir)
+    writer::recover_database_rewrite(data_dir)?;
+    writer::recover_native_tables(data_dir)
 }

@@ -6192,7 +6192,8 @@ fn publish_staged_database_with_hook(
     let stage_db = staging_root.join("db");
     let stage_new = data_dir.join(".qdb-rust-db-new");
     let old = data_dir.join(".qdb-rust-db-old");
-    if let Err(error) = sync_directory(staging_root)
+    if let Err(error) = sync_directory(&stage_db)
+        .and_then(|_| sync_directory(staging_root))
         .and_then(|_| {
             fs::create_dir_all(&database)
                 .map_err(|e| Error::new(format!("cannot prepare database publication: {e}")))
@@ -6227,10 +6228,15 @@ fn publish_staged_database_with_hook(
         return Err(error);
     }
     after_sync(DatabasePublication::SnapshotPublished);
-    fs::remove_dir_all(&old).map_err(|error| {
-        Error::new(format!("cannot remove previous database snapshot: {error}"))
-    })?;
-    sync_directory(data_dir)
+    // The new snapshot is durable. Record a successful commit for SSI and
+    // the client even if recovery has to finish removing the old directory.
+    if let Err(error) = fs::remove_dir_all(&old)
+        .map_err(|error| Error::new(format!("cannot remove previous database snapshot: {error}")))
+        .and_then(|_| sync_directory(data_dir))
+    {
+        eprintln!("database committed, cleanup pending: {error}");
+    }
+    Ok(())
 }
 
 pub struct Session {
@@ -6388,7 +6394,7 @@ impl Session {
         data_dir: &Path,
         sql: &str,
     ) -> Result<SimpleQueryMessageResult, Error> {
-        let statements = split_statements(sql)?;
+        let statements = split_statements(sql).inspect_err(|_| self.fail_transaction())?;
         if statements.is_empty() {
             return Ok(SimpleQueryMessageResult {
                 completed: Vec::new(),
@@ -6533,7 +6539,7 @@ impl Session {
     }
 
     pub fn execute(&mut self, data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
-        let statements = split_statements(sql)?;
+        let statements = split_statements(sql).inspect_err(|_| self.fail_transaction())?;
         if statements.is_empty() {
             return Ok(empty_result());
         }
@@ -8165,8 +8171,11 @@ pub fn execute(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     if statements.is_empty() {
         return Ok(empty_result());
     }
-    if is_transaction_batch(&statements) {
-        return execute_transaction_batch(data_dir, &statements);
+    // A direct CRUD call has the same atomicity as a wire message. Session
+    // executes writes against its snapshot and calls back here only for reads
+    // or standalone session controls.
+    if is_transactional_write(sql) || is_transaction_batch(&statements) {
+        return Session::new().execute(data_dir, sql);
     }
     if statements
         .iter()
@@ -8184,44 +8193,12 @@ pub fn execute(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         let _database_guard = qdb_storage::DatabaseLock::exclusive(data_dir)?;
         recover_server_state(data_dir)?;
     }
+    let _guard = TABLE_LOCK
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _database_guard = qdb_storage::DatabaseLock::shared(data_dir)?;
     let mut result = empty_result();
     for statement in statements {
-        let mutating = is_create(statement)
-            || is_alter(statement)
-            || is_insert(statement)
-            || is_update(statement)
-            || is_delete(statement)
-            || is_drop(statement)
-            || is_json_returning_wrapper(statement)
-            || is_transaction_control(statement);
-        let _write_guard = if mutating {
-            Some(
-                TABLE_LOCK
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            )
-        } else {
-            None
-        };
-        let _read_guard = if !mutating {
-            Some(
-                TABLE_LOCK
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            )
-        } else {
-            None
-        };
-        let _database_guard = if mutating {
-            Some(qdb_storage::DatabaseLock::exclusive(data_dir)?)
-        } else {
-            None
-        };
-        let _database_read_guard = if !mutating {
-            Some(qdb_storage::DatabaseLock::shared(data_dir)?)
-        } else {
-            None
-        };
         result = execute_one(data_dir, statement)?;
     }
     Ok(result)
@@ -19209,6 +19186,34 @@ mod tests {
     }
 
     #[test]
+    fn implicit_writes_never_publish_a_failed_insert_prefix() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE events (id int, ts timestamp) TIMESTAMP(ts) PARTITION BY DAY",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO events VALUES (1, '2020-01-01T00:00:00Z')",
+        )
+        .unwrap();
+        let before = open_table(&root, "events").unwrap();
+        for sql in [
+            "INSERT INTO events VALUES (2, '2020-01-02T00:00:00Z'), (3, '2020-01-01T01:00:00Z')",
+            "INSERT INTO events VALUES (2, '2020-01-02T00:00:00Z') RETURNING missing",
+            "INSERT INTO events VALUES (2, '2020-01-02T00:00:00Z'); INSERT INTO missing VALUES (3)",
+        ] {
+            execute(&root, sql).unwrap_err();
+            let after = open_table(&root, "events").unwrap();
+            assert_eq!(after.columns, before.columns);
+            assert_eq!(after.txn, before.txn);
+            assert!(!root.join("db/events/2020-01-02").exists());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn simple_query_batches_are_implicit_transactions() {
         let root = data_dir();
         execute(&root, "CREATE TABLE implicit_rows (id bigint PRIMARY KEY)").unwrap();
@@ -19363,6 +19368,32 @@ mod tests {
             vec![vec![Scalar::Long(1), Scalar::Text("committed".into())]]
         );
         assert_eq!(open_table(&root, "posts").unwrap().row_count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn durable_snapshot_stays_committed_on_cleanup_error() {
+        let root = data_dir();
+        execute(&root, "CREATE TABLE events (id int)").unwrap();
+        let stage = create_staging_database(&root).unwrap();
+        append_fixed_row(&stage, "events", &[Scalar::Int(7)]).unwrap();
+        let old = root.join(".qdb-rust-db-old");
+        let saved = root.join("saved");
+        publish_staged_database_with_hook(&root, &stage, |phase| {
+            if matches!(phase, DatabasePublication::SnapshotPublished) {
+                // Force remove_dir_all to fail without changing the new database.
+                fs::rename(&old, &saved).unwrap();
+            }
+        })
+        .unwrap();
+        fs::rename(saved, &old).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                execute(&root, "SELECT id FROM events").unwrap().rows,
+                [vec![Scalar::Int(7)]]
+            );
+            assert!(!old.exists());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

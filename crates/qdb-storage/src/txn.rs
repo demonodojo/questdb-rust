@@ -23,6 +23,20 @@ const PARTITION_SIZE_MASK: u64 = (1 << 44) - 1;
 const PARTITION_PARQUET_FORMAT_BIT: u64 = 1 << 61;
 const PARTITION_COMPOSITE_BIT: u64 = 1 << 61;
 
+/// TableUtils.calculateTxnLagChecksum and TxWriter.putLagValues for native
+/// non-WAL writes with no pending rows. This checksum does not cover row data.
+pub(crate) fn write_non_wal_lag(record: &mut [u8], version: i64) {
+    let checksum = [i64::MAX, i64::MIN, version, 0, 0, 0]
+        .into_iter()
+        .fold(0_i64, |sum, value| sum.wrapping_mul(31).wrapping_add(value));
+    let checksum = (checksum ^ ((checksum as u64 >> 32) as i64)) as i32;
+    record[80..88].fill(0); // seqTxn
+    record[88..92].copy_from_slice(&checksum.to_le_bytes());
+    record[92..100].fill(0); // lagTxnCount and lagRowCount
+    record[100..108].copy_from_slice(&i64::MAX.to_le_bytes());
+    record[108..116].copy_from_slice(&i64::MIN.to_le_bytes());
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionRecord {
     pub timestamp: i64,

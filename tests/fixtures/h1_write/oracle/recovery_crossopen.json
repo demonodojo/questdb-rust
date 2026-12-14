@@ -1,0 +1,121 @@
+{
+  "version": "10.1.0",
+  "commit": "e11c837f8a169b533540bd6fa57ef3d520b68ad9",
+  "responses": [
+    {
+      "query": "SELECT * FROM append_probe ORDER BY ts",
+      "columns": [
+        {
+          "name": "ts",
+          "type": "TIMESTAMP"
+        },
+        {
+          "name": "value",
+          "type": "LONG"
+        }
+      ],
+      "timestamp": 0,
+      "dataset": [
+        [
+          "2020-01-01T00:00:00.000000Z",
+          10
+        ],
+        [
+          "2020-01-01T00:00:01.000000Z",
+          20
+        ],
+        [
+          "2020-01-01T00:00:02.000000Z",
+          30
+        ]
+      ],
+      "count": 3
+    },
+    {
+      "query": "SELECT * FROM string_probe ORDER BY ts",
+      "columns": [
+        {
+          "name": "ts",
+          "type": "TIMESTAMP"
+        },
+        {
+          "name": "text",
+          "type": "STRING"
+        }
+      ],
+      "timestamp": 0,
+      "dataset": [
+        [
+          "2020-01-01T00:00:00.000000Z",
+          "seed"
+        ],
+        [
+          "2020-01-01T00:00:02.000000Z",
+          "payload outside the inline area"
+        ]
+      ],
+      "count": 2
+    },
+    {
+      "query": "SELECT * FROM varchar_probe ORDER BY ts",
+      "columns": [
+        {
+          "name": "ts",
+          "type": "TIMESTAMP"
+        },
+        {
+          "name": "text",
+          "type": "VARCHAR"
+        }
+      ],
+      "timestamp": 0,
+      "dataset": [
+        [
+          "2020-01-01T00:00:00.000000Z",
+          "seed"
+        ],
+        [
+          "2020-01-01T00:00:02.000000Z",
+          "payload outside the inline area"
+        ]
+      ],
+      "count": 2
+    },
+    {
+      "query": "SELECT * FROM tag_probe ORDER BY ts",
+      "columns": [
+        {
+          "name": "ts",
+          "type": "TIMESTAMP"
+        },
+        {
+          "name": "site",
+          "type": "SYMBOL"
+        },
+        {
+          "name": "value",
+          "type": "LONG"
+        }
+      ],
+      "timestamp": 0,
+      "dataset": [
+        [
+          "2020-01-01T00:00:00.000000Z",
+          "north",
+          10
+        ],
+        [
+          "2020-01-01T00:00:01.000000Z",
+          "south",
+          20
+        ],
+        [
+          "2020-01-01T00:00:02.000000Z",
+          "alpha",
+          30
+        ]
+      ],
+      "count": 3
+    }
+  ]
+}

@@ -82,6 +82,11 @@ fn http_exec_serves_read_only_query_json() {
         body,
         "{\"query\":\"SELECT tag FROM sensors LIMIT 0\",\"columns\":[{\"name\":\"tag\",\"type\":\"VARCHAR\"}],\"timestamp\":-1,\"dataset\":[],\"count\":0}"
     );
+    let response = get_query(address, "SELECT location FROM sensors LIMIT 0");
+    assert!(
+        response.contains(r#"{"name":"location","type":"SYMBOL"}"#),
+        "{response}"
+    );
     let response = get_query(address, "SELECT ts FROM sensors LIMIT 1");
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     let body = response.split_once("\r\n\r\n").unwrap().1;

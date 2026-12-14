@@ -45,6 +45,10 @@ fn run(args: Vec<String>) -> Result<(), Error> {
             index += 2;
         }
         let data_dir = data_dir.ok_or_else(|| Error::new("missing --data-dir"))?;
+        {
+            let _lock = qdb_storage::DatabaseLock::exclusive(&data_dir)?;
+            crud::recover_server_state(&data_dir)?;
+        }
         if let Some(address) = ilp_bind {
             let listener = ilp::bind(&address)?;
             let ilp_data_dir = data_dir.clone();
@@ -80,6 +84,7 @@ fn run(args: Vec<String>) -> Result<(), Error> {
     }
     let data_dir = data_dir.ok_or_else(|| Error::new("missing --data-dir"))?;
     let sql = sql.ok_or_else(|| Error::new("missing --sql"))?;
+    let _lock = qdb_storage::DatabaseLock::shared(&data_dir)?;
     let result = execute(&data_dir, &sql)?;
     print!("{}", render_tsv(&result));
     Ok(())

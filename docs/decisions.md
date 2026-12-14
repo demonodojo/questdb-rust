@@ -1053,3 +1053,11 @@ El `SELECT` de H1 está escrito en `qdb-sql`. No envuelve DataFusion ni el parse
 ## 2026-11-06 — Sin `unsafe`
 
 Los ficheros se leen a `Vec<u8>`. Cuando haga falta `mmap`, el `unsafe` irá en `qdb-platform` con el invariante escrito al lado.
+
+## 2026-12-14 — Recuperación del append nativo no-WAL
+
+El escritor Rust calcula primero las escrituras de una fila, incluidas las del índice de símbolos. Conserva en `.qdb-rust-append.intent` una copia de cada bloque de 4096 bytes afectado que ya existe y la longitud original de cada fichero. La marca privada comienza con `QDBUNDO` y el byte de versión `0x81`. Guarda el timestamp de destino, las huellas de `_meta` y de ambas imágenes de `_txn`, la versión destino y los bloques por índice de fichero y desplazamiento. Los nombres se derivan de la partición y de las columnas ordenando las rutas. La suma FNV-1a de 64 bits detecta daños accidentales. Los formatos previos de 8 y 12 bytes mantienen su recuperación limitada.
+
+El escritor sincroniza la marca temporal, la renombra y sincroniza el directorio antes de modificar las columnas. Tras sincronizar datos e índices, sustituye `_txn` por una copia sincronizada y persiste el cambio de directorio. Ese último paso confirma la fila. Si la limpieza falla después, el commit sigue confirmado y se reintenta la limpieza al abrir. La publicación del directorio de una transacción SQL sigue el mismo criterio.
+
+Al reiniciar, el servidor resuelve la publicación de `db`, las sustituciones de tabla y los appends bajo el bloqueo exclusivo de la raíz, antes de escuchar. Con `_txn` anterior se validan todos los registros antes de restaurar los bloques, truncar las extensiones y sincronizar cada fichero. La marca se conserva hasta que se ha comprobado la lectura. Con `_txn` nuevo se conserva la fila. Una versión ajena o una marca inválida impiden la recuperación automática. Se requiere un sistema de archivos que respete `fsync` y el renombrado atómico, con daños de escritura limitados a los bloques afectados. La recuperación no deduplica solicitudes reenviadas tras un commit de resultado desconocido para el cliente.

@@ -3,9 +3,9 @@
 //! Appends fixed-width, STRING, VARCHAR, and SYMBOL values, including new SYMBOL map entries
 //! and bitmap postings, to NONE and ordered timestamp-partitioned tables. Column and map bytes
 //! are synced before publishing a new `_txn` record in the inactive slot. A durable intent
-//! allows Rust to resume interrupted suffix writes and restore the previous
-//! SYMBOL bitmap indexes before retrying an unpublished append.
+//! holds the original blocks and file lengths until the new _txn is durable.
 
+mod undo;
 use crate::meta::ColumnMeta;
 use crate::table::{locate_table, open_table_with};
 use crate::txn::PartitionRecord;
@@ -17,6 +17,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+use undo::AppendPlan;
 
 const TX_BASE_OFFSET_VERSION: usize = 0;
 const TX_BASE_OFFSET_A: usize = 8;
@@ -31,6 +32,7 @@ const TX_OFFSET_TRANSIENT_ROW_COUNT: usize = 8;
 const TX_OFFSET_MAX_TIMESTAMP: usize = 32;
 const TX_OFFSET_MAP_WRITER_COUNT: usize = 128;
 const APPEND_INTENT_FILE: &str = ".qdb-rust-append.intent";
+const APPEND_INTENT_TEMPORARY: &str = ".qdb-rust-append-intent.tmp";
 const APPEND_SYMBOL_BACKUP: &str = ".qdb-rust-append-symbol-backup";
 const APPEND_TXN_TEMPORARY: &str = ".qdb-rust-txn.tmp";
 const INTENT_SUFFIX_ONLY: &[u8; 4] = b"QDBS";
@@ -65,8 +67,6 @@ impl DatabaseLock {
     }
 
     pub fn shared(data_dir: &Path) -> Result<Self, Error> {
-        fs::create_dir_all(data_dir)
-            .map_err(|error| Error::new(format!("cannot create data directory: {error}")))?;
         let file = std::fs::File::open(data_dir)
             .map_err(|error| Error::new(format!("cannot open data directory: {error}")))?;
         loop {
@@ -85,6 +85,11 @@ impl DatabaseLock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppendStage {
     PartitionPrepared,
+    IntentPrepared,
+    IntentPublished,
+    ColumnData,
+    ColumnIndex,
+    TransactionRenamed,
     SymbolChars,
     SymbolOffsets,
     SymbolIndexValues,
@@ -96,8 +101,7 @@ enum AppendStage {
 }
 
 /// Appends one fully typed row and durably publishes it to a narrow native-table subset.
-/// SYMBOL values must already exist in the table's map. The caller must ensure QuestDB
-/// itself has no writer open for this table.
+/// The caller must ensure QuestDB itself has no writer open for this table.
 pub fn append_fixed_row(data_dir: &Path, table_name: &str, values: &[Scalar]) -> Result<(), Error> {
     append_fixed_row_with_hook(data_dir, table_name, values, |_| Ok(()))
 }
@@ -281,6 +285,7 @@ pub(crate) fn recover_table_rewrite(data_dir: &Path, table_name: &str) -> Result
         return Ok(());
     }
     if target.exists() {
+        sync_directory(&db_dir)?;
         fs::remove_dir_all(&old).map_err(|error| {
             Error::new(format!(
                 "cannot finish native table rewrite recovery: {error}"
@@ -305,6 +310,8 @@ pub(crate) fn recover_database_rewrite(data_dir: &Path) -> Result<(), Error> {
     let new = data_dir.join(".qdb-rust-db-new");
     if old.exists() {
         if database.exists() {
+            // Make the winning rename durable before deleting the fallback.
+            sync_directory(data_dir)?;
             fs::remove_dir_all(&old).map_err(|error| {
                 Error::new(format!("cannot finish database rewrite recovery: {error}"))
             })?;
@@ -323,6 +330,59 @@ pub(crate) fn recover_database_rewrite(data_dir: &Path) -> Result<(), Error> {
         fs::remove_dir_all(&new)
             .map_err(|error| Error::new(format!("cannot discard unpublished database: {error}")))?;
         return sync_directory(data_dir);
+    }
+    Ok(())
+}
+
+/// Run under the exclusive database lock, before taking any snapshots.
+pub(crate) fn recover_native_tables(data_dir: &Path) -> Result<(), Error> {
+    let db = data_dir.join("db");
+    let inspect = |e| Error::new(format!("cannot inspect native tables for recovery: {e}"));
+    let root = if db.try_exists().map_err(inspect)? {
+        db.as_path()
+    } else {
+        data_dir
+    };
+    let mut names = std::collections::BTreeSet::new();
+    let mut rewrites = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(root).map_err(inspect)? {
+        let entry = entry.map_err(inspect)?;
+        if !entry.file_type().map_err(inspect)?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(hidden) = name.strip_prefix('.') {
+            if let Some(table) = hidden
+                .strip_suffix(".qdb-old")
+                .or_else(|| hidden.strip_suffix(".qdb-new"))
+            {
+                if root == db && validate_rewrite_name(table).is_ok() {
+                    rewrites.insert(table.to_owned());
+                }
+            }
+        } else {
+            names.insert(name.to_owned());
+        }
+    }
+    // Finish enumeration before renaming entries in the same directory.
+    for table in rewrites {
+        recover_table_rewrite(data_dir, &table)?;
+        names.insert(table);
+    }
+    for name in names {
+        let dir = root.join(&name);
+        let temporary = dir.join(APPEND_INTENT_TEMPORARY);
+        if dir.join(APPEND_INTENT_FILE).try_exists().map_err(inspect)?
+            || temporary.try_exists().map_err(inspect)?
+        {
+            let _lock = WriterLock::acquire(&dir)?;
+            open_locked(data_dir, &name, &dir)?;
+            if temporary.try_exists().map_err(inspect)? {
+                fs::remove_file(temporary).map_err(inspect)?;
+                sync_directory(&dir)?;
+            }
+        }
     }
     Ok(())
 }
@@ -349,8 +409,7 @@ fn append_fixed_row_with_hook(
     recover_table_rewrite(data_dir, table_name)?;
     let table_dir = locate_table(&StdFs, data_dir, table_name)?;
     let _lock = WriterLock::acquire(&table_dir)?;
-    let table = open_table_with(&StdFs, data_dir, table_name)?;
-    check_append_state(&table_dir, &table)?;
+    let table = open_locked(data_dir, table_name, &table_dir)?;
     validate_table(&table, values)?;
     let timestamp = if table.meta.timestamp_index >= 0 {
         let timestamp_index = usize::try_from(table.meta.timestamp_index)
@@ -389,20 +448,7 @@ fn append_fixed_row_with_hook(
         .map(|(column, value)| encode_fixed_value(&table, column, value))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let changes_symbol_index = table
-        .meta
-        .columns
-        .iter()
-        .zip(values)
-        .any(|(column, value)| match (column.symbol_index, value) {
-            (Some(index), Scalar::Text(symbol)) => !table.symbol_maps[index].contains(symbol),
-            _ => false,
-        });
-    if changes_symbol_index {
-        backup_symbol_indexes(&table_dir, &table)?;
-    }
-    create_append_intent(&table_dir, table.txn.txn, changes_symbol_index)?;
-
+    let mut plan = AppendPlan::default();
     let mut symbol_counts = table.txn.symbol_counts.clone();
     for (column, value) in table.meta.columns.iter().zip(values) {
         let (Some(symbol_index), Scalar::Text(symbol)) = (column.symbol_index, value) else {
@@ -425,7 +471,7 @@ fn append_fixed_row_with_hook(
             map.len(),
             *symbol_count,
             symbol,
-            &mut after_stage,
+            &mut plan,
         )?;
         *symbol_count = symbol_count
             .checked_add(1)
@@ -433,9 +479,16 @@ fn append_fixed_row_with_hook(
     }
     // Data reaches stable storage before the transaction record makes the new row visible.
     for ((column, value), bytes) in table.meta.columns.iter().zip(values).zip(&encoded) {
-        append_column_file(&table_dir, &partition_dir, column, row, value, bytes)?;
+        append_column_file(
+            &table_dir,
+            &partition_dir,
+            column,
+            row,
+            value,
+            bytes,
+            &mut plan,
+        )?;
     }
-    after_stage(AppendStage::Columns)?;
 
     let txn_bytes = if table.meta.partition_by == PARTITION_BY_NONE {
         let txn_path = table_dir.join("_txn");
@@ -460,14 +513,23 @@ fn append_fixed_row_with_hook(
             &symbol_counts,
         )?
     };
+    let intent = plan.intent(&table_dir, &table.meta, timestamp.unwrap_or(0), &txn_bytes)?;
+    create_append_intent(&table_dir, &intent, &mut after_stage)?;
+    plan.apply(&mut after_stage)?;
+    after_stage(AppendStage::Columns)?;
     let temporary = table_dir.join(APPEND_TXN_TEMPORARY);
     write_synced(&temporary, &txn_bytes)?;
     after_stage(AppendStage::TransactionPrepared)?;
     fs::rename(&temporary, table_dir.join("_txn"))
         .map_err(|error| Error::new(format!("cannot publish _txn: {error}")))?;
+    after_stage(AppendStage::TransactionRenamed)?;
     sync_directory(&table_dir)?;
     after_stage(AppendStage::Transaction)?;
-    finish_append(&table_dir)?;
+    // The durable rename is the point of no return. A cleanup error must
+    // not invite a second insert of a row that was already committed.
+    if let Err(error) = finish_append(&table_dir) {
+        eprintln!("append committed for {table_name}, cleanup pending: {error}");
+    }
     Ok(())
 }
 
@@ -583,20 +645,16 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 
 fn create_append_intent(
     table_dir: &Path,
-    version: i64,
-    changes_symbol_index: bool,
+    bytes: &[u8],
+    after_stage: &mut impl FnMut(AppendStage) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let mut bytes = version.to_le_bytes().to_vec();
-    bytes.extend_from_slice(if changes_symbol_index {
-        INTENT_INDEX_BACKUP
-    } else {
-        INTENT_SUFFIX_ONLY
-    });
-    let temporary = table_dir.join(".qdb-rust-append-intent.tmp");
-    write_synced(&temporary, &bytes)?;
+    let temporary = table_dir.join(APPEND_INTENT_TEMPORARY);
+    write_synced(&temporary, bytes)?;
+    after_stage(AppendStage::IntentPrepared)?;
     fs::rename(&temporary, table_dir.join(APPEND_INTENT_FILE))
         .map_err(|error| Error::new(format!("cannot publish append intent: {error}")))?;
-    sync_directory(table_dir)
+    sync_directory(table_dir)?;
+    after_stage(AppendStage::IntentPublished)
 }
 
 fn symbol_index_file_names(table: &Table) -> Result<Vec<String>, Error> {
@@ -626,16 +684,7 @@ fn copy_synced(from: &Path, to: &Path) -> Result<(), Error> {
         })
 }
 
-fn backup_symbol_indexes(table_dir: &Path, table: &Table) -> Result<(), Error> {
-    let backup = table_dir.join(APPEND_SYMBOL_BACKUP);
-    fs::create_dir_all(&backup)
-        .map_err(|error| Error::new(format!("cannot create SYMBOL index backup: {error}")))?;
-    for name in symbol_index_file_names(table)? {
-        copy_synced(&table_dir.join(&name), &backup.join(name))?;
-    }
-    sync_directory(&backup)
-}
-
+// Only needed to recover an intent left by a previous version of the writer.
 fn restore_symbol_indexes(table_dir: &Path, table: &Table) -> Result<(), Error> {
     let backup = table_dir.join(APPEND_SYMBOL_BACKUP);
     let names = symbol_index_file_names(table)?;
@@ -663,18 +712,33 @@ pub(crate) fn recover_pending_append(
         return Ok(None);
     }
     let _lock = WriterLock::acquire(table_dir)?;
-    let table = open_table_with(&StdFs, data_dir, table_name)?;
-    check_append_state(table_dir, &table)?;
-    Ok(Some(table))
+    open_locked(data_dir, table_name, table_dir).map(Some)
 }
 
-fn check_append_state(table_dir: &Path, table: &Table) -> Result<(), Error> {
+fn open_locked(data_dir: &Path, table_name: &str, table_dir: &Path) -> Result<Table, Error> {
     let path = table_dir.join(APPEND_INTENT_FILE);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return open_table_with(&StdFs, data_dir, table_name)
+        }
         Err(error) => return Err(Error::new(format!("cannot read append intent: {error}"))),
     };
+    let table = if bytes.starts_with(undo::MAGIC) {
+        undo::recover(table_dir, &bytes)?;
+        open_table_with(&StdFs, data_dir, table_name)?
+    } else {
+        let table = open_table_with(&StdFs, data_dir, table_name)?;
+        recover_legacy_append(table_dir, &table, &bytes)?;
+        table
+    };
+    // A previous process may have died between rename and the directory sync.
+    sync_directory(table_dir)?;
+    finish_append(table_dir)?;
+    Ok(table)
+}
+
+fn recover_legacy_append(table_dir: &Path, table: &Table, bytes: &[u8]) -> Result<(), Error> {
     let (base, kind) =
         match bytes.split_first_chunk::<8>() {
             Some((base, kind @ ([] | b"QDBS" | b"QDBI"))) => (base, kind),
@@ -683,6 +747,9 @@ fn check_append_state(table_dir: &Path, table: &Table) -> Result<(), Error> {
             )),
         };
     let base_version = i64::from_le_bytes(*base);
+    if base_version < 0 {
+        return Err(Error::new("invalid append intent version"));
+    }
     if table.txn.txn == base_version {
         if kind == INTENT_INDEX_BACKUP {
             restore_symbol_indexes(table_dir, table)?;
@@ -698,7 +765,7 @@ fn check_append_state(table_dir: &Path, table: &Table) -> Result<(), Error> {
             "append recovery required: _txn does not match the pending append intent; table writes are disabled",
         ));
     }
-    finish_append(table_dir)
+    Ok(())
 }
 
 fn finish_append(table_dir: &Path) -> Result<(), Error> {
@@ -780,6 +847,9 @@ fn validate_table(table: &Table, values: &[Scalar]) -> Result<(), Error> {
         )));
     }
     for column in &table.meta.columns {
+        if column.name.contains(['/', '\\']) || matches!(column.name.as_str(), "." | "..") {
+            return Err(Error::new("invalid column name in metadata"));
+        }
         if !matches!(
             column.tag,
             qdb_types::TAG_BOOLEAN
@@ -814,48 +884,22 @@ fn append_column_file(
     row: usize,
     value: &Scalar,
     bytes: &[u8],
+    plan: &mut AppendPlan,
 ) -> Result<(), Error> {
-    if column.name.contains(['/', '\\']) || column.name == "." || column.name == ".." {
-        return Err(Error::new("invalid column name in metadata"));
-    }
     let path = table_dir
         .join(partition_dir)
         .join(format!("{}.d", column.name));
     if column.tag == qdb_types::TAG_STRING {
-        return append_string_column(table_dir, partition_dir, column, row, bytes, &path);
+        return append_string_column(table_dir, partition_dir, column, row, bytes, &path, plan);
     }
     if column.tag == qdb_types::TAG_VARCHAR {
-        return append_varchar_column(table_dir, partition_dir, column, row, value, &path);
+        return append_varchar_column(table_dir, partition_dir, column, row, value, &path, plan);
     }
     let offset = row
         .checked_mul(bytes.len())
         .ok_or_else(|| Error::new("column append offset overflow"))?;
-    let end = offset
-        .checked_add(bytes.len())
-        .ok_or_else(|| Error::new("column append size overflow"))?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .map_err(|error| Error::new(format!("cannot open {}: {error}", path.display())))?;
-    let file_len = usize::try_from(
-        file.metadata()
-            .map_err(|error| Error::new(format!("cannot stat {}: {error}", path.display())))?
-            .len(),
-    )
-    .map_err(|_| Error::new("column file length does not fit usize"))?;
-    if end > file_len {
-        let grown = end
-            .checked_add(4095)
-            .map(|size| size & !4095)
-            .ok_or_else(|| Error::new("column file growth overflow"))?;
-        file.set_len(grown as u64)
-            .map_err(|error| Error::new(format!("cannot grow {}: {error}", path.display())))?;
-    }
-    file.seek(SeekFrom::Start(offset as u64))
-        .and_then(|_| file.write_all(bytes))
-        .and_then(|_| file.sync_all())
-        .map_err(|error| Error::new(format!("cannot append {}: {error}", path.display())))
+    plan.push(&path, offset, bytes, AppendStage::ColumnData);
+    Ok(())
 }
 
 fn append_varchar_column(
@@ -865,6 +909,7 @@ fn append_varchar_column(
     row: usize,
     value: &Scalar,
     data_path: &Path,
+    plan: &mut AppendPlan,
 ) -> Result<(), Error> {
     const AUX_WIDTH: usize = 16;
     const FLAG_ASCII: u32 = 2;
@@ -964,21 +1009,14 @@ fn append_varchar_column(
         .map_err(|_| Error::new("VARCHAR data offset does not fit u64"))?;
     aux[10..16].copy_from_slice(&offset.to_le_bytes()[..6]);
     if !payload.is_empty() {
-        write_at(data_path, data_offset, &payload)?;
+        plan.push(data_path, data_offset, &payload, AppendStage::ColumnData);
     }
 
     let row_at = row
         .checked_mul(AUX_WIDTH)
         .ok_or_else(|| Error::new("VARCHAR auxiliary row position overflow"))?;
-    let row_end = row_at
-        .checked_add(AUX_WIDTH)
-        .ok_or_else(|| Error::new("VARCHAR auxiliary row size overflow"))?;
-    ensure_len(&mut index, row_end, &index_path)?;
-    index
-        .seek(SeekFrom::Start(row_at as u64))
-        .and_then(|_| index.write_all(&aux))
-        .and_then(|_| index.sync_all())
-        .map_err(|error| Error::new(format!("cannot publish {}: {error}", index_path.display())))
+    plan.push(&index_path, row_at, &aux, AppendStage::ColumnIndex);
+    Ok(())
 }
 
 fn append_string_column(
@@ -988,6 +1026,7 @@ fn append_string_column(
     row: usize,
     bytes: &[u8],
     data_path: &Path,
+    plan: &mut AppendPlan,
 ) -> Result<(), Error> {
     let index_path = table_dir
         .join(partition_dir)
@@ -1023,7 +1062,7 @@ fn append_string_column(
     let end = start
         .checked_add(bytes.len())
         .ok_or_else(|| Error::new("STRING data append size overflow"))?;
-    write_at(data_path, start, bytes)?;
+    plan.push(data_path, start, bytes, AppendStage::ColumnData);
 
     let next_slot = row
         .checked_add(1)
@@ -1031,15 +1070,13 @@ fn append_string_column(
         .ok_or_else(|| Error::new("STRING next offset position overflow"))?;
     let next_offset =
         i64::try_from(end).map_err(|_| Error::new("STRING data offset does not fit i64"))?;
-    let next_slot_end = next_slot
-        .checked_add(8)
-        .ok_or_else(|| Error::new("STRING next offset size overflow"))?;
-    ensure_len(&mut index, next_slot_end, &index_path)?;
-    index
-        .seek(SeekFrom::Start(next_slot as u64))
-        .and_then(|_| index.write_all(&next_offset.to_le_bytes()))
-        .and_then(|_| index.sync_all())
-        .map_err(|error| Error::new(format!("cannot publish {}: {error}", index_path.display())))
+    plan.push(
+        &index_path,
+        next_slot,
+        &next_offset.to_le_bytes(),
+        AppendStage::ColumnIndex,
+    );
+    Ok(())
 }
 
 fn write_at(path: &Path, offset: usize, bytes: &[u8]) -> Result<(), Error> {
@@ -1083,15 +1120,12 @@ fn append_symbol_map_entry(
     current_count: usize,
     current_txn_count: i32,
     value: &str,
-    after_stage: &mut impl FnMut(AppendStage) -> Result<(), Error>,
+    plan: &mut AppendPlan,
 ) -> Result<(), Error> {
     if column.symbol_index != Some(symbol_index) {
         return Err(Error::new(
             "SYMBOL metadata index does not match the map index",
         ));
-    }
-    if column.name.contains(['/', '\\']) || column.name == "." || column.name == ".." {
-        return Err(Error::new("invalid SYMBOL column name in metadata"));
     }
     let current_txn_count = usize::try_from(current_txn_count)
         .map_err(|_| Error::new("negative SYMBOL count in _txn"))?;
@@ -1141,19 +1175,23 @@ fn append_symbol_map_entry(
         i64::try_from(old_end_slot).map_err(|_| Error::new("SYMBOL offset does not fit i64"))?;
 
     // `.c` and `.o` are durable before the hash index can point at this symbol.
-    write_at(&chars_path, old_char_end, &encoded)?;
-    after_stage(AppendStage::SymbolChars)?;
+    plan.push(
+        &chars_path,
+        old_char_end,
+        &encoded,
+        AppendStage::SymbolChars,
+    );
     let next_end_slot = old_end_slot
         .checked_add(8)
         .ok_or_else(|| Error::new("SYMBOL next offset slot overflow"))?;
-    write_at(
+    plan.push(
         &offsets_path,
         next_end_slot,
         &i64::try_from(new_char_end)
             .map_err(|_| Error::new("SYMBOL character end does not fit i64"))?
             .to_le_bytes(),
-    )?;
-    after_stage(AppendStage::SymbolOffsets)?;
+        AppendStage::SymbolOffsets,
+    );
 
     let max_hash = (capacity / 2)
         .checked_next_power_of_two()
@@ -1165,7 +1203,7 @@ fn append_symbol_map_entry(
         hash = hash.wrapping_mul(31).wrapping_add(u32::from(unit));
     }
     let hash = ((hash & 0x0fff_ffff) & max_hash) as i32;
-    append_symbol_hash_posting(&key_path, &values_path, hash, symbol_offset, after_stage)?;
+    append_symbol_hash_posting(&key_path, &values_path, hash, symbol_offset, plan)?;
     Ok(())
 }
 
@@ -1174,7 +1212,7 @@ fn append_symbol_hash_posting(
     values_path: &Path,
     hash: i32,
     value: i64,
-    after_stage: &mut impl FnMut(AppendStage) -> Result<(), Error>,
+    plan: &mut AppendPlan,
 ) -> Result<(), Error> {
     const KEY_HEADER: usize = 64;
     const KEY_ENTRY_SIZE: usize = 32;
@@ -1289,15 +1327,19 @@ fn append_symbol_hash_posting(
             first_block = block_at as i64;
             last_block = block_at as i64;
         }
-        write_at(values_path, block_at, &block)?;
-        after_stage(AppendStage::SymbolIndexValues)?;
+        plan.push(
+            values_path,
+            block_at,
+            &block,
+            AppendStage::SymbolIndexValues,
+        );
         if let Some(previous) = previous_block {
-            write_at(
+            plan.push(
                 values_path,
                 previous + block_capacity - 8,
                 &(block_at as i64).to_le_bytes(),
-            )?;
-            after_stage(AppendStage::SymbolIndexValues)?;
+                AppendStage::SymbolIndexValues,
+            );
         }
         value_mem_size = block_end;
         new_value_mem_size = block_end;
@@ -1316,15 +1358,23 @@ fn append_symbol_hash_posting(
                 "SYMBOL index last block exceeds its values area",
             ));
         }
-        write_at(values_path, cell_at, &value.to_le_bytes())?;
-        after_stage(AppendStage::SymbolIndexValues)?;
+        plan.push(
+            values_path,
+            cell_at,
+            &value.to_le_bytes(),
+            AppendStage::SymbolIndexValues,
+        );
         new_value_mem_size = value_mem_size;
     }
 
     let max_value = i64_at(&header, HEADER_MAX_VALUE, "SYMBOL index max value")?;
     if value > max_value {
-        write_at(key_path, HEADER_MAX_VALUE, &value.to_le_bytes())?;
-        after_stage(AppendStage::SymbolIndexHeader)?;
+        plan.push(
+            key_path,
+            HEADER_MAX_VALUE,
+            &value.to_le_bytes(),
+            AppendStage::SymbolIndexHeader,
+        );
     }
     if new_value_mem_size
         != usize::try_from(i64_at(
@@ -1334,20 +1384,25 @@ fn append_symbol_hash_posting(
         )?)
         .map_err(|_| Error::new("SYMBOL index values size is negative"))?
     {
-        write_bitmap_header(key_path, sequence, new_value_mem_size, None)?;
-        after_stage(AppendStage::SymbolIndexHeader)?;
+        write_bitmap_header(key_path, sequence, new_value_mem_size, None, plan)?;
     }
 
     entry[0..8].copy_from_slice(&new_count.to_le_bytes());
     entry[8..16].copy_from_slice(&first_block.to_le_bytes());
     entry[16..24].copy_from_slice(&last_block.to_le_bytes());
     entry[24..32].copy_from_slice(&new_count.to_le_bytes());
-    write_at(key_path, key_offset, &entry)?;
-    after_stage(AppendStage::SymbolIndexEntry)?;
+    plan.push(key_path, key_offset, &entry, AppendStage::SymbolIndexEntry);
     if hash >= key_count {
         key_count = hash + 1;
-        write_bitmap_header(key_path, sequence + 1, value_mem_size, Some(key_count))?;
-        after_stage(AppendStage::SymbolIndexHeader)?;
+        write_bitmap_header(
+            key_path,
+            sequence
+                .checked_add(1)
+                .ok_or_else(|| Error::new("SYMBOL index sequence overflow"))?,
+            value_mem_size,
+            Some(key_count),
+            plan,
+        )?;
     }
     Ok(())
 }
@@ -1357,22 +1412,40 @@ fn write_bitmap_header(
     sequence: i64,
     value_size: usize,
     key_count: Option<i32>,
+    plan: &mut AppendPlan,
 ) -> Result<(), Error> {
     let next_sequence = sequence
         .checked_add(1)
         .ok_or_else(|| Error::new("SYMBOL index sequence overflow"))?;
-    write_at(key_path, 1, &next_sequence.to_le_bytes())?;
-    write_at(
+    plan.push(
+        key_path,
+        1,
+        &next_sequence.to_le_bytes(),
+        AppendStage::SymbolIndexHeader,
+    );
+    plan.push(
         key_path,
         9,
         &i64::try_from(value_size)
             .map_err(|_| Error::new("SYMBOL index value size does not fit i64"))?
             .to_le_bytes(),
-    )?;
+        AppendStage::SymbolIndexHeader,
+    );
     if let Some(key_count) = key_count {
-        write_at(key_path, 21, &key_count.to_le_bytes())?;
+        plan.push(
+            key_path,
+            21,
+            &key_count.to_le_bytes(),
+            AppendStage::SymbolIndexHeader,
+        );
     }
-    write_at(key_path, 29, &next_sequence.to_le_bytes())
+    plan.push(
+        key_path,
+        29,
+        &next_sequence.to_le_bytes(),
+        AppendStage::SymbolIndexHeader,
+    );
+    Ok(())
 }
 
 fn read_file_at(path: &Path, offset: usize, len: usize) -> Result<Vec<u8>, Error> {
@@ -1466,6 +1539,7 @@ fn set_native_txn_version(
     }
     let mut record = bytes[source_base..source_end].to_vec();
     write_i64(&mut record, TX_OFFSET_TXN, target_version)?;
+    crate::txn::write_non_wal_lag(&mut record, target_version);
 
     let mut file = OpenOptions::new()
         .read(true)
@@ -1573,6 +1647,7 @@ fn updated_unpartitioned_txn(
         .ok_or_else(|| Error::new("_txn transaction number overflow"))?;
     let mut record = bytes[active_base..active_end].to_vec();
     write_i64(&mut record, TX_OFFSET_TXN, target_version)?;
+    crate::txn::write_non_wal_lag(&mut record, target_version);
     write_i64(
         &mut record,
         TX_OFFSET_TRANSIENT_ROW_COUNT,
@@ -1668,19 +1743,7 @@ fn encode_txn(
         put_i64(&mut bytes, base + 16, fixed_row_count);
         put_i64(&mut bytes, base + 24, min_timestamp);
         put_i64(&mut bytes, base + 32, max_timestamp);
-        put_i64(&mut bytes, base + 72, 0); // Sequence txn.
-        let checksum = [min_timestamp, max_timestamp, 0_i64, 0, 0, 0]
-            .into_iter()
-            .fold(0_i64, |value, item| {
-                value.wrapping_mul(31).wrapping_add(item)
-            });
-        put_i32(
-            &mut bytes,
-            base + 80,
-            (checksum ^ ((checksum as u64 >> 32) as i64)) as i32,
-        );
-        put_i64(&mut bytes, base + 92, i64::MAX);
-        put_i64(&mut bytes, base + 100, i64::MIN);
+        crate::txn::write_non_wal_lag(&mut bytes[base..], version);
         put_i32(
             &mut bytes,
             base + TX_OFFSET_MAP_WRITER_COUNT,
@@ -1890,6 +1953,12 @@ mod tests {
         use std::time::Duration;
 
         let root = scratch_copy("append_probe");
+        let missing = root.join("missing");
+        assert!(DatabaseLock::shared(&missing).is_err());
+        assert!(!missing.exists());
+        let shared = DatabaseLock::shared(&root).unwrap();
+        assert!(DatabaseLock::try_exclusive(&root).unwrap().is_none());
+        drop(shared);
         let lock = DatabaseLock::exclusive(&root).unwrap();
         assert!(!root.join(".qdb-rust-database.lock").exists());
 
@@ -1909,6 +1978,57 @@ mod tests {
         acquired_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         waiter.join().unwrap();
         assert!(!root.join(".qdb-rust-database.lock").exists());
+        cleanup_or_keep(root);
+    }
+
+    #[test]
+    fn native_commit_writes_lag_fields_at_questdb_offsets() {
+        let root = scratch_copy("append_probe");
+        let check = |name: &str, version: i64, checksum: i32| {
+            let bytes = fs::read(root.join("db").join(name).join("_txn")).unwrap();
+            let base =
+                i32_at(&bytes, if version & 1 == 0 { 8 } else { 32 }, "base").unwrap() as usize;
+            let record = &bytes[base..];
+            assert_eq!(i64_at(record, 0, "txn").unwrap(), version);
+            assert_eq!(i64_at(record, 80, "seqTxn").unwrap(), 0);
+            assert_eq!(i32_at(record, 88, "lag checksum").unwrap(), checksum);
+            assert_eq!(i64_at(record, 92, "lag counts").unwrap(), 0);
+            assert_eq!(i64_at(record, 100, "lag min").unwrap(), i64::MAX);
+            assert_eq!(i64_at(record, 108, "lag max").unwrap(), i64::MIN);
+        };
+        check("append_probe", 1, 28_599_359);
+        append_fixed_row(
+            &root,
+            "append_probe",
+            &[Scalar::Timestamp(1_577_836_802_000_000), Scalar::Long(30)],
+        )
+        .unwrap();
+        check("append_probe", 2, 28_569_568);
+        crate::create_table_with_layout(
+            &root,
+            "days",
+            &[ColumnDefinition {
+                name: "ts".into(),
+                type_tag: qdb_types::TAG_TIMESTAMP,
+            }],
+            0,
+            qdb_types::PARTITION_BY_DAY,
+        )
+        .unwrap();
+        check("days", 0, 28_629_150);
+        append_fixed_row(&root, "days", &[Scalar::Timestamp(1_577_836_802_000_000)]).unwrap();
+        check("days", 1, 28_599_359);
+        create_table(
+            &root,
+            "ids",
+            &[ColumnDefinition {
+                name: "id".into(),
+                type_tag: qdb_types::TAG_LONG,
+            }],
+        )
+        .unwrap();
+        replace_table_rows(&root, "ids", &[vec![Scalar::Long(7)]]).unwrap();
+        check("ids", 7, 28_420_613);
         cleanup_or_keep(root);
     }
 
@@ -2180,6 +2300,189 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_append_restores_torn_committed_pages_before_decoding() {
+        for name in ["append_probe", "string_probe", "varchar_probe", "tag_probe"] {
+            let root = scratch_copy(name);
+            let dir = root.join("db").join(name);
+            let before = open_table(&root, name).unwrap();
+            let mut row = vec![Scalar::Timestamp(1_577_836_802_000_000)];
+            let files: &[&str] = match name {
+                "append_probe" => {
+                    row.push(Scalar::Long(30));
+                    &["default/ts.d", "default/value.d"]
+                }
+                "tag_probe" => {
+                    row.extend([Scalar::Text("alpha".into()), Scalar::Long(30)]);
+                    &["site.o", "site.c", "site.k", "site.v", "default/site.d"]
+                }
+                _ => {
+                    row.push(Scalar::Text("payload outside the inline area".into()));
+                    &["default/text.i", "default/text.d"]
+                }
+            };
+            let original = files
+                .iter()
+                .map(|file| fs::read(dir.join(file)).unwrap())
+                .collect::<Vec<_>>();
+            let error = append_fixed_row_with_hook(&root, name, &row, |stage| {
+                if stage == AppendStage::TransactionPrepared {
+                    return Err(Error::new("cut"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error.message, "cut");
+            // Model a torn shared block, including bytes belonging to earlier rows.
+            for file in files {
+                write_at(&dir.join(file), 0, &[0xff; 64]).unwrap();
+            }
+            for _ in 0..2 {
+                let recovered = open_table(&root, name).unwrap();
+                assert_eq!(recovered.txn, before.txn);
+                assert_eq!(recovered.columns, before.columns);
+                assert_eq!(recovered.symbol_maps, before.symbol_maps);
+            }
+            for (file, bytes) in files.iter().zip(original) {
+                assert_eq!(fs::read(dir.join(file)).unwrap(), bytes, "{file}");
+            }
+            append_fixed_row(&root, name, &row).unwrap();
+            let retried = open_table(&root, name).unwrap();
+            assert_eq!(retried.txn.txn, before.txn.txn + 1);
+            assert_eq!(retried.row_count(), before.row_count() + 1);
+            for (column, expected) in retried.columns.iter().zip(&row) {
+                assert_eq!(column.last(), Some(expected));
+            }
+            cleanup_or_keep(root);
+        }
+    }
+
+    #[test]
+    fn append_recovery_survives_process_kill_at_persistence_boundaries() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        const ROOT: &str = "QDB_TEST_APPEND_ROOT";
+        const POINT: &str = "QDB_TEST_APPEND_POINT";
+        let row = [
+            Scalar::Timestamp(1_577_836_802_000_000),
+            Scalar::Text("alpha".into()),
+            Scalar::Long(30),
+        ];
+        if let Some(root) = std::env::var_os(ROOT) {
+            let point = std::env::var(POINT).unwrap();
+            append_fixed_row_with_hook(Path::new(&root), "tag_probe", &row, |stage| {
+                if format!("{stage:?}") == point {
+                    println!("\nREADY");
+                    std::io::stdout().flush().unwrap();
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    panic!("parent did not kill writer");
+                }
+                Ok(())
+            })
+            .unwrap();
+            panic!("unreached stage {point}");
+        }
+
+        use AppendStage::*;
+        for (stage, published) in [
+            (IntentPrepared, false),
+            (IntentPublished, false),
+            (SymbolChars, false),
+            (SymbolOffsets, false),
+            (SymbolIndexValues, false),
+            (SymbolIndexHeader, false),
+            (SymbolIndexEntry, false),
+            (ColumnData, false),
+            (Columns, false),
+            (TransactionPrepared, false),
+            (TransactionRenamed, false),
+            (TransactionRenamed, true),
+            (Transaction, true),
+        ] {
+            let root = scratch_copy("tag_probe");
+            let dir = root.join("db/tag_probe");
+            let txn = fs::read(dir.join("_txn")).unwrap();
+            let before = open_table(&root, "tag_probe").unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "writer::tests::append_recovery_survives_process_kill_at_persistence_boundaries", "--nocapture"])
+                .env(ROOT, &root)
+                .env(POINT, format!("{stage:?}"))
+                .stdout(Stdio::piped())
+                .spawn().unwrap();
+            let ready = BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .any(|line| line.unwrap() == "READY");
+            if ready {
+                child.kill().unwrap();
+            }
+            let status = child.wait().unwrap();
+            assert!(ready && !status.success(), "{stage:?}: {status}");
+            if stage == TransactionRenamed && !published {
+                // A power loss before fsync(dir) can lose the last rename.
+                write_synced(&dir.join("_txn"), &txn).unwrap();
+            }
+            for _ in 0..2 {
+                crate::recover_data_directory(&root).unwrap();
+                assert!(!dir.join(APPEND_INTENT_FILE).exists(), "{stage:?}");
+                assert!(!dir.join(APPEND_TXN_TEMPORARY).exists());
+                assert!(!dir.join(".qdb-rust-append-intent.tmp").exists());
+                let table = open_table(&root, "tag_probe").unwrap();
+                assert_eq!(
+                    table.row_count(),
+                    before.row_count() + usize::from(published)
+                );
+                if !published {
+                    assert_eq!(table.columns, before.columns);
+                    assert_eq!(table.symbol_maps, before.symbol_maps);
+                }
+            }
+            if !published {
+                append_fixed_row(&root, "tag_probe", &row).unwrap();
+            }
+            let table = open_table(&root, "tag_probe").unwrap();
+            assert_eq!(table.txn.txn, before.txn.txn + 1);
+            assert_eq!(table.txn.symbol_counts, [3]);
+            assert_eq!(table.columns[1].last(), Some(&row[1]));
+            assert_eq!(table.columns[2].last(), Some(&row[2]));
+            cleanup_or_keep(root);
+        }
+    }
+
+    #[test]
+    fn corrupt_or_stale_undo_never_overwrites_a_table() {
+        let root = scratch_copy("append_probe");
+        let dir = root.join("db/append_probe");
+        let row = [Scalar::Timestamp(1_577_836_802_000_000), Scalar::Long(30)];
+        append_fixed_row_with_hook(&root, "append_probe", &row, |stage| {
+            if stage == AppendStage::Columns {
+                return Err(Error::new("cut"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        let intent = dir.join(APPEND_INTENT_FILE);
+        let valid = fs::read(&intent).unwrap();
+        let data = dir.join("default/value.d");
+        let pending = fs::read(&data).unwrap();
+        let mut corrupt = valid.clone();
+        corrupt[50] ^= 1;
+        for invalid in [&corrupt[..], &valid[..8], &valid[..valid.len() - 1]] {
+            fs::write(&intent, invalid).unwrap();
+            assert!(open_table(&root, "append_probe").is_err());
+            assert!(append_fixed_row(&root, "append_probe", &row).is_err());
+            assert_eq!(fs::read(&data).unwrap(), pending);
+            assert_eq!(fs::read(&intent).unwrap(), invalid);
+        }
+        fs::write(&intent, &valid).unwrap();
+        append_fixed_row(&root, "append_probe", &row).unwrap();
+        append_fixed_row(&root, "append_probe", &row).unwrap();
+        let committed = fs::read(&data).unwrap();
+        fs::write(&intent, valid).unwrap();
+        assert!(open_table(&root, "append_probe").is_err());
+        assert_eq!(fs::read(&data).unwrap(), committed);
+        cleanup_or_keep(root);
+    }
+
+    #[test]
     fn restores_symbol_indexes_after_interrupted_append() {
         for stage_to_fail in [
             AppendStage::SymbolChars,
@@ -2260,6 +2563,89 @@ mod tests {
             .message
             .contains("interrupted before _txn publication"));
         assert!(table_dir.join(APPEND_INTENT_FILE).exists());
+        cleanup_or_keep(root);
+    }
+
+    #[test]
+    fn committed_append_is_not_reported_as_failed_when_cleanup_must_retry() {
+        let root = scratch_copy("append_probe");
+        let dir = root.join("db/append_probe");
+        let temporary = dir.join(APPEND_TXN_TEMPORARY);
+        let row = [Scalar::Timestamp(1_577_836_802_000_000), Scalar::Long(30)];
+        append_fixed_row_with_hook(&root, "append_probe", &row, |stage| {
+            if stage == AppendStage::Transaction {
+                // Force the first unlink to fail after durable publication.
+                fs::create_dir(&temporary).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(dir.join(APPEND_INTENT_FILE).exists());
+        fs::remove_dir(&temporary).unwrap();
+        for _ in 0..2 {
+            let table = open_table(&root, "append_probe").unwrap();
+            assert_eq!(table.row_count(), 3);
+            assert_eq!(table.columns[1][2], row[1]);
+            assert!(!dir.join(APPEND_INTENT_FILE).exists());
+        }
+        cleanup_or_keep(root);
+    }
+
+    #[test]
+    fn repeated_recovery_restores_multi_block_payload_and_offsets_in_a_partition() {
+        let root = scratch_copy("append_probe");
+        let name = "messages";
+        let ts = Scalar::Timestamp(1_577_836_802_000_000);
+        crate::create_table_with_rows(
+            &root,
+            name,
+            &[
+                ColumnDefinition {
+                    name: "ts".into(),
+                    type_tag: qdb_types::TAG_TIMESTAMP,
+                },
+                ColumnDefinition {
+                    name: "message".into(),
+                    type_tag: qdb_types::TAG_STRING,
+                },
+            ],
+            0,
+            qdb_types::PARTITION_BY_DAY,
+            &[vec![ts.clone(), Scalar::Text("x".repeat(3000))]],
+        )
+        .unwrap();
+        let dir = root.join("db/messages");
+        let partition = dir.join("2020-01-01");
+        let payload = partition.join("message.d");
+        let offsets = partition.join("message.i");
+        let before = open_table(&root, name).unwrap();
+        let original = fs::read(&payload).unwrap();
+        let index = fs::read(&offsets).unwrap();
+        let row = [ts, Scalar::Text("🛰".repeat(5000))];
+        let error = append_fixed_row_with_hook(&root, name, &row, |stage| {
+            if stage == AppendStage::ColumnIndex {
+                return Err(Error::new("cut"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.message, "cut");
+        assert!(fs::metadata(&payload).unwrap().len() > original.len() as u64);
+        let intent = fs::read(dir.join(APPEND_INTENT_FILE)).unwrap();
+        // A second interruption after restoring one file and only part of the next.
+        write_synced(&payload, &original).unwrap();
+        write_at(&offsets, 8, &[0xff; 4]).unwrap();
+        undo::recover(&dir, &intent).unwrap();
+        assert!(dir.join(APPEND_INTENT_FILE).exists());
+        assert_eq!(open_table(&root, name).unwrap().columns, before.columns);
+        assert_eq!(fs::read(payload).unwrap(), original);
+        assert_eq!(fs::read(offsets).unwrap(), index);
+        append_fixed_row(&root, name, &row).unwrap();
+        let table = open_table(&root, name).unwrap();
+        assert_eq!(
+            table.columns[1],
+            [before.columns[1][0].clone(), row[1].clone()]
+        );
         cleanup_or_keep(root);
     }
 

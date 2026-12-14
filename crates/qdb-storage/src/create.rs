@@ -75,6 +75,7 @@ pub fn create_table_with_rows(
     let db_dir = data_dir.join("db");
     fs::create_dir_all(&db_dir)
         .map_err(|error| Error::new(format!("cannot create {}: {error}", db_dir.display())))?;
+    sync_directory(data_dir)?;
     let _lock = CreateLock::acquire(&db_dir)?;
     let destination = db_dir.join(table_name);
     if destination.exists() {
@@ -256,6 +257,7 @@ fn write_table_files(
                 write_synced(&partition.join(format!("{}.i", column.name)), &[])?;
             }
         }
+        sync_directory(&partition)?;
     }
     Ok(())
 }
@@ -335,21 +337,7 @@ fn write_txn_record(bytes: &mut [u8], base: usize, symbol_columns: usize, partit
         put_i32(bytes, base + 136 + index * 8, 0);
     }
     put_i32(bytes, base + 132 + symbol_columns * 8, partitions_size); // Partition table size.
-    put_i64(bytes, base + 72, 0); // Sequence txn.
-    let checksum = [i64::MAX, i64::MIN, 0_i64, 0, 0, 0]
-        .into_iter()
-        .fold(0_i64, |value, item| {
-            value.wrapping_mul(31).wrapping_add(item)
-        });
-    put_i32(
-        bytes,
-        base + 80,
-        (checksum ^ ((checksum as u64 >> 32) as i64)) as i32,
-    );
-    put_i32(bytes, base + 84, 0); // Lag txn count.
-    put_i32(bytes, base + 88, 0); // Lag row count.
-    put_i64(bytes, base + 92, i64::MAX);
-    put_i64(bytes, base + 100, i64::MIN);
+    crate::txn::write_non_wal_lag(&mut bytes[base..], 0);
     if partitions_size > 0 {
         let at = base + 136 + symbol_columns * 8;
         put_i64(bytes, at, 0); // Empty default partition timestamp.

@@ -38,3 +38,17 @@ single two-row `INSERT ... VALUES (...), (...)` statement. QuestDB 10.1.0
 opened an isolated copy and returned both rows, including the UTF-8 text with a
 comma. The complete `/exec` response is `multi_values_oracle.json`; its SQL is
 `SELECT id, article_id, body FROM comments ORDER BY id`.
+
+`oracle/recovery_crossopen.json` contains the live QuestDB 10.1.0 responses
+after a simulated torn block, recovery and one retry. To produce the four
+Rust directories under `target/`, run
+
+```bash
+QDB_APPEND_KEEP=1 cargo test -p qdb-storage interrupted_append_restores_torn_committed_pages_before_decoding -- --nocapture
+```
+
+Query each directory with the Rust server. Copy the recovered tables to
+fresh reference roots before starting QuestDB. Keep `tag_probe` separate
+from `append_probe` because both fixtures have table ID 8. For each query
+in the capture compare `columns`, `timestamp`, `dataset` and `count`. Never
+let both servers write to the same directory.

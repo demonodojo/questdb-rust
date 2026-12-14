@@ -170,6 +170,77 @@ fn correlated_in_with_reused_alias_over_postgres_wire() {
 }
 
 #[test]
+fn startup_recovers_before_listening_and_parse_errors_abort_pending_writes() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("qdb-recovery-restart-{}", std::process::id()));
+    qdb_storage::create_table_with_rows(
+        &root,
+        "events",
+        &[qdb_storage::ColumnDefinition {
+            name: "id".into(),
+            type_tag: qdb_types::TAG_INT,
+        }],
+        -1,
+        qdb_types::PARTITION_BY_NONE,
+        &[vec![qdb_types::Scalar::Int(1)]],
+    )
+    .unwrap();
+    let table = root.join("db/events");
+    let intent = table.join(".qdb-rust-append.intent");
+    let version = qdb_storage::open_table(&root, "events").unwrap().txn.txn;
+    std::fs::write(
+        &intent,
+        [version.to_le_bytes().as_slice(), b"QDBS"].concat(),
+    )
+    .unwrap();
+    std::fs::write(table.join(".qdb-rust-txn.tmp"), b"incomplete").unwrap();
+    std::fs::rename(root.join("db"), root.join(".qdb-rust-db-old")).unwrap();
+    std::fs::create_dir(root.join(".qdb-rust-db-new")).unwrap();
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let mut server = RunningServer::start(&root, &address);
+    let mut connection = connect(&address, &mut server);
+    assert!(table.is_dir());
+    assert!(!intent.exists());
+    assert!(!table.join(".qdb-rust-txn.tmp").exists());
+    assert!(!root.join(".qdb-rust-db-new").exists());
+
+    for (sql, status, error) in [
+        ("BEGIN", b'T', false),
+        ("INSERT INTO events VALUES (2)", b'T', false),
+        ("SELECT 'unterminated", b'E', true),
+        ("SELECT id FROM events", b'E', true),
+        ("COMMIT", b'I', false),
+        ("BEGIN", b'T', false),
+        ("INSERT INTO events VALUES (3)", b'T', false),
+        ("SAVEPOINT safe", b'T', false),
+        ("INSERT INTO events VALUES (4)", b'T', false),
+        ("INSERT INTO events VALUES (", b'E', true),
+        ("ROLLBACK TO safe", b'T', false),
+        ("COMMIT", b'I', false),
+    ] {
+        let messages = query(&mut connection, sql);
+        assert_eq!(messages.last().unwrap().1, [status], "{sql}: {messages:?}");
+        assert_eq!(
+            messages.iter().any(|(kind, _)| *kind == b'E'),
+            error,
+            "{sql}: {messages:?}"
+        );
+    }
+    server.stop();
+    let mut server = RunningServer::start(&root, &address);
+    let mut connection = connect(&address, &mut server);
+    assert_eq!(
+        selected_ids(&query(&mut connection, "SELECT id FROM events ORDER BY id")),
+        [b"1".to_vec(), b"3".to_vec()]
+    );
+    server.stop();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn create_table_as_select_survives_restart_only_after_commit() {
     let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target")

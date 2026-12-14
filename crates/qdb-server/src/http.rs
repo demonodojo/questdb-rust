@@ -114,7 +114,9 @@ fn route_request(request: &str, data_dir: &Path) -> String {
     let Some(query) = query.and_then(|bytes| String::from_utf8(bytes).ok()) else {
         return json_response(400, "{\"error\":\"missing or invalid query parameter\"}");
     };
-    match execute(data_dir, &query) {
+    let result =
+        qdb_storage::DatabaseLock::shared(data_dir).and_then(|_lock| execute(data_dir, &query));
+    match result {
         Ok(result) => json_response(200, &result_json(&query, &result)),
         Err(error) => {
             let unknown_column = error
@@ -151,7 +153,7 @@ fn result_json(query: &str, result: &QueryResult) -> String {
                 .column_types
                 .get(index)
                 .copied()
-                .map(http_type_name)
+                .map(qdb_types::type_name)
                 .unwrap_or("UNSUPPORTED");
             format!(
                 "{{\"name\":{},\"type\":{}}}",
@@ -180,14 +182,6 @@ fn result_json(query: &str, result: &QueryResult) -> String {
         rows,
         result.rows.len()
     )
-}
-
-fn http_type_name(tag: i32) -> &'static str {
-    if tag == qdb_types::TAG_SYMBOL {
-        "VARCHAR"
-    } else {
-        qdb_types::type_name(tag)
-    }
 }
 
 fn scalar_json(value: &Scalar) -> String {
@@ -321,6 +315,53 @@ mod tests {
     }
 
     #[test]
+    fn query_waits_for_publication_instead_of_recovering_an_active_writer() {
+        use qdb_storage::{create_table_with_rows, ColumnDefinition, DatabaseLock};
+        use std::{fs, path::Path, sync::mpsc};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("qdb-http-publication-{}", std::process::id()));
+        let lock = DatabaseLock::exclusive(&root).unwrap();
+        let columns = [ColumnDefinition {
+            name: "id".into(),
+            type_tag: qdb_types::TAG_INT,
+        }];
+        let create = |id| {
+            create_table_with_rows(
+                &root,
+                "events",
+                &columns,
+                -1,
+                qdb_types::PARTITION_BY_NONE,
+                &[vec![Scalar::Int(id)]],
+            )
+            .unwrap()
+        };
+        create(1);
+        let db = root.join("db");
+        let old = root.join(".qdb-rust-db-old");
+        fs::rename(&db, &old).unwrap();
+        let (sent, received) = mpsc::channel();
+        let reader = root.clone();
+        let worker = thread::spawn(move || {
+            let response = route_request(
+                "GET /exec?query=SELECT+id+FROM+events HTTP/1.1\r\n\r\n",
+                &reader,
+            );
+            sent.send(response).unwrap();
+        });
+        assert!(received.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(!db.exists());
+        create(2);
+        fs::remove_dir_all(old).unwrap();
+        drop(lock);
+        let response = received.recv_timeout(Duration::from_secs(3)).unwrap();
+        worker.join().unwrap();
+        assert!(response.contains(r#""dataset":[[2]]"#), "{response}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn emits_valid_json_for_text_and_non_finite_values() {
         let result = QueryResult {
             columns: vec!["tag".into(), "reading".into()],
@@ -330,7 +371,7 @@ mod tests {
         };
         assert_eq!(
             result_json("select", &result),
-            "{\"query\":\"select\",\"columns\":[{\"name\":\"tag\",\"type\":\"VARCHAR\"},{\"name\":\"reading\",\"type\":\"DOUBLE\"}],\"timestamp\":-1,\"dataset\":[[\"a\\\"β\",null]],\"count\":1}"
+            "{\"query\":\"select\",\"columns\":[{\"name\":\"tag\",\"type\":\"SYMBOL\"},{\"name\":\"reading\",\"type\":\"DOUBLE\"}],\"timestamp\":-1,\"dataset\":[[\"a\\\"β\",null]],\"count\":1}"
         );
     }
 
