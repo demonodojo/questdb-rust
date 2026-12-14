@@ -3166,7 +3166,7 @@ pub fn execute_on(table: &Table, query: &Query) -> Result<QueryResult, Error> {
             return execute_group_key_projection(table, query, items);
         }
         SelectList::Projection(items) => {
-            return execute_projection(table, query, &items.items);
+            return execute_projection(table, query, items);
         }
         SelectList::Star => (0..table.meta.columns.len()).collect::<Vec<_>>(),
         SelectList::Columns(names) => {
@@ -3189,13 +3189,26 @@ pub fn execute_on(table: &Table, query: &Query) -> Result<QueryResult, Error> {
         }
         row_ids.push(row);
     }
+    let mut designated_timestamp = table.meta.timestamp_index;
     if !query.order_by.is_empty() {
         let mut keys = Vec::with_capacity(query.order_by.len());
         for order in &query.order_by {
-            let index = table
-                .column_index(&order.column)
+            let alias_index = match &query.columns {
+                SelectList::Columns(columns) => columns
+                    .iter()
+                    .position(|column| {
+                        column.has_alias && column.label.eq_ignore_ascii_case(&order.column)
+                    })
+                    .map(|index| projection[index]),
+                _ => None,
+            };
+            let index = alias_index
+                .or_else(|| table.column_index(&order.column))
                 .ok_or_else(|| Error::new(format!("unknown ORDER BY column `{}`", order.column)))?;
             keys.push((index, table.meta.columns[index].tag, order.descending));
+        }
+        if keys[0].0 as i32 != designated_timestamp {
+            designated_timestamp = -1;
         }
         row_ids.sort_by(|a, b| {
             for (index, tag, descending) in &keys {
@@ -3219,7 +3232,13 @@ pub fn execute_on(table: &Table, query: &Query) -> Result<QueryResult, Error> {
     }
     let columns = projection
         .iter()
-        .map(|index| table.meta.columns[*index].name.clone())
+        .enumerate()
+        .map(|(output, index)| match &query.columns {
+            SelectList::Columns(columns) if columns[output].has_alias => {
+                columns[output].label.clone()
+            }
+            _ => table.meta.columns[*index].name.clone(),
+        })
         .collect();
     let mut rows = Vec::with_capacity(row_ids.len());
     for row in row_ids {
@@ -3235,7 +3254,7 @@ pub fn execute_on(table: &Table, query: &Query) -> Result<QueryResult, Error> {
         .collect();
     let timestamp_index = projection
         .iter()
-        .position(|index| *index as i32 == table.meta.timestamp_index)
+        .position(|index| *index as i32 == designated_timestamp)
         .map_or(-1, |index| index as i32);
     Ok(QueryResult {
         columns,
@@ -3245,7 +3264,12 @@ pub fn execute_on(table: &Table, query: &Query) -> Result<QueryResult, Error> {
     })
 }
 
-fn execute_projection(table: &Table, query: &Query, items: &[Proj]) -> Result<QueryResult, Error> {
+fn execute_projection(
+    table: &Table,
+    query: &Query,
+    projection: &ProjectionList,
+) -> Result<QueryResult, Error> {
+    let items = &projection.items;
     let resolved = items
         .iter()
         .map(|item| {
@@ -3255,6 +3279,13 @@ fn execute_projection(table: &Table, query: &Query, items: &[Proj]) -> Result<Qu
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let column_types = resolved
+        .iter()
+        .map(|item| match item {
+            ResolvedProj::Column { index } => table.meta.columns[*index].tag,
+            _ => item.expr_tag(),
+        })
+        .collect::<Vec<_>>();
     validate_regexp_replace_arguments(&resolved)?;
     let mut row_ids = Vec::new();
     for row in 0..table.row_count() {
@@ -3270,12 +3301,15 @@ fn execute_projection(table: &Table, query: &Query, items: &[Proj]) -> Result<Qu
             reject_negative_substring(table, *row, item)?;
         }
     }
+    let mut designated_timestamp = table.meta.timestamp_index;
     if !query.order_by.is_empty() {
         fill_timestamp_sequences(table, &resolved, &row_ids);
         let mut keys = Vec::with_capacity(query.order_by.len());
         for order in &query.order_by {
-            if let Some(index) = resolved.iter().position(|item| {
-                item.expr_label()
+            if let Some(index) = resolved.iter().enumerate().position(|(index, item)| {
+                projection.column_aliases[index]
+                    .as_deref()
+                    .or_else(|| item.expr_label())
                     .is_some_and(|label| label.eq_ignore_ascii_case(&order.column))
             }) {
                 keys.push(OrderKey::Expr(index, order.descending));
@@ -3289,6 +3323,16 @@ fn execute_projection(table: &Table, query: &Query, items: &[Proj]) -> Result<Qu
                 table.meta.columns[index].tag,
                 order.descending,
             ));
+        }
+        let first_source_column = match keys[0] {
+            OrderKey::Column(index, ..) => Some(index),
+            OrderKey::Expr(index, _) => match resolved[index] {
+                ResolvedProj::Column { index } => Some(index),
+                _ => None,
+            },
+        };
+        if first_source_column.map(|index| index as i32) != Some(designated_timestamp) {
+            designated_timestamp = -1;
         }
         let mut order_error = None;
         row_ids.sort_by(|a, b| {
@@ -3304,9 +3348,8 @@ fn execute_projection(table: &Table, query: &Query, items: &[Proj]) -> Result<Qu
                     )),
                     OrderKey::Expr(index, _) => eval_checked(table, *a, &resolved[*index])
                         .and_then(|left| {
-                            eval_checked(table, *b, &resolved[*index]).map(|right| {
-                                compare_asc(&left, &right, resolved[*index].expr_tag())
-                            })
+                            eval_checked(table, *b, &resolved[*index])
+                                .map(|right| compare_asc(&left, &right, column_types[*index]))
                         }),
                 };
                 let mut ordering = match ordering {
@@ -3338,7 +3381,7 @@ fn execute_projection(table: &Table, query: &Query, items: &[Proj]) -> Result<Qu
     if query.order_by.is_empty() {
         fill_timestamp_sequences(table, &resolved, &row_ids);
     }
-    let columns = resolved
+    let mut columns = resolved
         .iter()
         .map(|item| match item {
             ResolvedProj::Column { index, .. } => table.meta.columns[*index].name.clone(),
@@ -3468,7 +3511,12 @@ fn execute_projection(table: &Table, query: &Query, items: &[Proj]) -> Result<Qu
             | ResolvedProj::Greatest { label, .. }
             | ResolvedProj::Least { label, .. } => label.clone(),
         })
-        .collect();
+        .collect::<Vec<_>>();
+    for (column, alias) in columns.iter_mut().zip(&projection.column_aliases) {
+        if let Some(alias) = alias {
+            column.clone_from(alias);
+        }
+    }
     let mut rows = Vec::with_capacity(row_ids.len());
     for row in row_ids {
         let mut values = Vec::with_capacity(resolved.len());
@@ -3481,13 +3529,10 @@ fn execute_projection(table: &Table, query: &Query, items: &[Proj]) -> Result<Qu
         }
         rows.push(values);
     }
-    let column_types = resolved.iter().map(ResolvedProj::expr_tag).collect();
-    let timestamp_index = items
+    let timestamp_index = resolved
         .iter()
         .position(|item| match item {
-            Proj::Column(name) => table
-                .column_index(name)
-                .is_some_and(|index| index as i32 == table.meta.timestamp_index),
+            ResolvedProj::Column { index } => *index as i32 == designated_timestamp,
             _ => false,
         })
         .map_or(-1, |index| index as i32);
@@ -19934,7 +19979,10 @@ fn execute_group_key_projection(
         .map(|(index, item)| match item {
             Proj::Column(name) => Ok(SelectedGroupKey {
                 name: Some(name.clone()),
-                label: name.clone(),
+                label: projection.column_aliases[index]
+                    .as_ref()
+                    .unwrap_or(name)
+                    .clone(),
                 position: projection.positions[index],
                 operand: FilterOperand::Projection(Box::new(Proj::Column(name.clone()))),
             }),

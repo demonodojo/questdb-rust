@@ -5,8 +5,8 @@ use qdb_sql::{
     QueryResult,
 };
 use qdb_storage::{
-    append_fixed_row, create_table, create_table_with_layout, drop_table, open_table,
-    replace_table_rows, replace_table_schema, ColumnDefinition, ColumnMeta, Table,
+    append_fixed_row, create_table, create_table_with_layout, create_table_with_rows, drop_table,
+    open_table, replace_table_rows, replace_table_schema, ColumnDefinition, ColumnMeta, Table,
 };
 use qdb_types::{
     Error, Scalar, TAG_BOOLEAN, TAG_BYTE, TAG_CHAR, TAG_DATE, TAG_DOUBLE, TAG_FLOAT, TAG_INT,
@@ -4128,6 +4128,11 @@ fn serializable_read_targets(
     };
     for statement in statements {
         let statement = statement.trim();
+        if is_create(statement) && find_keyword_outside(statement, 0, "as").is_some() {
+            // A CTAS source may read several tables or contain nested queries.
+            reads_all = true;
+            continue;
+        }
         if !statement
             .get(..6)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("select"))
@@ -6167,7 +6172,22 @@ fn create_staging_database(data_dir: &Path) -> Result<PathBuf, Error> {
     Ok(staging_root)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DatabasePublication {
+    SnapshotStaged,
+    PreviousPreserved,
+    SnapshotPublished,
+}
+
 fn publish_staged_database(data_dir: &Path, staging_root: &Path) -> Result<(), Error> {
+    publish_staged_database_with_hook(data_dir, staging_root, |_| {})
+}
+
+fn publish_staged_database_with_hook(
+    data_dir: &Path,
+    staging_root: &Path,
+    mut after_sync: impl FnMut(DatabasePublication),
+) -> Result<(), Error> {
     let database = data_dir.join("db");
     let stage_db = staging_root.join("db");
     let stage_new = data_dir.join(".qdb-rust-db-new");
@@ -6188,6 +6208,7 @@ fn publish_staged_database(data_dir: &Path, staging_root: &Path) -> Result<(), E
         let _ = fs::remove_dir_all(staging_root);
         return Err(error);
     }
+    after_sync(DatabasePublication::SnapshotStaged);
     fs::remove_dir_all(staging_root)
         .map_err(|error| Error::new(format!("cannot remove transaction staging root: {error}")))?;
     if let Err(error) = fs::rename(&database, &old)
@@ -6197,6 +6218,7 @@ fn publish_staged_database(data_dir: &Path, staging_root: &Path) -> Result<(), E
         let _ = qdb_storage::recover_data_directory(data_dir);
         return Err(error);
     }
+    after_sync(DatabasePublication::PreviousPreserved);
     if let Err(error) = fs::rename(&stage_new, &database)
         .map_err(|e| Error::new(format!("cannot publish transaction database: {e}")))
         .and_then(|_| sync_directory(data_dir))
@@ -6204,6 +6226,7 @@ fn publish_staged_database(data_dir: &Path, staging_root: &Path) -> Result<(), E
         let _ = qdb_storage::recover_data_directory(data_dir);
         return Err(error);
     }
+    after_sync(DatabasePublication::SnapshotPublished);
     fs::remove_dir_all(&old).map_err(|error| {
         Error::new(format!("cannot remove previous database snapshot: {error}"))
     })?;
@@ -8270,7 +8293,7 @@ fn execute_one_at(
         return Ok(empty_result());
     }
     if is_create(sql) {
-        return execute_create(data_dir, sql);
+        return execute_create(data_dir, sql, transaction_timestamp);
     }
     if is_alter(sql) {
         return execute_alter(data_dir, sql);
@@ -8675,7 +8698,11 @@ fn rewrite_transaction_timestamp(sql: &str, timestamp_micros: i64) -> String {
     rewritten
 }
 
-fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
+fn execute_create(
+    data_dir: &Path,
+    sql: &str,
+    transaction_timestamp: Option<i64>,
+) -> Result<QueryResult, Error> {
     let lower = sql.to_ascii_lowercase();
     let mut at = skip_keyword(&lower, 0, "create")?;
     if lower[at..].trim_start().starts_with("index")
@@ -8699,8 +8726,17 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     }
     let open = skip_space(sql, name_end);
     if sql.as_bytes().get(open) != Some(&b'(') {
-        if lower[open..].starts_with("as") {
-            return Err(Error::new("CREATE TABLE AS SELECT is not implemented"));
+        if find_keyword_outside(sql, open, "as") == Some(open) {
+            let select_open = skip_space(sql, open + 2);
+            let (select, tail_start) = parenthesized(sql, select_open)?;
+            return execute_create_as_select(
+                data_dir,
+                &table_name,
+                if_not_exists,
+                select,
+                &sql[tail_start..],
+                transaction_timestamp,
+            );
         }
         return Err(Error::new("CREATE TABLE requires a column list"));
     }
@@ -8842,7 +8878,7 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
             type_tag,
         });
     }
-    let (timestamp_index, partition_by) = parse_create_table_tail(&sql[end..], &columns)?;
+    let (timestamp_index, partition_by) = parse_create_table_tail(&sql[end..], &columns, -1)?;
     for (names, constraint_name, (deferrable, initially_deferred)) in unique_columns {
         let name = names.join("_");
         let constraint_name =
@@ -9055,6 +9091,64 @@ fn execute_create(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
         }
         Err(error) => Err(error),
     }
+}
+
+fn execute_create_as_select(
+    data_dir: &Path,
+    table_name: &str,
+    if_not_exists: bool,
+    select: &str,
+    tail: &str,
+    transaction_timestamp: Option<i64>,
+) -> Result<QueryResult, Error> {
+    if data_dir.join("db").join(table_name).exists() {
+        return if if_not_exists {
+            Ok(empty_result())
+        } else {
+            Err(Error::new(format!("table `{table_name}` already exists")))
+        };
+    }
+    let select = select.trim();
+    skip_keyword(select, 0, "select")?;
+    let mut selected = execute_one_at(data_dir, select, transaction_timestamp)?;
+    // SELECT exposes a designated timestamp even when scanning it backwards.
+    // Creation can inherit it only from an ascending cursor.
+    let mut inferred_timestamp = selected.timestamp_index;
+    if inferred_timestamp >= 0
+        && parse_query(select)
+            .is_ok_and(|query| query.order_by.first().is_some_and(|order| order.descending))
+    {
+        inferred_timestamp = -1;
+    }
+    let columns = selected
+        .columns
+        .into_iter()
+        .zip(selected.column_types)
+        .map(|(name, type_tag)| ColumnDefinition {
+            name: name.to_ascii_lowercase(),
+            type_tag,
+        })
+        .collect::<Vec<_>>();
+    let (timestamp_index, partition_by) =
+        parse_create_table_tail(tail, &columns, inferred_timestamp)?;
+    if partition_by != qdb_types::PARTITION_BY_NONE {
+        let timestamp_index = timestamp_index as usize;
+        selected
+            .rows
+            .sort_by_key(|row| match row.get(timestamp_index) {
+                Some(Scalar::Timestamp(value)) => Some(*value),
+                _ => None,
+            });
+    }
+    create_table_with_rows(
+        data_dir,
+        table_name,
+        &columns,
+        timestamp_index,
+        partition_by,
+        &selected.rows,
+    )?;
+    Ok(empty_result())
 }
 
 fn execute_alter(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
@@ -11489,9 +11583,12 @@ fn remove_schema_defaults(data_dir: &Path, table_name: &str) -> Result<(), Error
 }
 
 /// Parses the QuestDB `CREATE TABLE` tail: `[TIMESTAMP(col)] [PARTITION BY unit]`.
-fn parse_create_table_tail(tail: &str, columns: &[ColumnDefinition]) -> Result<(i32, i32), Error> {
+fn parse_create_table_tail(
+    tail: &str,
+    columns: &[ColumnDefinition],
+    mut timestamp_index: i32,
+) -> Result<(i32, i32), Error> {
     let mut rest = tail.trim();
-    let mut timestamp_index = -1_i32;
     let mut partition_by = qdb_types::PARTITION_BY_NONE;
     if rest.to_ascii_lowercase().starts_with("timestamp") {
         let after = rest["timestamp".len()..].trim_start();
@@ -15249,15 +15346,171 @@ mod tests {
             "{}",
             error.message
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn create_table_as_select_infers_layout_and_publishes_all_rows() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ctas_src (id int, note string, ts timestamp) TIMESTAMP(ts)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "INSERT INTO ctas_src VALUES (1, 'ñ', '2020-12-27T23:59:59Z'), (2, NULL, '2020-12-28T00:00:00Z')",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ctas_copy AS (SELECT id AS k, note, ts FROM ctas_src)",
+        )
+        .unwrap();
+        let copied = execute(&root, "SELECT * FROM ctas_copy").unwrap();
+        assert_eq!(copied.columns, ["k", "note", "ts"]);
+        assert_eq!(copied.column_types, [TAG_INT, TAG_STRING, TAG_TIMESTAMP]);
+        assert_eq!(copied.timestamp_index, 2);
+        assert_eq!(
+            copied.rows,
+            [
+                vec![
+                    Scalar::Int(1),
+                    Scalar::Text("ñ".into()),
+                    Scalar::Timestamp(1_609_113_599_000_000)
+                ],
+                vec![
+                    Scalar::Int(2),
+                    Scalar::Null,
+                    Scalar::Timestamp(1_609_113_600_000_000)
+                ],
+            ]
+        );
+        execute(
+            &root,
+            "CREATE TABLE IF NOT EXISTS ctas_copy AS (SELECT id FROM missing_table)",
+        )
+        .unwrap();
+        assert_eq!(execute(&root, "SELECT * FROM ctas_copy").unwrap(), copied);
+
+        execute(
+            &root,
+            "CREATE TABLE ctas_week AS (SELECT id, ts FROM ctas_src ORDER BY ts DESC) TIMESTAMP(ts) PARTITION BY WEEK",
+        )
+        .unwrap();
+        let weekly = open_table(&root, "ctas_week").unwrap();
+        assert_eq!(weekly.meta.partition_by, qdb_types::PARTITION_BY_WEEK);
+        assert_eq!(weekly.meta.timestamp_index, 1);
+        assert_eq!(weekly.txn.partitions.len(), 2);
+        assert_eq!(weekly.columns[0], [Scalar::Int(1), Scalar::Int(2)]);
+
         let error = execute(
             &root,
-            "CREATE TABLE ctas_copy AS (SELECT x FROM designated_rows)",
+            "CREATE TABLE ctas_infer AS (SELECT id AS k, upper(note) AS label, ts FROM ctas_src ORDER BY k) PARTITION BY DAY",
+        )
+        .unwrap_err();
+        assert!(error
+            .message
+            .contains("partitioning is possible only on tables with designated timestamps"));
+        execute(
+            &root,
+            "CREATE TABLE ctas_infer AS (SELECT id, ts FROM ctas_src) PARTITION BY DAY",
+        )
+        .unwrap();
+        let inferred = open_table(&root, "ctas_infer").unwrap();
+        assert_eq!(inferred.meta.partition_by, qdb_types::PARTITION_BY_DAY);
+        assert_eq!(inferred.meta.timestamp_index, 1);
+        execute(
+            &root,
+            "CREATE TABLE ctas_expr AS (SELECT id AS k, upper(note) AS label, ts FROM ctas_src ORDER BY k) TIMESTAMP(ts) PARTITION BY DAY",
+        )
+        .unwrap();
+        let expression = execute(&root, "SELECT * FROM ctas_expr").unwrap();
+        assert_eq!(expression.columns, ["k", "label", "ts"]);
+        assert_eq!(
+            expression.column_types,
+            [TAG_INT, TAG_STRING, TAG_TIMESTAMP]
+        );
+        assert_eq!(expression.timestamp_index, 2);
+        assert_eq!(expression.rows[0][1], Scalar::Text("Ñ".into()));
+        assert_eq!(expression.rows[1][1], Scalar::Null);
+
+        execute(
+            &root,
+            "CREATE TABLE ctas_order AS (SELECT ts, id FROM ctas_src ORDER BY ts DESC)",
+        )
+        .unwrap();
+        let descending = open_table(&root, "ctas_order").unwrap();
+        assert_eq!(descending.meta.timestamp_index, -1);
+        assert_eq!(descending.columns[1], [Scalar::Int(2), Scalar::Int(1)]);
+
+        let error = execute(
+            &root,
+            "CREATE TABLE ctas_desc AS (SELECT id, ts FROM ctas_src ORDER BY ts DESC) TIMESTAMP(ts)",
         )
         .unwrap_err();
         assert!(
-            error.message.contains("AS SELECT is not implemented"),
-            "{}",
-            error.message
+            error.message.contains("cannot insert rows out of order"),
+            "{error}"
+        );
+        assert!(!root.join("db/ctas_desc").exists());
+        assert!(fs::read_dir(root.join("db")).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".qdb-rust-create-")));
+        execute(
+            &root,
+            "CREATE TABLE ctas_desc AS (SELECT id, note FROM ctas_src WHERE id = 100)",
+        )
+        .unwrap();
+        let empty = execute(&root, "SELECT * FROM ctas_desc").unwrap();
+        assert_eq!(empty.columns, ["id", "note"]);
+        assert_eq!(empty.column_types, [TAG_INT, TAG_STRING]);
+        assert!(empty.rows.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn create_table_as_select_tracks_serializable_source_reads() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE ctas_src (id int); INSERT INTO ctas_src VALUES (1)",
+        )
+        .unwrap();
+        execute(
+            &root,
+            "CREATE TABLE ctas_guard (id int); INSERT INTO ctas_guard VALUES (1)",
+        )
+        .unwrap();
+        let mut reader = Session::new();
+        let mut writer = Session::new();
+        for session in [&mut reader, &mut writer] {
+            session
+                .execute(&root, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .unwrap();
+        }
+        reader
+            .execute(
+                &root,
+                "CREATE TABLE serial_copy AS (SELECT * FROM ctas_src)",
+            )
+            .unwrap();
+        writer.execute(&root, "SELECT id FROM ctas_guard").unwrap();
+        reader
+            .execute(&root, "UPDATE ctas_guard SET id = 2")
+            .unwrap();
+        writer
+            .execute(&root, "INSERT INTO ctas_src VALUES (2)")
+            .unwrap();
+        writer.execute(&root, "COMMIT").unwrap();
+        let error = reader.execute(&root, "COMMIT").unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("40001"), "{error}");
+        assert!(!root.join("db/serial_copy").exists());
+        assert_eq!(
+            open_table(&root, "ctas_guard").unwrap().columns[0],
+            [Scalar::Int(1)]
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -19111,6 +19364,93 @@ mod tests {
         );
         assert_eq!(open_table(&root, "posts").unwrap().row_count(), 1);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transaction_publication_recovers_after_interrupted_rename() {
+        const CHILD_ROOT: &str = "QDB_TEST_PUBLICATION_ROOT";
+        const CHILD_BOUNDARY: &str = "QDB_TEST_PUBLICATION_BOUNDARY";
+        const INTERRUPTED: i32 = 86;
+
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = PathBuf::from(root);
+            let boundary = std::env::var(CHILD_BOUNDARY).unwrap();
+            let mut session = Session::new();
+            session.execute(&root, "BEGIN").unwrap();
+            session
+                .execute(&root, "INSERT INTO original VALUES (2)")
+                .unwrap();
+            session
+                .execute(
+                    &root,
+                    "CREATE TABLE committed_copy AS (SELECT id FROM original)",
+                )
+                .unwrap();
+            let stage = session.transaction_root.as_deref().unwrap();
+            let _guard = qdb_storage::DatabaseLock::exclusive(&root).unwrap();
+            publish_staged_database_with_hook(&root, stage, |phase| {
+                if format!("{phase:?}") == boundary {
+                    // Skip destructors as a real process interruption would.
+                    std::process::exit(INTERRUPTED);
+                }
+            })
+            .unwrap();
+            panic!("publication did not reach {boundary}");
+        }
+
+        for (boundary, committed) in [
+            (DatabasePublication::SnapshotStaged, false),
+            (DatabasePublication::PreviousPreserved, false),
+            (DatabasePublication::SnapshotPublished, true),
+        ] {
+            let root = data_dir();
+            execute(&root, "CREATE TABLE original (id int)").unwrap();
+            execute(&root, "INSERT INTO original VALUES (1)").unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "crud::tests::transaction_publication_recovers_after_interrupted_rename",
+                ])
+                .env(CHILD_ROOT, &root)
+                .env(CHILD_BOUNDARY, format!("{boundary:?}"))
+                .output()
+                .unwrap();
+            assert_eq!(
+                child.status.code(),
+                Some(INTERRUPTED),
+                "{boundary:?}: {child:?}"
+            );
+
+            let mut session = Session::new();
+            let expected = if committed {
+                vec![vec![Scalar::Int(1)], vec![Scalar::Int(2)]]
+            } else {
+                vec![vec![Scalar::Int(1)]]
+            };
+            for _ in 0..2 {
+                assert_eq!(
+                    session
+                        .execute(&root, "SELECT id FROM original ORDER BY id")
+                        .unwrap()
+                        .rows,
+                    expected,
+                );
+                let copy = session.execute(&root, "SELECT id FROM committed_copy ORDER BY id");
+                if committed {
+                    assert_eq!(copy.unwrap().rows, expected);
+                } else {
+                    assert!(copy.unwrap_err().message.contains("was not found"));
+                }
+                assert!(!root.join(".qdb-rust-db-old").exists());
+                assert!(!root.join(".qdb-rust-db-new").exists());
+                assert!(fs::read_dir(&root).unwrap().all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".qdb-rust-txn-stage-")));
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

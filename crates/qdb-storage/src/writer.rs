@@ -3,12 +3,11 @@
 //! Appends fixed-width, STRING, VARCHAR, and SYMBOL values, including new SYMBOL map entries
 //! and bitmap postings, to NONE and ordered timestamp-partitioned tables. Column and map bytes
 //! are synced before publishing a new `_txn` record in the inactive slot. A durable intent
-//! blocks Rust reads and writes after an interrupted, unpublished append; it does not repair
-//! partially changed QuestDB files for direct access by QuestDB itself. WAL and other indexes
-//! remain unsupported.
+//! allows Rust to resume interrupted suffix writes and restore the previous
+//! SYMBOL bitmap indexes before retrying an unpublished append.
 
 use crate::meta::ColumnMeta;
-use crate::table::locate_table;
+use crate::table::{locate_table, open_table_with};
 use crate::txn::PartitionRecord;
 use crate::{create_table, open_table, ColumnDefinition, Table};
 use fs4::fs_std::FileExt;
@@ -32,6 +31,10 @@ const TX_OFFSET_TRANSIENT_ROW_COUNT: usize = 8;
 const TX_OFFSET_MAX_TIMESTAMP: usize = 32;
 const TX_OFFSET_MAP_WRITER_COUNT: usize = 128;
 const APPEND_INTENT_FILE: &str = ".qdb-rust-append.intent";
+const APPEND_SYMBOL_BACKUP: &str = ".qdb-rust-append-symbol-backup";
+const APPEND_TXN_TEMPORARY: &str = ".qdb-rust-txn.tmp";
+const INTENT_SUFFIX_ONLY: &[u8; 4] = b"QDBS";
+const INTENT_INDEX_BACKUP: &[u8; 4] = b"QDBI";
 
 /// Holds an operating-system lock on the data directory without creating a lock file.
 pub struct DatabaseLock {
@@ -81,12 +84,14 @@ impl DatabaseLock {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppendStage {
+    PartitionPrepared,
     SymbolChars,
     SymbolOffsets,
     SymbolIndexValues,
     SymbolIndexEntry,
     SymbolIndexHeader,
     Columns,
+    TransactionPrepared,
     Transaction,
 }
 
@@ -340,15 +345,12 @@ fn append_fixed_row_with_hook(
     values: &[Scalar],
     mut after_stage: impl FnMut(AppendStage) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let table = open_table(data_dir, table_name)?;
-    validate_table(&table, values)?;
+    recover_database_rewrite(data_dir)?;
+    recover_table_rewrite(data_dir, table_name)?;
     let table_dir = locate_table(&StdFs, data_dir, table_name)?;
     let _lock = WriterLock::acquire(&table_dir)?;
-
-    // Re-open after taking the Rust-side lock so concurrent calls in this process cannot
-    // append against the same transaction snapshot.
-    check_append_state(&table_dir, table.txn.txn)?;
-    let table = open_table(data_dir, table_name)?;
+    let table = open_table_with(&StdFs, data_dir, table_name)?;
+    check_append_state(&table_dir, &table)?;
     validate_table(&table, values)?;
     let timestamp = if table.meta.timestamp_index >= 0 {
         let timestamp_index = usize::try_from(table.meta.timestamp_index)
@@ -372,7 +374,12 @@ fn append_fixed_row_with_hook(
     };
     let (partition_dir, row, partitions, fixed_row_count, mut transient_row_count) =
         plan_partition(&table, timestamp)?;
-    ensure_partition_dir(&table_dir, &partition_dir, &table.meta.columns)?;
+    ensure_partition_dir(
+        &table_dir,
+        &partition_dir,
+        &table.meta.columns,
+        &mut after_stage,
+    )?;
 
     let encoded = table
         .meta
@@ -382,7 +389,19 @@ fn append_fixed_row_with_hook(
         .map(|(column, value)| encode_fixed_value(&table, column, value))
         .collect::<Result<Vec<_>, _>>()?;
 
-    create_append_intent(&table_dir, table.txn.txn)?;
+    let changes_symbol_index = table
+        .meta
+        .columns
+        .iter()
+        .zip(values)
+        .any(|(column, value)| match (column.symbol_index, value) {
+            (Some(index), Scalar::Text(symbol)) => !table.symbol_maps[index].contains(symbol),
+            _ => false,
+        });
+    if changes_symbol_index {
+        backup_symbol_indexes(&table_dir, &table)?;
+    }
+    create_append_intent(&table_dir, table.txn.txn, changes_symbol_index)?;
 
     let mut symbol_counts = table.txn.symbol_counts.clone();
     for (column, value) in table.meta.columns.iter().zip(values) {
@@ -418,33 +437,37 @@ fn append_fixed_row_with_hook(
     }
     after_stage(AppendStage::Columns)?;
 
-    if table.meta.partition_by == PARTITION_BY_NONE {
+    let txn_bytes = if table.meta.partition_by == PARTITION_BY_NONE {
         let txn_path = table_dir.join("_txn");
         let txn_bytes = fs::read(&txn_path)
             .map_err(|error| Error::new(format!("cannot read {}: {error}", txn_path.display())))?;
-        publish_txn(
-            &txn_path,
-            &txn_bytes,
+        updated_unpartitioned_txn(
+            txn_bytes,
             &table,
             timestamp.unwrap_or(table.txn.max_timestamp),
             &symbol_counts,
-        )?;
+        )?
     } else {
         transient_row_count = transient_row_count
             .checked_add(1)
             .ok_or_else(|| Error::new("_txn transient row count overflow"))?;
-        publish_partitioned_txn(
-            &table_dir,
+        updated_partitioned_txn(
             &table,
             timestamp.ok_or_else(|| Error::new("partitioned append requires a timestamp"))?,
             fixed_row_count,
             transient_row_count,
             &partitions,
             &symbol_counts,
-        )?;
-    }
+        )?
+    };
+    let temporary = table_dir.join(APPEND_TXN_TEMPORARY);
+    write_synced(&temporary, &txn_bytes)?;
+    after_stage(AppendStage::TransactionPrepared)?;
+    fs::rename(&temporary, table_dir.join("_txn"))
+        .map_err(|error| Error::new(format!("cannot publish _txn: {error}")))?;
+    sync_directory(&table_dir)?;
     after_stage(AppendStage::Transaction)?;
-    remove_append_intent(&table_dir)?;
+    finish_append(&table_dir)?;
     Ok(())
 }
 
@@ -519,22 +542,30 @@ fn ensure_partition_dir(
     table_dir: &Path,
     partition_dir: &str,
     columns: &[ColumnMeta],
+    after_stage: &mut impl FnMut(AppendStage) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let dir = table_dir.join(partition_dir);
     if dir.is_dir() {
         return Ok(());
     }
-    fs::create_dir(&dir)
-        .map_err(|error| Error::new(format!("cannot create partition {partition_dir}: {error}")))?;
+    // A previous attempt may have left this workspace incomplete. No committed
+    // partition refers to it, and each required file is initialized from scratch.
+    let staging = table_dir.join(".qdb-rust-partition-stage");
+    fs::create_dir_all(&staging)
+        .map_err(|error| Error::new(format!("cannot stage partition {partition_dir}: {error}")))?;
     for column in columns {
-        write_synced(&dir.join(format!("{}.d", column.name)), &[])?;
+        write_synced(&staging.join(format!("{}.d", column.name)), &[])?;
         if column.tag == qdb_types::TAG_STRING {
-            write_synced(&dir.join(format!("{}.i", column.name)), &[0; 8])?;
+            write_synced(&staging.join(format!("{}.i", column.name)), &[0; 8])?;
         } else if column.tag == qdb_types::TAG_VARCHAR {
-            write_synced(&dir.join(format!("{}.i", column.name)), &[])?;
+            write_synced(&staging.join(format!("{}.i", column.name)), &[])?;
         }
     }
-    sync_directory(&dir)?;
+    sync_directory(&staging)?;
+    after_stage(AppendStage::PartitionPrepared)?;
+    fs::rename(&staging, &dir).map_err(|error| {
+        Error::new(format!("cannot publish partition {partition_dir}: {error}"))
+    })?;
     sync_directory(table_dir)
 }
 
@@ -550,51 +581,144 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         .map_err(|error| Error::new(format!("cannot persist {}: {error}", path.display())))
 }
 
-fn create_append_intent(table_dir: &Path, version: i64) -> Result<(), Error> {
-    let path = table_dir.join(APPEND_INTENT_FILE);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|error| Error::new(format!("cannot create append intent: {error}")))?;
-    file.write_all(&version.to_le_bytes())
-        .and_then(|_| file.sync_all())
-        .map_err(|error| Error::new(format!("cannot persist append intent: {error}")))?;
+fn create_append_intent(
+    table_dir: &Path,
+    version: i64,
+    changes_symbol_index: bool,
+) -> Result<(), Error> {
+    let mut bytes = version.to_le_bytes().to_vec();
+    bytes.extend_from_slice(if changes_symbol_index {
+        INTENT_INDEX_BACKUP
+    } else {
+        INTENT_SUFFIX_ONLY
+    });
+    let temporary = table_dir.join(".qdb-rust-append-intent.tmp");
+    write_synced(&temporary, &bytes)?;
+    fs::rename(&temporary, table_dir.join(APPEND_INTENT_FILE))
+        .map_err(|error| Error::new(format!("cannot publish append intent: {error}")))?;
     sync_directory(table_dir)
 }
 
-pub(crate) fn check_append_state(table_dir: &Path, current_version: i64) -> Result<(), Error> {
+fn symbol_index_file_names(table: &Table) -> Result<Vec<String>, Error> {
+    let mut names = Vec::new();
+    for column in &table.meta.columns {
+        if column.symbol_index.is_none() {
+            continue;
+        }
+        if column.name.contains(['/', '\\']) || matches!(column.name.as_str(), "." | "..") {
+            return Err(Error::new("invalid SYMBOL column name in metadata"));
+        }
+        names.push(format!("{}.k", column.name));
+        names.push(format!("{}.v", column.name));
+    }
+    Ok(names)
+}
+
+fn copy_synced(from: &Path, to: &Path) -> Result<(), Error> {
+    fs::copy(from, to)
+        .and_then(|_| std::fs::File::open(to)?.sync_all())
+        .map_err(|error| {
+            Error::new(format!(
+                "cannot copy {} to {}: {error}",
+                from.display(),
+                to.display()
+            ))
+        })
+}
+
+fn backup_symbol_indexes(table_dir: &Path, table: &Table) -> Result<(), Error> {
+    let backup = table_dir.join(APPEND_SYMBOL_BACKUP);
+    fs::create_dir_all(&backup)
+        .map_err(|error| Error::new(format!("cannot create SYMBOL index backup: {error}")))?;
+    for name in symbol_index_file_names(table)? {
+        copy_synced(&table_dir.join(&name), &backup.join(name))?;
+    }
+    sync_directory(&backup)
+}
+
+fn restore_symbol_indexes(table_dir: &Path, table: &Table) -> Result<(), Error> {
+    let backup = table_dir.join(APPEND_SYMBOL_BACKUP);
+    let names = symbol_index_file_names(table)?;
+    if names.is_empty() || names.iter().any(|name| !backup.join(name).is_file()) {
+        return Err(Error::new(
+            "append recovery required: SYMBOL index backup is incomplete",
+        ));
+    }
+    for name in names {
+        copy_synced(&backup.join(&name), &table_dir.join(name))?;
+    }
+    sync_directory(table_dir)
+}
+
+pub(crate) fn recover_pending_append(
+    data_dir: &Path,
+    table_name: &str,
+    table_dir: &Path,
+) -> Result<Option<Table>, Error> {
+    let pending = table_dir
+        .join(APPEND_INTENT_FILE)
+        .try_exists()
+        .map_err(|error| Error::new(format!("cannot inspect append intent: {error}")))?;
+    if !pending {
+        return Ok(None);
+    }
+    let _lock = WriterLock::acquire(table_dir)?;
+    let table = open_table_with(&StdFs, data_dir, table_name)?;
+    check_append_state(table_dir, &table)?;
+    Ok(Some(table))
+}
+
+fn check_append_state(table_dir: &Path, table: &Table) -> Result<(), Error> {
     let path = table_dir.join(APPEND_INTENT_FILE);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(Error::new(format!("cannot read append intent: {error}"))),
     };
-    if bytes.len() != 8 {
-        return Err(Error::new(
-            "append recovery required: append intent is malformed; table writes are disabled",
-        ));
-    }
-    let base_version = i64::from_le_bytes(bytes.try_into().unwrap());
-    if current_version == base_version {
-        return Err(Error::new(
-            "append recovery required: an append was interrupted before _txn publication; table writes are disabled",
-        ));
-    }
-    if current_version <= base_version {
+    let (base, kind) =
+        match bytes.split_first_chunk::<8>() {
+            Some((base, kind @ ([] | b"QDBS" | b"QDBI"))) => (base, kind),
+            _ => return Err(Error::new(
+                "append recovery required: append intent is malformed; table writes are disabled",
+            )),
+        };
+    let base_version = i64::from_le_bytes(*base);
+    if table.txn.txn == base_version {
+        if kind == INTENT_INDEX_BACKUP {
+            restore_symbol_indexes(table_dir, table)?;
+        } else if kind != INTENT_SUFFIX_ONLY && !table.txn.symbol_counts.is_empty() {
+            return Err(Error::new(
+                "append recovery required: an append was interrupted before _txn publication; table writes are disabled",
+            ));
+        }
+        // The committed row count bounds each column read. The next append
+        // writes from that same boundary, including the variable-width offsets.
+    } else if base_version.checked_add(1) != Some(table.txn.txn) {
         return Err(Error::new(
             "append recovery required: _txn does not match the pending append intent; table writes are disabled",
         ));
     }
-    remove_append_intent(table_dir)
+    finish_append(table_dir)
 }
 
-fn remove_append_intent(table_dir: &Path) -> Result<(), Error> {
+fn finish_append(table_dir: &Path) -> Result<(), Error> {
+    match fs::remove_file(table_dir.join(APPEND_TXN_TEMPORARY)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::new(format!("cannot remove staged _txn: {error}"))),
+    }
     let path = table_dir.join(APPEND_INTENT_FILE);
     match fs::remove_file(&path) {
+        Ok(()) => sync_directory(table_dir)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::new(format!("cannot remove append intent: {error}"))),
+    }
+    match fs::remove_dir_all(table_dir.join(APPEND_SYMBOL_BACKUP)) {
         Ok(()) => sync_directory(table_dir),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Error::new(format!("cannot remove append intent: {error}"))),
+        Err(error) => Err(Error::new(format!(
+            "cannot remove SYMBOL index backup: {error}"
+        ))),
     }
 }
 
@@ -1368,14 +1492,13 @@ fn set_native_txn_version(
         })
 }
 
-fn publish_txn(
-    path: &Path,
-    bytes: &[u8],
+fn updated_unpartitioned_txn(
+    mut bytes: Vec<u8>,
     table: &Table,
     timestamp: i64,
     symbol_counts: &[i32],
-) -> Result<(), Error> {
-    let version = i64_at(bytes, TX_BASE_OFFSET_VERSION, "_txn version")?;
+) -> Result<Vec<u8>, Error> {
+    let version = i64_at(&bytes, TX_BASE_OFFSET_VERSION, "_txn version")?;
     if version != table.txn.txn {
         return Err(Error::new("_txn changed while preparing append"));
     }
@@ -1406,12 +1529,12 @@ fn publish_txn(
             TX_BASE_OFFSET_PARTITIONS_SIZE_A,
         )
     };
-    let active_base = usize::try_from(i32_at(bytes, active_base_at, "_txn active base")?)
+    let active_base = usize::try_from(i32_at(&bytes, active_base_at, "_txn active base")?)
         .map_err(|_| Error::new("_txn: negative active record offset"))?;
-    let inactive_base = usize::try_from(i32_at(bytes, inactive_base_at, "_txn inactive base")?)
+    let inactive_base = usize::try_from(i32_at(&bytes, inactive_base_at, "_txn inactive base")?)
         .map_err(|_| Error::new("_txn: negative inactive record offset"))?;
-    let symbol_size = i32_at(bytes, active_symbols_at, "_txn symbol section size")?;
-    let partition_size = i32_at(bytes, active_partitions_at, "_txn partition section size")?;
+    let symbol_size = i32_at(&bytes, active_symbols_at, "_txn symbol section size")?;
+    let partition_size = i32_at(&bytes, active_partitions_at, "_txn partition section size")?;
     let expected_symbol_count = i32::try_from(table.txn.symbol_counts.len())
         .map_err(|_| Error::new("_txn symbol column count does not fit i32"))?;
     if symbol_counts.len() != table.txn.symbol_counts.len() {
@@ -1478,38 +1601,22 @@ fn publish_txn(
         )?;
     }
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|error| Error::new(format!("cannot open {}: {error}", path.display())))?;
-    file.seek(SeekFrom::Start(inactive_base as u64))
-        .and_then(|_| file.write_all(&record))
-        .and_then(|_| file.seek(SeekFrom::Start(inactive_symbols_at as u64)))
-        .and_then(|_| file.write_all(&symbol_size.to_le_bytes()))
-        .and_then(|_| file.seek(SeekFrom::Start(inactive_partitions_at as u64)))
-        .and_then(|_| file.write_all(&partition_size.to_le_bytes()))
-        .and_then(|_| file.sync_all())
-        .map_err(|error| Error::new(format!("cannot write {}: {error}", path.display())))?;
-    file.seek(SeekFrom::Start(TX_BASE_OFFSET_VERSION as u64))
-        .and_then(|_| file.write_all(&target_version.to_le_bytes()))
-        .and_then(|_| file.sync_all())
-        .map_err(|error| Error::new(format!("cannot publish {}: {error}", path.display())))
+    bytes[inactive_base..inactive_end].copy_from_slice(&record);
+    write_i32(&mut bytes, inactive_symbols_at, symbol_size)?;
+    write_i32(&mut bytes, inactive_partitions_at, partition_size)?;
+    write_i64(&mut bytes, TX_BASE_OFFSET_VERSION, target_version)?;
+    Ok(bytes)
 }
 
-/// Publishes a partitioned-table append by atomically replacing `_txn`.
-///
-/// The new file holds both A/B records back to back. It is synced under a temporary
-/// name before the rename, so an interrupted append keeps the previous transaction.
-fn publish_partitioned_txn(
-    table_dir: &Path,
+/// Builds the partitioned `_txn` with both A/B records back to back.
+fn updated_partitioned_txn(
     table: &Table,
     timestamp: i64,
     fixed_row_count: i64,
     transient_row_count: i64,
     partitions: &[PartitionRecord],
     symbol_counts: &[i32],
-) -> Result<(), Error> {
+) -> Result<Vec<u8>, Error> {
     let version = table
         .txn
         .txn
@@ -1521,7 +1628,7 @@ fn publish_partitioned_txn(
     } else {
         table.txn.min_timestamp
     };
-    let bytes = encode_txn(
+    Ok(encode_txn(
         version,
         transient_row_count,
         fixed_row_count,
@@ -1529,12 +1636,7 @@ fn publish_partitioned_txn(
         timestamp,
         symbol_counts,
         partitions,
-    );
-    let temporary = table_dir.join(".qdb-rust-txn.tmp");
-    write_synced(&temporary, &bytes)?;
-    fs::rename(&temporary, table_dir.join("_txn"))
-        .map_err(|error| Error::new(format!("cannot publish _txn: {error}")))?;
-    sync_directory(table_dir)
+    ))
 }
 
 /// Encodes a complete `_txn` file whose A and B records carry the same committed state.
@@ -2078,7 +2180,7 @@ mod tests {
     }
 
     #[test]
-    fn leaves_interrupted_prepublication_append_hidden_and_disables_writes() {
+    fn restores_symbol_indexes_after_interrupted_append() {
         for stage_to_fail in [
             AppendStage::SymbolChars,
             AppendStage::SymbolOffsets,
@@ -2087,7 +2189,11 @@ mod tests {
             AppendStage::SymbolIndexHeader,
         ] {
             let root = scratch_copy("tag_probe");
-            let before_txn = fs::read(root.join("db/tag_probe/_txn")).unwrap();
+            let table_dir = root.join("db/tag_probe");
+            let before = open_table(&root, "tag_probe").unwrap();
+            let before_txn = fs::read(table_dir.join("_txn")).unwrap();
+            let index_files = ["site.k", "site.v"].map(|file| table_dir.join(file));
+            let before_indexes = index_files.each_ref().map(|path| fs::read(path).unwrap());
             let error = append_fixed_row_with_hook(
                 &root,
                 "tag_probe",
@@ -2111,25 +2217,50 @@ mod tests {
                 fs::read(root.join("db/tag_probe/_txn")).unwrap(),
                 before_txn
             );
-            let read_error = open_table(&root, "tag_probe").unwrap_err();
-            assert!(read_error.message.contains("append recovery required"));
-            assert!(root.join("db/tag_probe").join(APPEND_INTENT_FILE).exists());
+            assert!(table_dir.join(APPEND_INTENT_FILE).exists());
+            let recovered = open_table(&root, "tag_probe").unwrap();
+            assert_eq!(recovered.columns, before.columns);
+            assert_eq!(recovered.symbol_maps, before.symbol_maps);
+            assert_eq!(
+                index_files.each_ref().map(|path| fs::read(path).unwrap()),
+                before_indexes
+            );
+            assert!(!table_dir.join(APPEND_INTENT_FILE).exists());
 
-            let retry = append_fixed_row(
+            append_fixed_row(
                 &root,
                 "tag_probe",
                 &[
-                    Scalar::Timestamp(1_577_836_803_000_000),
-                    Scalar::Text("north".into()),
+                    Scalar::Timestamp(1_577_836_802_000_000),
+                    Scalar::Text("beta".into()),
                     Scalar::Long(40),
                 ],
             )
-            .unwrap_err();
-            assert!(retry
-                .message
-                .contains("interrupted before _txn publication"));
+            .unwrap();
+            let retried = open_table(&root, "tag_probe").unwrap();
+            assert_eq!(retried.symbol_maps[0].last(), Some(&"beta".to_string()));
+            assert_eq!(retried.row_count(), before.row_count() + 1);
             cleanup_or_keep(root);
         }
+    }
+
+    #[test]
+    fn legacy_symbol_intent_without_an_index_backup_stays_blocked() {
+        let root = scratch_copy("tag_probe");
+        let before = open_table(&root, "tag_probe").unwrap();
+        let table_dir = root.join("db/tag_probe");
+        fs::write(
+            table_dir.join(APPEND_INTENT_FILE),
+            before.txn.txn.to_le_bytes(),
+        )
+        .unwrap();
+
+        assert!(open_table(&root, "tag_probe")
+            .unwrap_err()
+            .message
+            .contains("interrupted before _txn publication"));
+        assert!(table_dir.join(APPEND_INTENT_FILE).exists());
+        cleanup_or_keep(root);
     }
 
     #[test]
@@ -2164,35 +2295,187 @@ mod tests {
     }
 
     #[test]
-    fn keeps_column_bytes_unpublished_after_interruption_before_txn() {
+    fn retries_unpartitioned_append_after_interruption_before_txn() {
+        for boundary in [AppendStage::Columns, AppendStage::TransactionPrepared] {
+            let root = scratch_copy("append_probe");
+            let table_dir = root.join("db/append_probe");
+            let before_txn = fs::read(table_dir.join("_txn")).unwrap();
+            let error = append_fixed_row_with_hook(
+                &root,
+                "append_probe",
+                &[Scalar::Timestamp(1_577_836_802_000_000), Scalar::Long(30)],
+                |stage| {
+                    if stage == boundary {
+                        Err(Error::new("injected interruption"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap_err();
+            assert!(error.message.contains("injected interruption"));
+            assert_eq!(fs::read(table_dir.join("_txn")).unwrap(), before_txn);
+            assert!(table_dir.join(APPEND_INTENT_FILE).exists());
+            assert_eq!(
+                table_dir.join(APPEND_TXN_TEMPORARY).exists(),
+                boundary == AppendStage::TransactionPrepared
+            );
+            let committed = open_table(&root, "append_probe").unwrap();
+            assert_eq!(committed.row_count(), 2);
+            assert!(!table_dir.join(APPEND_INTENT_FILE).exists());
+            assert!(!table_dir.join(APPEND_TXN_TEMPORARY).exists());
+            append_fixed_row(
+                &root,
+                "append_probe",
+                &[Scalar::Timestamp(1_577_836_803_000_000), Scalar::Long(40)],
+            )
+            .unwrap();
+            let retried = open_table(&root, "append_probe").unwrap();
+            assert_eq!(retried.txn.txn, committed.txn.txn + 1);
+            assert_eq!(retried.row_count(), 3);
+            assert_eq!(&retried.columns[1][..2], &committed.columns[1]);
+            assert_eq!(retried.columns[1][2], Scalar::Long(40));
+            cleanup_or_keep(root);
+        }
+    }
+
+    #[test]
+    fn retries_text_append_from_committed_offsets_without_racing_active_writer() {
+        for name in ["string_probe", "varchar_probe"] {
+            let root = scratch_copy(name);
+            let table_dir = root.join("db").join(name);
+            let ts = 1_577_836_801_000_000;
+            let error = append_fixed_row_with_hook(
+                &root,
+                name,
+                &[
+                    Scalar::Timestamp(ts),
+                    Scalar::Text("payload from abandoned row 🛰️".into()),
+                ],
+                |stage| {
+                    if let AppendStage::Columns = stage {
+                        assert!(open_table(&root, name)
+                            .unwrap_err()
+                            .message
+                            .contains("table is busy"));
+                        assert!(table_dir.join(APPEND_INTENT_FILE).exists());
+                        return Err(Error::new("injected interruption"));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(error.message.contains("injected interruption"));
+
+            append_fixed_row(
+                &root,
+                name,
+                &[Scalar::Timestamp(ts), Scalar::Text("é".into())],
+            )
+            .unwrap();
+            append_fixed_row(
+                &root,
+                name,
+                &[
+                    Scalar::Timestamp(ts + 1),
+                    Scalar::Text("new long payload".into()),
+                ],
+            )
+            .unwrap();
+            let recovered = open_table(&root, name).unwrap();
+            assert_eq!(
+                recovered.columns[1],
+                [
+                    Scalar::Text("seed".into()),
+                    Scalar::Text("é".into()),
+                    Scalar::Text("new long payload".into()),
+                ],
+            );
+            assert!(!table_dir.join(APPEND_INTENT_FILE).exists());
+            cleanup_or_keep(root);
+        }
+    }
+
+    #[test]
+    fn retries_append_across_a_partition_boundary() {
         let root = scratch_copy("append_probe");
-        let before_txn = fs::read(root.join("db/append_probe/_txn")).unwrap();
-        let error = append_fixed_row_with_hook(
+        let days = "days";
+        crate::create_table_with_layout(
             &root,
-            "append_probe",
-            &[Scalar::Timestamp(1_577_836_802_000_000), Scalar::Long(30)],
+            days,
+            &[
+                ColumnDefinition {
+                    name: "ts".into(),
+                    type_tag: qdb_types::TAG_TIMESTAMP,
+                },
+                ColumnDefinition {
+                    name: "note".into(),
+                    type_tag: qdb_types::TAG_STRING,
+                },
+            ],
+            0,
+            qdb_types::PARTITION_BY_DAY,
+        )
+        .unwrap();
+        let day_one = 1_577_836_800_000_000;
+        let day_two = day_one + 86_400_000_000;
+        append_fixed_row(
+            &root,
+            days,
+            &[Scalar::Timestamp(day_one), Scalar::Text("one".into())],
+        )
+        .unwrap();
+        let failure = append_fixed_row_with_hook(
+            &root,
+            days,
+            &[
+                Scalar::Timestamp(day_two),
+                Scalar::Text("prepared partition".into()),
+            ],
+            |stage| match stage {
+                AppendStage::PartitionPrepared => {
+                    Err(Error::new("injected partition interruption"))
+                }
+                _ => Ok(()),
+            },
+        )
+        .unwrap_err();
+        assert!(failure.message.contains("injected partition interruption"));
+        let table_dir = root.join("db").join(days);
+        assert!(!table_dir.join("2020-01-02").exists());
+        assert_eq!(open_table(&root, days).unwrap().txn.partitions.len(), 1);
+        // Model a stopped process before all staged column files were created.
+        fs::remove_file(table_dir.join(".qdb-rust-partition-stage/note.i")).unwrap();
+        let failure = append_fixed_row_with_hook(
+            &root,
+            days,
+            &[
+                Scalar::Timestamp(day_two),
+                Scalar::Text("abandoned payload".into()),
+            ],
             |stage| match stage {
                 AppendStage::Columns => Err(Error::new("injected interruption")),
                 _ => Ok(()),
             },
         )
         .unwrap_err();
-        assert!(error.message.contains("injected interruption"));
-        assert_eq!(
-            fs::read(root.join("db/append_probe/_txn")).unwrap(),
-            before_txn
-        );
-        let read_error = open_table(&root, "append_probe").unwrap_err();
-        assert!(read_error.message.contains("append recovery required"));
-        let retry = append_fixed_row(
+        assert!(failure.message.contains("injected interruption"));
+        let committed = open_table(&root, days).unwrap();
+        assert_eq!(committed.txn.partitions.len(), 1);
+        assert_eq!(committed.columns[1], [Scalar::Text("one".into())]);
+        append_fixed_row(
             &root,
-            "append_probe",
-            &[Scalar::Timestamp(1_577_836_803_000_000), Scalar::Long(40)],
+            days,
+            &[Scalar::Timestamp(day_two), Scalar::Text("two".into())],
         )
-        .unwrap_err();
-        assert!(retry
-            .message
-            .contains("interrupted before _txn publication"));
+        .unwrap();
+        let finished = open_table(&root, days).unwrap();
+        assert_eq!(finished.txn.partitions.len(), 2);
+        assert_eq!(finished.txn.txn, committed.txn.txn + 1);
+        assert_eq!(
+            finished.columns[1],
+            [Scalar::Text("one".into()), Scalar::Text("two".into())]
+        );
         cleanup_or_keep(root);
     }
 

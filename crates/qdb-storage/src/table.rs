@@ -35,8 +35,9 @@ pub fn open_table(data_dir: &Path, table_name: &str) -> Result<Table, Error> {
     crate::writer::recover_database_rewrite(data_dir)?;
     crate::writer::recover_table_rewrite(data_dir, table_name)?;
     let table_dir = locate_table(&StdFs, data_dir, table_name)?;
-    let txn = parse_txn(&StdFs.read(&table_dir.join("_txn"))?)?;
-    crate::writer::check_append_state(&table_dir, txn.txn)?;
+    if let Some(table) = crate::writer::recover_pending_append(data_dir, table_name, &table_dir)? {
+        return Ok(table);
+    }
     open_table_with(&StdFs, data_dir, table_name)
 }
 

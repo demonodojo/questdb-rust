@@ -21,7 +21,9 @@ mod table;
 mod txn;
 mod writer;
 
-pub use create::{create_table, create_table_with_layout, ColumnDefinition};
+pub use create::{
+    create_table, create_table_with_layout, create_table_with_rows, ColumnDefinition,
+};
 pub use meta::{ColumnMeta, TableMeta};
 pub use table::{open_table, Table};
 pub use txn::TxnHeader;

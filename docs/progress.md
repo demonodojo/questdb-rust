@@ -3381,3 +3381,15 @@ La consulta del informe fallaba porque la sustitución de referencias externas t
 Pasó también `RUST_TEST_THREADS=1 tools/check.sh` con 220 pruebas del servidor, dos de integración en `server_restart.rs` y 422 de SQL, además de las pruebas de almacenamiento, tipos, CLI y HTTP/ILP.
 
 Siguiente unidad del transaccional: CTAS en el escritor nativo.
+
+## 2026-12-12 — CTAS y recuperación de la publicación transaccional
+
+`CREATE TABLE [IF NOT EXISTS] ... AS (SELECT ...)` materializa la proyección y usa sus alias y tipos para crear una tabla nativa no-WAL. Conserva el timestamp designado del cursor ascendente o acepta `TIMESTAMP(col)` explícito. Para destinos particionados ordena la carga inicial por timestamp. Para destinos sin particiones con timestamp explícito, rechaza filas fuera de orden y descarta el directorio provisional completo. La tabla se publica después de persistir sus filas. En SQL SERIALIZABLE la lectura de la fuente se registra de forma conservadora para detectar ciclos.
+
+El cotejo vivo con QuestDB 10.1.0 comprobó nombres, tipos, índice de timestamp, valores y NULL de tablas con y sin particiones, creación vacía, `IF NOT EXISTS`, orden descendente y rechazo por falta de timestamp designado. La prueba PGWire verifica visibilidad tras COMMIT, descarte mediante ROLLBACK TO SAVEPOINT y desaparición de una creación sin confirmar al reiniciar. La prueba de publicación interrumpe un proceso hijo tras cada una de las tres barreras de directorio y verifica recuperación idempotente: se restauran juntos los datos previos antes de la publicación final y se conservan juntos los datos y el esquema nuevos después.
+
+Pasaron `create_table_as_select_infers_layout_and_publishes_all_rows`, `create_table_as_select_tracks_serializable_source_reads`, `create_table_as_select_survives_restart_only_after_commit`, `transaction_publication_recovers_after_interrupted_rename` y `tools/run_differential.sh` contra las capturas existentes. La comprobación de CTAS viva se hizo aparte. La recuperación probada corresponde a la interrupción de un proceso con el filesystem disponible. El alcance de CTAS queda limitado a los tipos y nombres que admite el escritor nativo, con carga en memoria y sin opciones BATCH, CAST de esquema o WAL.
+
+## Próxima tarea
+
+Ejercitar el fallo de energía y la recuperación del append nativo anterior a la publicación de `_txn`. El caso actual detecta la intención pendiente y protege la tabla; falta recuperar automáticamente los datos confirmados y permitir un reintento seguro. Mantener el foco en escritura no-WAL.

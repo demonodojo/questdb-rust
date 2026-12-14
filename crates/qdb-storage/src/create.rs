@@ -5,7 +5,7 @@
 
 use fs4::fs_std::FileExt;
 use qdb_types::{
-    Error, PARTITION_BY_DAY, PARTITION_BY_HOUR, PARTITION_BY_MONTH, PARTITION_BY_NONE,
+    Error, Scalar, PARTITION_BY_DAY, PARTITION_BY_HOUR, PARTITION_BY_MONTH, PARTITION_BY_NONE,
     PARTITION_BY_WEEK, PARTITION_BY_YEAR,
 };
 use std::fs::{self, File};
@@ -51,6 +51,25 @@ pub fn create_table_with_layout(
     timestamp_index: i32,
     partition_by: i32,
 ) -> Result<(), Error> {
+    create_table_with_rows(
+        data_dir,
+        table_name,
+        columns,
+        timestamp_index,
+        partition_by,
+        &[],
+    )
+}
+
+/// Creates and fills a native table before publishing its directory.
+pub fn create_table_with_rows(
+    data_dir: &Path,
+    table_name: &str,
+    columns: &[ColumnDefinition],
+    timestamp_index: i32,
+    partition_by: i32,
+    rows: &[Vec<Scalar>],
+) -> Result<(), Error> {
     validate_name(table_name, "table")?;
     validate_columns(columns)?;
     let db_dir = data_dir.join("db");
@@ -95,25 +114,29 @@ pub fn create_table_with_layout(
         .map_err(|error| Error::new(format!("system clock before Unix epoch: {error}")))?
         .as_nanos();
     let temporary = db_dir.join(format!(".qdb-rust-create-{}-{nonce}", std::process::id()));
-    fs::create_dir(&temporary)
+    let staged_table = temporary.join(table_name);
+    fs::create_dir_all(&staged_table)
         .map_err(|error| Error::new(format!("cannot stage table directory: {error}")))?;
     let result = write_table_files(
-        &temporary,
+        &staged_table,
         table_name,
         table_id,
         columns,
         timestamp_index,
         partition_by,
     )
-    .and_then(|()| sync_directory(&temporary))
     .and_then(|()| {
-        fs::rename(&temporary, &destination)
+        for row in rows {
+            crate::writer::append_fixed_row(&temporary, table_name, row)?;
+        }
+        sync_directory(&staged_table)
+    })
+    .and_then(|()| {
+        fs::rename(&staged_table, &destination)
             .map_err(|error| Error::new(format!("cannot publish table `{table_name}`: {error}")))
     })
     .and_then(|()| sync_directory(&db_dir));
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&temporary);
-    }
+    let _ = fs::remove_dir_all(&temporary);
     result
 }
 

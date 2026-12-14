@@ -708,6 +708,7 @@ pub struct GroupedSelectKey {
 pub struct ColumnExpr {
     pub name: String,
     pub label: String,
+    pub has_alias: bool,
     pub position: usize,
 }
 
@@ -715,6 +716,7 @@ pub struct ColumnExpr {
 pub struct ProjectionList {
     pub items: Vec<Proj>,
     pub positions: Vec<usize>,
+    pub column_aliases: Vec<Option<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3096,7 +3098,9 @@ fn strip_alias_refs(
         SelectList::Columns(names) => {
             for column in names {
                 column.name = strip_table_alias(&column.name, alias);
-                column.label = strip_table_alias(&column.label, alias);
+                if !column.has_alias {
+                    column.label = strip_table_alias(&column.label, alias);
+                }
             }
         }
         SelectList::Grouped(grouped) => {
@@ -6887,14 +6891,18 @@ impl<'a> Parser<'a> {
                 };
                 items.push(item);
             }
-            for (item, alias) in items.iter_mut().zip(&piece_aliases) {
-                if let Some(alias) = alias {
-                    apply_projection_alias(item, alias);
+            let mut column_aliases = piece_aliases;
+            for (item, alias) in items.iter_mut().zip(&mut column_aliases) {
+                if !matches!(item, Proj::Column(_)) {
+                    if let Some(alias) = alias.take() {
+                        apply_projection_alias(item, &alias);
+                    }
                 }
             }
             return Ok(SelectList::Projection(ProjectionList {
                 items,
                 positions: piece_positions,
+                column_aliases,
             }));
         }
         if counts == 0 {
@@ -6906,6 +6914,7 @@ impl<'a> Parser<'a> {
                 columns.push(ColumnExpr {
                     name: name.to_ascii_lowercase(),
                     label: piece_aliases[index].clone().unwrap_or_else(|| name.clone()),
+                    has_alias: piece_aliases[index].is_some(),
                     position: piece_positions[index],
                 });
             }

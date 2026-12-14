@@ -170,6 +170,71 @@ fn correlated_in_with_reused_alias_over_postgres_wire() {
 }
 
 #[test]
+fn create_table_as_select_survives_restart_only_after_commit() {
+    let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("qdb-ctas-restart-{}", std::process::id()));
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let mut server = RunningServer::start(&data_dir, &address);
+    let mut connection = connect(&address, &mut server);
+
+    for sql in [
+        "CREATE TABLE ctas_source (id int)",
+        "INSERT INTO ctas_source VALUES (1), (2)",
+        "BEGIN",
+        "SAVEPOINT before_ctas",
+        "CREATE TABLE ctas_rolled_back AS (SELECT id FROM ctas_source)",
+        "ROLLBACK TO SAVEPOINT before_ctas",
+        "INSERT INTO ctas_source VALUES (3)",
+        "CREATE TABLE ctas_committed AS (SELECT id AS copied_id FROM ctas_source)",
+    ] {
+        let messages = query(&mut connection, sql);
+        assert!(
+            messages.iter().all(|(kind, _)| *kind != b'E'),
+            "{sql}: {messages:?}"
+        );
+    }
+    let mut observer = connect(&address, &mut server);
+    assert!(query(&mut observer, "SELECT * FROM ctas_committed")
+        .iter()
+        .any(|(kind, _)| *kind == b'E'));
+    for sql in [
+        "COMMIT",
+        "BEGIN",
+        "CREATE TABLE ctas_uncommitted AS (SELECT id FROM ctas_source)",
+    ] {
+        let messages = query(&mut connection, sql);
+        assert!(
+            messages.iter().all(|(kind, _)| *kind != b'E'),
+            "{sql}: {messages:?}"
+        );
+    }
+    server.stop();
+
+    let mut server = RunningServer::start(&data_dir, &address);
+    let mut connection = connect(&address, &mut server);
+    let committed = query(
+        &mut connection,
+        "SELECT copied_id FROM ctas_committed ORDER BY copied_id",
+    );
+    assert_eq!(
+        selected_ids(&committed),
+        [b"1".to_vec(), b"2".to_vec(), b"3".to_vec()]
+    );
+    for table in ["ctas_rolled_back", "ctas_uncommitted"] {
+        let messages = query(&mut connection, &format!("SELECT * FROM {table}"));
+        assert!(
+            messages.iter().any(|(kind, _)| *kind == b'E'),
+            "{table}: {messages:?}"
+        );
+    }
+    server.stop();
+    std::fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[test]
 fn committed_primary_key_survives_server_restart() {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
