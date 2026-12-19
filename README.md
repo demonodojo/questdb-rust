@@ -66,4 +66,4 @@ docker run --rm -p 9000:9000 -p 8812:8812 -p 9009:9009 \
 
 Rust estable con `rustfmt` y `clippy`. No hace falta Java para los tests del port. Java 25 y el tarball `questdb-10.1.0-no-jre-bin` solo hacen falta para regenerar el fixture (`tools/generate_fixtures.sh`) o levantar el oráculo (`tools/run_reference.sh`).
 
-Licencia Apache-2.0. Ver `NOTICE`.
+Proyecto no oficial, no afiliado ni respaldado por QuestDB. Licencia Apache-2.0. Ver `LICENSE.txt`, `NOTICE` y `docs/LICENSING.md`.

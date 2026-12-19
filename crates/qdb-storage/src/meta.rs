@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// Layout adapted for Rust from QuestDB OSS 10.1.0 TableUtils.writeMetadata.
+// Upstream reference: core/src/main/java/io/questdb/cairo/TableUtils.java
+// Commit: e11c837f8a169b533540bd6fa57ef3d520b68ad9
+// Applicable upstream notices: Copyright (c) 2014-2019 Appsicle; Copyright (c) 2019-2026 QuestDB.
 //! `_meta` layout from `TableUtils.writeMetadata` in QuestDB 10.1.0.
 
 use crate::bytes::{i32_at, utf16_str_at};

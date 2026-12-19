@@ -20,3 +20,12 @@ tools/check.sh
 cargo run -p qdb-server --bin qdb -- query --data-dir tests/fixtures/h1 --sql "SELECT id FROM sensors WHERE id > 1"
 tools/run_differential.sh
 ```
+
+## Licensing and copyright compliance
+
+- Preserve applicable upstream copyright, attribution, patent, trademark and license notices.
+- Clearly mark translated, adapted or modified upstream files; record upstream repository, commit and source path. Do not claim independent authorship of translated code.
+- Do not incorporate QuestDB Enterprise or other proprietary code without authorization.
+- Review direct and transitive dependency licenses before adding dependencies; preserve required notices and license texts.
+- Keep LICENSE.txt, NOTICE and third-party license documentation current and include applicable notices in binary and container distributions.
+- AI-assisted translation does not remove upstream licensing obligations.
