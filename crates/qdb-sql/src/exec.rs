@@ -1105,6 +1105,65 @@ fn execute_with_cursor_options(
     })
 }
 
+fn wal_tables(data_dir: &Path) -> Result<Table, Error> {
+    use qdb_types::{TAG_BOOLEAN, TAG_INT, TAG_STRING};
+    let mut rows = Vec::new();
+    for name in qdb_storage::wal_table_names(data_dir)? {
+        let status = qdb_storage::wal_position(data_dir, &name);
+        let (writer, seq, error) = match status {
+            Ok(pos) => {
+                let error = if pos.writer_txn < pos.sequencer_txn {
+                    open_table(data_dir, &name).err()
+                } else {
+                    None
+                };
+                (pos.writer_txn, pos.sequencer_txn, error)
+            }
+            Err(error) => (-1, -1, Some(error)),
+        };
+        let tag = if error.is_some() { "WAL" } else { "" };
+        rows.push(vec![
+            Scalar::Text(name),
+            Scalar::Boolean(error.is_some()),
+            Scalar::Long(writer),
+            Scalar::Long(0),
+            Scalar::Long(seq),
+            Scalar::Text(tag.into()),
+            Scalar::Text(error.map_or_else(String::new, |e| e.message)),
+            Scalar::Int(0),
+        ]);
+    }
+    Ok(materialized_table(
+        QueryResult {
+            columns: [
+                "name",
+                "suspended",
+                "writerTxn",
+                "bufferedTxnSize",
+                "sequencerTxn",
+                "errorTag",
+                "errorMessage",
+                "memoryPressure",
+            ]
+            .map(String::from)
+            .to_vec(),
+            column_types: vec![
+                TAG_STRING,
+                TAG_BOOLEAN,
+                TAG_LONG,
+                TAG_LONG,
+                TAG_LONG,
+                TAG_STRING,
+                TAG_STRING,
+                TAG_INT,
+            ],
+            timestamp_index: -1,
+            rows,
+        },
+        "wal_tables()",
+    ))
+}
+
 fn execute_parsed(data_dir: &Path, query: &Query) -> Result<QueryResult, Error> {
     if let Some(count) = query.long_sequence {
         let table = long_sequence_table(count)?;
@@ -1114,7 +1173,11 @@ fn execute_parsed(data_dir: &Path, query: &Query) -> Result<QueryResult, Error> 
         let table = generate_series_table(series)?;
         return execute_on(&table, query);
     }
-    let table = open_table(data_dir, &query.table)?;
+    let table = if query.table == "wal_tables()" {
+        wal_tables(data_dir)?
+    } else {
+        open_table(data_dir, &query.table)?
+    };
     if !query.join.is_empty() {
         let mut current = table;
         for join in &query.join {

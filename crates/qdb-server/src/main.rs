@@ -24,6 +24,15 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<String>) -> Result<(), Error> {
+    if let [command, flag, path] = args.as_slice() {
+        if command == "wal-apply" && flag == "--data-dir" {
+            let root = PathBuf::from(path);
+            let _lock = qdb_storage::DatabaseLock::exclusive(&root)?;
+            crud::recover_server_state(&root)?;
+            println!("{}", qdb_storage::apply_wal_database(&root)?);
+            return Ok(());
+        }
+    }
     if args.first().map(String::as_str) == Some("serve") {
         let mut data_dir: Option<PathBuf> = None;
         let mut http_bind = String::from("127.0.0.1:9000");
@@ -48,7 +57,31 @@ fn run(args: Vec<String>) -> Result<(), Error> {
         {
             let _lock = qdb_storage::DatabaseLock::exclusive(&data_dir)?;
             crud::recover_server_state(&data_dir)?;
+            if let Err(error) = qdb_storage::apply_wal_database(&data_dir) {
+                eprintln!("WAL recovery: {error}");
+            }
         }
+        let wal_root = data_dir.clone();
+        std::thread::spawn(move || {
+            let mut last_error = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let result =
+                    qdb_storage::DatabaseLock::try_exclusive(&wal_root).and_then(|guard| {
+                        if let Some(_guard) = guard {
+                            qdb_storage::apply_wal_database(&wal_root)?;
+                        }
+                        Ok(())
+                    });
+                let error = result.err().map(|e| e.message);
+                if error != last_error {
+                    if let Some(message) = &error {
+                        eprintln!("WAL apply: {message}");
+                    }
+                    last_error = error;
+                }
+            }
+        });
         if let Some(address) = ilp_bind {
             let listener = ilp::bind(&address)?;
             let ilp_data_dir = data_dir.clone();
@@ -63,8 +96,8 @@ fn run(args: Vec<String>) -> Result<(), Error> {
     }
     if args.first().map(String::as_str) != Some("query") {
         return Err(Error::new(
-            "usage: qdb query --data-dir DIR --sql SQL | qdb serve --data-dir DIR [--http-bind HOST:PORT] [--ilp-bind HOST:PORT] [--pg-bind HOST:PORT]\n\
-             query reads a PARTITION BY NONE or DAY table; serve provides HTTP /exec, optional ILP/TCP append, and PostgreSQL Wire queries with native CREATE TABLE, multi-row INSERT RETURNING, UPDATE, DELETE and transactions for the supported subset",
+            "usage: qdb query --data-dir DIR --sql SQL | qdb wal-apply --data-dir DIR | qdb serve --data-dir DIR [--http-bind HOST:PORT] [--ilp-bind HOST:PORT] [--pg-bind HOST:PORT]\n\
+             query reads native and private WAL tables; serve provides HTTP /exec, optional ILP/TCP append, and PostgreSQL Wire queries with native CREATE TABLE, multi-row INSERT RETURNING, UPDATE, DELETE and transactions for the supported subset",
         ));
     }
     let mut data_dir: Option<PathBuf> = None;

@@ -1105,3 +1105,78 @@ fn committed_primary_key_survives_server_restart() {
     restarted_server.stop();
     std::fs::remove_dir_all(data_dir).unwrap();
 }
+
+#[test]
+fn wal_startup_replays_commits_and_discards_private_batches() {
+    use qdb_types::Scalar;
+    let id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/wal-restart-{id}"));
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let mut server = RunningServer::start(&root, &address);
+    let mut conn = connect(&address, &mut server);
+    for sql in [
+        "CREATE TABLE events (id INT,ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL",
+        "BEGIN",
+        "INSERT INTO events VALUES (2,'2021-01-02T00:00:00Z'),(1,'2021-01-01T00:00:00Z')",
+        "COMMIT",
+        "BEGIN",
+        "INSERT INTO events VALUES (9,'2021-01-03T00:00:00Z')",
+    ] {
+        let reply = query(&mut conn, sql);
+        assert!(
+            reply.iter().all(|(kind, _)| *kind != b'E'),
+            "{sql}: {reply:?}"
+        );
+    }
+    server.stop();
+    // Guarantee a committed but unapplied event, regardless of worker timing.
+    let send = |id| {
+        qdb_storage::append_wal_rows(
+            &root,
+            "events",
+            &[vec![Scalar::Int(id), Scalar::Timestamp(0)]],
+        )
+        .unwrap()
+    };
+    send(0);
+    let mut server = RunningServer::start(&root, &address);
+    let mut conn = connect(&address, &mut server);
+    assert_eq!(
+        qdb_storage::wal_position(&root, "events")
+            .unwrap()
+            .writer_txn,
+        2
+    );
+    assert_eq!(
+        selected_ids(&query(&mut conn, "SELECT id FROM events ORDER BY ts")),
+        [b"0".to_vec(), b"1".to_vec(), b"2".to_vec()]
+    );
+    assert_eq!(
+        selected_ids(&query(&mut conn, "SELECT writerTxn FROM wal_tables()")),
+        [b"2".to_vec()]
+    );
+    server.stop();
+    send(4);
+    for expected in [b"1\n", b"0\n"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_qdb"))
+            .args(["wal-apply", "--data-dir"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected);
+    }
+    assert_eq!(
+        qdb_storage::open_table(&root, "events")
+            .unwrap()
+            .row_count(),
+        4
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

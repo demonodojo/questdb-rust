@@ -1,0 +1,251 @@
+{
+  "commit": "e11c837f8a169b533540bd6fa57ef3d520b68ad9",
+  "results": [
+    {
+      "sql": "CREATE TABLE week_probe (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY WEEK BYPASS WAL",
+      "response": {
+        "ddl": "OK"
+      }
+    },
+    {
+      "sql": "INSERT INTO week_probe VALUES (1, '2020-12-31T23:59:59Z'), (2, '2021-01-03T23:59:59Z'), (3, '2021-01-04T00:00:00Z')",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "SELECT * FROM week_probe ORDER BY ts",
+      "response": {
+        "query": "SELECT * FROM week_probe ORDER BY ts",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INT"
+          },
+          {
+            "name": "ts",
+            "type": "TIMESTAMP"
+          }
+        ],
+        "timestamp": 1,
+        "dataset": [
+          [
+            1,
+            "2020-12-31T23:59:59.000000Z"
+          ],
+          [
+            2,
+            "2021-01-03T23:59:59.000000Z"
+          ],
+          [
+            3,
+            "2021-01-04T00:00:00.000000Z"
+          ]
+        ],
+        "count": 3
+      }
+    },
+    {
+      "sql": "CREATE TABLE events (id INT, ts TIMESTAMP, note VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL",
+      "response": {
+        "ddl": "OK"
+      }
+    },
+    {
+      "sql": "INSERT INTO events VALUES (2,'2021-01-02T00:00:00Z','dos'),(1,'2021-01-01T00:00:00Z',null)",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "INSERT INTO events VALUES (3,'2021-01-01T00:00:00Z','\u00e9')",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "CREATE TABLE revisions (id INT, ts TIMESTAMP, note VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts,id)",
+      "response": {
+        "ddl": "OK"
+      }
+    },
+    {
+      "sql": "INSERT INTO revisions VALUES (2,'2021-01-02T00:00:00Z','dos'),(1,'2021-01-01T00:00:00Z',null)",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "INSERT INTO revisions VALUES (1,'2021-01-01T00:00:00Z','\u00e9'),(3,'2021-01-01T00:00:00Z','tres')",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "CREATE TABLE invalid (id INT) WAL",
+      "response": {
+        "query": "CREATE TABLE invalid (id INT) WAL",
+        "error": "unexpected token [WAL]",
+        "position": 30
+      }
+    },
+    {
+      "sql": "CREATE TABLE invalid2 (id INT,ts TIMESTAMP) TIMESTAMP(ts) WAL",
+      "response": {
+        "query": "CREATE TABLE invalid2 (id INT,ts TIMESTAMP) TIMESTAMP(ts) WAL",
+        "error": "unexpected token [WAL]",
+        "position": 58
+      }
+    },
+    {
+      "sql": "CREATE TABLE invalid3 (id INT,ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(id)",
+      "response": {
+        "query": "CREATE TABLE invalid3 (id INT,ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(id)",
+        "error": "deduplicate key list must include dedicated timestamp column",
+        "position": 97
+      }
+    },
+    {
+      "sql": "SELECT * FROM wal_tables()",
+      "response": {
+        "query": "SELECT * FROM wal_tables()",
+        "columns": [
+          {
+            "name": "name",
+            "type": "STRING"
+          },
+          {
+            "name": "suspended",
+            "type": "BOOLEAN"
+          },
+          {
+            "name": "writerTxn",
+            "type": "LONG"
+          },
+          {
+            "name": "bufferedTxnSize",
+            "type": "LONG"
+          },
+          {
+            "name": "sequencerTxn",
+            "type": "LONG"
+          },
+          {
+            "name": "errorTag",
+            "type": "STRING"
+          },
+          {
+            "name": "errorMessage",
+            "type": "STRING"
+          },
+          {
+            "name": "memoryPressure",
+            "type": "INT"
+          }
+        ],
+        "timestamp": -1,
+        "dataset": [
+          [
+            "events",
+            false,
+            2,
+            0,
+            2,
+            "",
+            "",
+            0
+          ],
+          [
+            "revisions",
+            false,
+            2,
+            0,
+            2,
+            "",
+            "",
+            0
+          ]
+        ],
+        "count": 2
+      }
+    },
+    {
+      "sql": "SELECT * FROM events ORDER BY ts",
+      "response": {
+        "query": "SELECT * FROM events ORDER BY ts",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INT"
+          },
+          {
+            "name": "ts",
+            "type": "TIMESTAMP"
+          },
+          {
+            "name": "note",
+            "type": "VARCHAR"
+          }
+        ],
+        "timestamp": 1,
+        "dataset": [
+          [
+            1,
+            "2021-01-01T00:00:00.000000Z",
+            null
+          ],
+          [
+            3,
+            "2021-01-01T00:00:00.000000Z",
+            "\u00e9"
+          ],
+          [
+            2,
+            "2021-01-02T00:00:00.000000Z",
+            "dos"
+          ]
+        ],
+        "count": 3
+      }
+    },
+    {
+      "sql": "SELECT * FROM revisions ORDER BY ts",
+      "response": {
+        "query": "SELECT * FROM revisions ORDER BY ts",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INT"
+          },
+          {
+            "name": "ts",
+            "type": "TIMESTAMP"
+          },
+          {
+            "name": "note",
+            "type": "VARCHAR"
+          }
+        ],
+        "timestamp": 1,
+        "dataset": [
+          [
+            1,
+            "2021-01-01T00:00:00.000000Z",
+            "\u00e9"
+          ],
+          [
+            3,
+            "2021-01-01T00:00:00.000000Z",
+            "tres"
+          ],
+          [
+            2,
+            "2021-01-02T00:00:00.000000Z",
+            "dos"
+          ]
+        ],
+        "count": 3
+      }
+    }
+  ]
+}

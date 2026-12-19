@@ -5149,6 +5149,7 @@ enum ConcurrentRowMerge {
 
 #[derive(Clone)]
 enum TransactionRowSnapshot {
+    Wal(qdb_storage::WalPosition),
     PrimaryKey(SerializableRowState),
     Ordered {
         rows: Vec<Vec<Scalar>>,
@@ -5162,6 +5163,11 @@ fn transaction_row_snapshot(
     table_name: &str,
 ) -> Option<TransactionRowSnapshot> {
     let table = open_table(snapshot_dir, table_name).ok()?;
+    if table.meta.wal_enabled {
+        return qdb_storage::wal_position(snapshot_dir, table_name)
+            .ok()
+            .map(TransactionRowSnapshot::Wal);
+    }
     let options = load_schema_options(snapshot_dir, table_name, &table).ok()?;
     if options.iter().any(|option| option.primary_key) {
         serializable_row_state(snapshot_dir, table_name).map(TransactionRowSnapshot::PrimaryKey)
@@ -5992,6 +5998,26 @@ fn merge_read_committed_snapshot(
                 ));
             };
             let table_name = name.to_string_lossy();
+            if let TransactionRowSnapshot::Wal(base) = base_rows {
+                // The refresh already contains the latest checkpoint. Re-sequence
+                // only our own events, even if a worker has purged old segments.
+                match qdb_storage::merge_wal_snapshot(
+                    transaction_root,
+                    &refresh,
+                    &table_name,
+                    *base,
+                ) {
+                    Ok(current) => {
+                        base_row_states.insert(name.clone(), TransactionRowSnapshot::Wal(current));
+                        merged_concurrent_tables.insert(name.clone());
+                        continue;
+                    }
+                    Err(error) => {
+                        let _ = fs::remove_dir_all(&refresh);
+                        return Err(error);
+                    }
+                }
+            }
             let staged_ids = transaction_row_ids.get_mut(name);
             match merge_concurrent_rows(
                 transaction_root,
@@ -6113,7 +6139,7 @@ fn sync_directory(path: &Path) -> Result<(), Error> {
 }
 
 pub(crate) fn recover_server_state(data_dir: &Path) -> Result<(), Error> {
-    qdb_storage::recover_data_directory(data_dir)?;
+    qdb_storage::recover_publications(data_dir)?;
     let mut removed_staging = false;
     for entry in fs::read_dir(data_dir)
         .map_err(|error| Error::new(format!("cannot scan data directory: {error}")))?
@@ -6216,7 +6242,7 @@ fn publish_staged_database_with_hook(
         .map_err(|e| Error::new(format!("cannot preserve committed database: {e}")))
         .and_then(|_| sync_directory(data_dir))
     {
-        let _ = qdb_storage::recover_data_directory(data_dir);
+        let _ = qdb_storage::recover_publications(data_dir);
         return Err(error);
     }
     after_sync(DatabasePublication::PreviousPreserved);
@@ -6224,7 +6250,7 @@ fn publish_staged_database_with_hook(
         .map_err(|e| Error::new(format!("cannot publish transaction database: {e}")))
         .and_then(|_| sync_directory(data_dir))
     {
-        let _ = qdb_storage::recover_data_directory(data_dir);
+        let _ = qdb_storage::recover_publications(data_dir);
         return Err(error);
     }
     after_sync(DatabasePublication::SnapshotPublished);
@@ -8855,7 +8881,7 @@ fn execute_create(
             type_tag,
         });
     }
-    let (timestamp_index, partition_by) = parse_create_table_tail(&sql[end..], &columns, -1)?;
+    let layout = parse_create_table_tail(&sql[end..], &columns, -1)?;
     for (names, constraint_name, (deferrable, initially_deferred)) in unique_columns {
         let name = names.join("_");
         let constraint_name =
@@ -9034,6 +9060,11 @@ fn execute_create(
         .filter(|(_, options)| !options.is_empty())
         .map(|(column, options)| (column.name.clone(), options))
         .collect::<Vec<_>>();
+    if layout.wal_keys.is_some() && !metadata.is_empty() {
+        return Err(Error::new(
+            "WAL tables do not support PostgreSQL column constraints or defaults",
+        ));
+    }
     if !metadata.is_empty() {
         if if_not_exists && open_table(data_dir, &table_name).is_ok() {
             return Ok(empty_result());
@@ -9043,8 +9074,8 @@ fn execute_create(
             &staging_root,
             &table_name,
             &columns,
-            timestamp_index,
-            partition_by,
+            layout.timestamp_index,
+            layout.partition_by,
         )
         .and_then(|()| persist_schema_options(&staging_root, &table_name, &metadata));
         if let Err(error) = staged_result {
@@ -9054,13 +9085,7 @@ fn execute_create(
         publish_staged_database(data_dir, &staging_root)?;
         return Ok(empty_result());
     }
-    match create_table_with_layout(
-        data_dir,
-        &table_name,
-        &columns,
-        timestamp_index,
-        partition_by,
-    ) {
+    match layout.create(data_dir, &table_name, &columns, &[]) {
         Ok(()) => Ok(empty_result()),
         Err(error) if if_not_exists && open_table(data_dir, &table_name).is_ok() => {
             let _ = error;
@@ -9106,10 +9131,9 @@ fn execute_create_as_select(
             type_tag,
         })
         .collect::<Vec<_>>();
-    let (timestamp_index, partition_by) =
-        parse_create_table_tail(tail, &columns, inferred_timestamp)?;
-    if partition_by != qdb_types::PARTITION_BY_NONE {
-        let timestamp_index = timestamp_index as usize;
+    let layout = parse_create_table_tail(tail, &columns, inferred_timestamp)?;
+    if layout.partition_by != qdb_types::PARTITION_BY_NONE && layout.wal_keys.is_none() {
+        let timestamp_index = layout.timestamp_index as usize;
         selected
             .rows
             .sort_by_key(|row| match row.get(timestamp_index) {
@@ -9117,14 +9141,7 @@ fn execute_create_as_select(
                 _ => None,
             });
     }
-    create_table_with_rows(
-        data_dir,
-        table_name,
-        &columns,
-        timestamp_index,
-        partition_by,
-        &selected.rows,
-    )?;
+    layout.create(data_dir, table_name, &columns, &selected.rows)?;
     Ok(empty_result())
 }
 
@@ -9323,6 +9340,11 @@ fn execute_alter_rename(
         ));
     }
     let table = open_table(data_dir, table_name)?;
+    if table.meta.wal_enabled {
+        return Err(Error::new(
+            "ALTER TABLE RENAME is unsupported for WAL tables",
+        ));
+    }
     let staging_root = create_staging_database(data_dir)?;
     let staged_result = if rename_column {
         let Some(column_index) = table.column_index(&old_name) else {
@@ -9466,17 +9488,7 @@ fn execute_truncate(data_dir: &Path, sql: &str) -> Result<QueryResult, Error> {
     let staging_root = create_staging_database(data_dir)?;
     let staged_result = (|| {
         for table_name in &tables {
-            let table = open_table(&staging_root, table_name)?;
-            let definitions = table
-                .meta
-                .columns
-                .iter()
-                .map(|column| ColumnDefinition {
-                    name: column.name.clone(),
-                    type_tag: column.raw_type,
-                })
-                .collect::<Vec<_>>();
-            replace_table_schema(&staging_root, table_name, &definitions, &[])?;
+            replace_table_rows(&staging_root, table_name, &[])?;
         }
         Ok(())
     })();
@@ -11559,12 +11571,48 @@ fn remove_schema_defaults(data_dir: &Path, table_name: &str) -> Result<(), Error
     Ok(())
 }
 
-/// Parses the QuestDB `CREATE TABLE` tail: `[TIMESTAMP(col)] [PARTITION BY unit]`.
+struct TableLayout {
+    timestamp_index: i32,
+    partition_by: i32,
+    wal_keys: Option<Vec<usize>>,
+}
+
+impl TableLayout {
+    fn create(
+        &self,
+        root: &Path,
+        name: &str,
+        columns: &[ColumnDefinition],
+        rows: &[Vec<Scalar>],
+    ) -> Result<(), Error> {
+        if let Some(keys) = &self.wal_keys {
+            qdb_storage::create_wal_table(
+                root,
+                name,
+                columns,
+                self.timestamp_index,
+                self.partition_by,
+                keys,
+                rows,
+            )
+        } else {
+            create_table_with_rows(
+                root,
+                name,
+                columns,
+                self.timestamp_index,
+                self.partition_by,
+                rows,
+            )
+        }
+    }
+}
+
 fn parse_create_table_tail(
     tail: &str,
     columns: &[ColumnDefinition],
     mut timestamp_index: i32,
-) -> Result<(i32, i32), Error> {
+) -> Result<TableLayout, Error> {
     let mut rest = tail.trim();
     let mut partition_by = qdb_types::PARTITION_BY_NONE;
     if rest.to_ascii_lowercase().starts_with("timestamp") {
@@ -11624,10 +11672,50 @@ fn parse_create_table_tail(
         }
         rest = &after_by[unit.len()..];
     }
-    if !rest.trim().is_empty() {
-        return Err(Error::new("unsupported CREATE TABLE clause"));
-    }
-    Ok((timestamp_index, partition_by))
+    let rest = rest.trim();
+    let wal_keys = if rest.is_empty() {
+        None
+    } else if partition_by == qdb_types::PARTITION_BY_NONE {
+        return Err(Error::new(
+            "WAL requires PARTITION BY and a designated timestamp",
+        ));
+    } else if rest.eq_ignore_ascii_case("wal") {
+        Some(Vec::new())
+    } else if let Ok(at) = skip_keyword(rest, 0, "bypass") {
+        if !rest[at..].eq_ignore_ascii_case("wal") {
+            return Err(Error::new("expected WAL after BYPASS"));
+        }
+        None
+    } else {
+        let at = skip_keyword(rest, 0, "wal")?;
+        let at = skip_keyword(rest, at, "dedup")?;
+        let at = skip_keyword(rest, at, "upsert")?;
+        let (prefix, list) = rest[at..]
+            .split_once('(')
+            .ok_or_else(|| Error::new("expected KEYS(...)"))?;
+        if !prefix.trim().eq_ignore_ascii_case("keys") {
+            return Err(Error::new("expected KEYS(...)"));
+        }
+        let list = list
+            .strip_suffix(')')
+            .ok_or_else(|| Error::new("expected closing parenthesis after KEYS"))?;
+        let mut keys = Vec::new();
+        for key in list.split(',') {
+            let key = key.trim();
+            keys.push(
+                columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(key))
+                    .ok_or_else(|| Error::new(format!("unknown DEDUP key `{key}`")))?,
+            );
+        }
+        Some(keys)
+    };
+    Ok(TableLayout {
+        timestamp_index,
+        partition_by,
+        wal_keys,
+    })
 }
 
 fn postgres_type_tag(name: &str) -> Result<i32, Error> {
@@ -11779,7 +11867,9 @@ fn execute_insert_at(
     }
     resulting_rows.extend(inserted_rows.iter().cloned());
     validate_schema_rows(data_dir, &table_name, &table, &options, &resulting_rows)?;
-    if inserted_rows.len() > 1 {
+    if table.meta.wal_enabled {
+        qdb_storage::append_wal_rows(data_dir, &table_name, &inserted_rows)?;
+    } else if inserted_rows.len() > 1 {
         if table.meta.timestamp_index != -1 {
             // Timestamped tables grow through ordered appends; rewriting the table would
             // discard its designated timestamp and partitioning.
@@ -15241,6 +15331,158 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn wal_matches_questdb_ingestion_and_validates_ddl() {
+        let root = data_dir();
+        for tail in [
+            "WAL",
+            "TIMESTAMP(ts) WAL",
+            "TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(id)",
+            "TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts,ts)",
+            "TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts,nope)",
+        ] {
+            assert!(execute(
+                &root,
+                &format!("CREATE TABLE invalid (id INT,ts TIMESTAMP) {tail}")
+            )
+            .is_err());
+            assert!(!root.join("db/invalid").exists());
+        }
+        execute(
+            &root,
+            "CREATE TABLE plain (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+        )
+        .unwrap();
+        assert!(!open_table(&root, "plain").unwrap().meta.wal_enabled);
+        for (name, mode, second, expected) in [
+            (
+                "events",
+                "",
+                "(3,'2021-01-01T00:00:00Z','é')",
+                vec![
+                    Scalar::Null,
+                    Scalar::Text("é".into()),
+                    Scalar::Text("dos".into()),
+                ],
+            ),
+            (
+                "revisions",
+                "DEDUP UPSERT KEYS(ts,id)",
+                "(1,'2021-01-01T00:00:00Z','é'),(3,'2021-01-01T00:00:00Z','tres')",
+                vec![
+                    Scalar::Text("é".into()),
+                    Scalar::Text("tres".into()),
+                    Scalar::Text("dos".into()),
+                ],
+            ),
+        ] {
+            execute(&root,&format!("CREATE TABLE {name} (id INT, ts TIMESTAMP, note VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL {mode}")).unwrap();
+            execute(&root,&format!("INSERT INTO {name} VALUES (2,'2021-01-02T00:00:00Z','dos'),(1,'2021-01-01T00:00:00Z',null)")).unwrap();
+            execute(&root, &format!("INSERT INTO {name} VALUES {second}")).unwrap();
+            let sql = format!("SELECT * FROM {name} ORDER BY ts");
+            let result = execute(&root, &sql).unwrap();
+            assert_eq!(
+                result.rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+                [Scalar::Int(1), Scalar::Int(3), Scalar::Int(2)]
+            );
+            assert_eq!(
+                result.rows.iter().map(|r| r[2].clone()).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(qdb_storage::apply_wal(&root, name).unwrap(), 2);
+            assert_eq!(execute(&root, &sql).unwrap(), result);
+        }
+        let status = execute(&root, "SELECT * FROM wal_tables() ORDER BY name").unwrap();
+        assert_eq!(status.rows.len(), 2);
+        for (row, name) in status.rows.iter().zip(["events", "revisions"]) {
+            assert_eq!(
+                row,
+                &vec![
+                    Scalar::Text(name.into()),
+                    Scalar::Boolean(false),
+                    Scalar::Long(2),
+                    Scalar::Long(0),
+                    Scalar::Long(2),
+                    Scalar::Text(String::new()),
+                    Scalar::Text(String::new()),
+                    Scalar::Int(0)
+                ]
+            );
+        }
+        execute(
+            &root,
+            "CREATE TABLE copied AS (SELECT * FROM events) TIMESTAMP(ts) PARTITION BY WEEK WAL",
+        )
+        .unwrap();
+        assert_eq!(qdb_storage::apply_wal(&root, "copied").unwrap(), 1);
+        execute(&root, "UPDATE copied SET id=5 WHERE id=2").unwrap();
+        execute(&root, "DELETE FROM copied WHERE id=1").unwrap();
+        assert_eq!(qdb_storage::apply_wal(&root, "copied").unwrap(), 2);
+        assert_eq!(
+            open_table(&root, "copied").unwrap().columns[0],
+            [Scalar::Int(3), Scalar::Int(5)]
+        );
+        execute(&root, "TRUNCATE TABLE copied").unwrap();
+        qdb_storage::apply_wal(&root, "copied").unwrap();
+        assert_eq!(open_table(&root, "copied").unwrap().row_count(), 0);
+        execute(&root, "DROP TABLE copied").unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wal_concurrent_transactions_merge_only_private_events() {
+        let root = data_dir();
+        execute(
+            &root,
+            "CREATE TABLE events (id INT,ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL",
+        )
+        .unwrap();
+        let mut a = Session::new();
+        let mut b = Session::new();
+        a.execute(&root, "BEGIN").unwrap();
+        b.execute(&root, "BEGIN").unwrap();
+        a.execute(
+            &root,
+            "INSERT INTO events VALUES (1,'2021-01-02T00:00:00Z')",
+        )
+        .unwrap();
+        b.execute(
+            &root,
+            "INSERT INTO events VALUES (2,'2021-01-01T00:00:00Z')",
+        )
+        .unwrap();
+        assert_eq!(open_table(&root, "events").unwrap().row_count(), 0);
+        a.execute(&root, "COMMIT").unwrap();
+        qdb_storage::apply_wal_database(&root).unwrap();
+        b.execute(&root, "SAVEPOINT s").unwrap();
+        b.execute(
+            &root,
+            "INSERT INTO events VALUES (3,'2021-01-03T00:00:00Z')",
+        )
+        .unwrap();
+        b.execute(&root, "ROLLBACK TO SAVEPOINT s").unwrap();
+        b.execute(&root, "COMMIT").unwrap();
+        assert_eq!(qdb_storage::apply_wal_database(&root).unwrap(), 1);
+        assert_eq!(
+            open_table(&root, "events").unwrap().columns[0],
+            [Scalar::Int(2), Scalar::Int(1)]
+        );
+        b.execute(&root, "BEGIN").unwrap();
+        b.execute(&root, "UPDATE events SET id=9 WHERE id=1")
+            .unwrap();
+        a.execute(
+            &root,
+            "INSERT INTO events VALUES (3,'2021-01-03T00:00:00Z')",
+        )
+        .unwrap();
+        assert!(b.execute(&root, "COMMIT").is_err());
+        b.execute(&root, "ROLLBACK").unwrap();
+        assert_eq!(
+            open_table(&root, "events").unwrap().columns[0],
+            [Scalar::Int(2), Scalar::Int(1), Scalar::Int(3)]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn create_table_accepts_designated_timestamp_and_reports_missing_clauses() {
         let root = data_dir();

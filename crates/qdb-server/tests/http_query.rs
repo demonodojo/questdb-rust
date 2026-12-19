@@ -156,6 +156,25 @@ fn ilp_tcp_appends_fixed_string_varchar_and_new_symbol_values() {
         .join("../../tests/fixtures/h1_write/db/varchar_probe");
     copy_tree(&varchar_source, &data_dir.join("db/varchar_probe"));
 
+    let columns = [
+        ("ts", qdb_types::TAG_TIMESTAMP),
+        ("value", qdb_types::TAG_LONG),
+    ]
+    .map(|(name, type_tag)| qdb_storage::ColumnDefinition {
+        name: name.into(),
+        type_tag,
+    });
+    qdb_storage::create_wal_table(
+        &data_dir,
+        "wal_probe",
+        &columns,
+        0,
+        qdb_types::PARTITION_BY_DAY,
+        &[],
+        &[],
+    )
+    .unwrap();
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_qdb"))
         .arg("serve")
         .arg("--data-dir")
@@ -188,17 +207,19 @@ fn ilp_tcp_appends_fixed_string_varchar_and_new_symbol_values() {
     thread::sleep(Duration::from_millis(10));
     stream
         .write_all(
-            b"000\nappend_probe value=40i 1577836803000000000\ntag_probe,site=north value=30i 1577836802000000000\n",
+            b"000\nappend_probe value=40i 1577836803000000000\ntag_probe,site=north value=30i 1577836802000000000\nwal_probe value=2i 1577836802000000000\nwal_probe value=1i 1577836801000000000\n",
         )
         .unwrap();
     drop(stream);
 
     let mut appended = false;
-    for _ in 0..100 {
+    for _ in 0..500 {
         if qdb_storage::open_table(&data_dir, "append_probe")
             .is_ok_and(|table| table.row_count() == 4)
             && qdb_storage::open_table(&data_dir, "tag_probe")
                 .is_ok_and(|table| table.row_count() == 3)
+            && qdb_storage::wal_position(&data_dir, "wal_probe")
+                .is_ok_and(|pos| pos.writer_txn == 2)
         {
             appended = true;
             break;
@@ -213,6 +234,12 @@ fn ilp_tcp_appends_fixed_string_varchar_and_new_symbol_values() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    assert_eq!(
+        qdb_storage::open_table(&data_dir, "wal_probe")
+            .unwrap()
+            .columns[1],
+        [qdb_types::Scalar::Long(1), qdb_types::Scalar::Long(2)]
+    );
     let table = qdb_storage::open_table(&data_dir, "append_probe").unwrap();
     assert_eq!(
         table.columns[1],

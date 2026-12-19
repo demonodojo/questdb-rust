@@ -100,7 +100,11 @@ fn append_line(data_dir: &Path, line: &str) -> Result<(), Error> {
         .map_err(|_| Error::new("ILP requires a designated timestamp column"))?;
     let fields = parse_fields(field_set)?;
     let values = row_values(&table, timestamp_index, timestamp_micros, tags, fields)?;
-    append_fixed_row(data_dir, &measurement, &values)
+    if table.meta.wal_enabled {
+        qdb_storage::append_wal_rows(data_dir, &measurement, &[values])
+    } else {
+        append_fixed_row(data_dir, &measurement, &values)
+    }
 }
 
 fn parse_fields(field_set: &str) -> Result<Vec<(String, String)>, Error> {

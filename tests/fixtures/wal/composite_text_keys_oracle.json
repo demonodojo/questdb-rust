@@ -1,0 +1,270 @@
+{
+  "version": "10.1.0",
+  "commit": "e11c837f8a169b533540bd6fa57ef3d520b68ad9",
+  "cases": [
+    {
+      "sql": "create table ties_text (id int,ts timestamp,note varchar,s string) timestamp(ts) partition by day wal dedup upsert keys(ts,id,note)",
+      "response": {
+        "ddl": "OK"
+      }
+    },
+    {
+      "sql": "insert into ties_text values (2,'1970-01-01','z','two'),(1,'1970-01-01','zz','long'),(1,'1970-01-01','a','first'),(1,'1970-01-01',null,'null'),(1,'1970-01-01','','empty'),(1,'1970-01-01','é','unicode'),(1,'1970-01-01','z','short'),(1,'1970-01-01','a','winner')",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "select * from ties_text",
+      "response": {
+        "query": "select * from ties_text",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INT"
+          },
+          {
+            "name": "ts",
+            "type": "TIMESTAMP"
+          },
+          {
+            "name": "note",
+            "type": "VARCHAR"
+          },
+          {
+            "name": "s",
+            "type": "STRING"
+          }
+        ],
+        "timestamp": 1,
+        "dataset": [
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            null,
+            "null"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "",
+            "empty"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "a",
+            "winner"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "z",
+            "short"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "zz",
+            "long"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "é",
+            "unicode"
+          ],
+          [
+            2,
+            "1970-01-01T00:00:00.000000Z",
+            "z",
+            "two"
+          ]
+        ],
+        "count": 7
+      }
+    },
+    {
+      "sql": "insert into ties_text values (1,'1970-01-01','b','new'),(1,'1970-01-01','a','updated'),(1,'1970-01-01',null,'updated null'),(-1,'1970-01-01','long unicode 🎵','new key')",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "select * from ties_text",
+      "response": {
+        "query": "select * from ties_text",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INT"
+          },
+          {
+            "name": "ts",
+            "type": "TIMESTAMP"
+          },
+          {
+            "name": "note",
+            "type": "VARCHAR"
+          },
+          {
+            "name": "s",
+            "type": "STRING"
+          }
+        ],
+        "timestamp": 1,
+        "dataset": [
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            null,
+            "updated null"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "",
+            "empty"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "a",
+            "updated"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "z",
+            "short"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "zz",
+            "long"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "é",
+            "unicode"
+          ],
+          [
+            2,
+            "1970-01-01T00:00:00.000000Z",
+            "z",
+            "two"
+          ],
+          [
+            -1,
+            "1970-01-01T00:00:00.000000Z",
+            "long unicode 🎵",
+            "new key"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "b",
+            "new"
+          ]
+        ],
+        "count": 9
+      }
+    },
+    {
+      "sql": "create table ties_string (id long,ts timestamp,note string,s varchar) timestamp(ts) partition by day wal dedup upsert keys(ts,id,note)",
+      "response": {
+        "ddl": "OK"
+      }
+    },
+    {
+      "sql": "insert into ties_string values (2,'1970-01-01','z','two'),(1,'1970-01-01','zz','long'),(1,'1970-01-01','a','first'),(1,'1970-01-01',null,'null'),(1,'1970-01-01','','empty'),(1,'1970-01-01','é','unicode'),(1,'1970-01-01','Ā','utf16'),(1,'1970-01-01','z','short'),(1,'1970-01-01','a','winner'),(null,'1970-01-01','z','id null')",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "select * from ties_string",
+      "response": {
+        "query": "select * from ties_string",
+        "columns": [
+          {
+            "name": "id",
+            "type": "LONG"
+          },
+          {
+            "name": "ts",
+            "type": "TIMESTAMP"
+          },
+          {
+            "name": "note",
+            "type": "STRING"
+          },
+          {
+            "name": "s",
+            "type": "VARCHAR"
+          }
+        ],
+        "timestamp": 1,
+        "dataset": [
+          [
+            null,
+            "1970-01-01T00:00:00.000000Z",
+            "z",
+            "id null"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            null,
+            "null"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "",
+            "empty"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "Ā",
+            "utf16"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "a",
+            "winner"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "z",
+            "short"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "é",
+            "unicode"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "zz",
+            "long"
+          ],
+          [
+            2,
+            "1970-01-01T00:00:00.000000Z",
+            "z",
+            "two"
+          ]
+        ],
+        "count": 9
+      }
+    }
+  ]
+}

@@ -35,6 +35,13 @@ pub fn open_table(data_dir: &Path, table_name: &str) -> Result<Table, Error> {
     crate::writer::recover_database_rewrite(data_dir)?;
     crate::writer::recover_table_rewrite(data_dir, table_name)?;
     let table_dir = locate_table(&StdFs, data_dir, table_name)?;
+    if table_dir
+        .join(crate::writer::wal::DIR)
+        .try_exists()
+        .map_err(|e| Error::new(format!("cannot inspect WAL: {e}")))?
+    {
+        return crate::writer::wal::read_table(data_dir, table_name, &table_dir);
+    }
     if let Some(table) = crate::writer::recover_pending_append(data_dir, table_name, &table_dir)? {
         return Ok(table);
     }
@@ -46,6 +53,26 @@ pub fn open_table_with<F: FileSystem>(
     data_dir: &Path,
     table_name: &str,
 ) -> Result<Table, Error> {
+    read_physical(fs, data_dir, table_name, false)
+}
+
+pub(crate) fn read_physical<F: FileSystem>(
+    fs: &F,
+    data_dir: &Path,
+    table_name: &str,
+    wal: bool,
+) -> Result<Table, Error> {
+    read_physical_selected(fs, data_dir, table_name, wal, None)
+}
+
+/// Read a single partition when a private WAL checkpoint only needs its rows.
+pub(crate) fn read_physical_selected<F: FileSystem>(
+    fs: &F,
+    data_dir: &Path,
+    table_name: &str,
+    wal: bool,
+    selected: Option<i64>,
+) -> Result<Table, Error> {
     if table_name.is_empty() || table_name.contains(['/', '\\']) || table_name.starts_with('.') {
         return Err(Error::new(format!("invalid table name `{table_name}`")));
     }
@@ -53,6 +80,9 @@ pub fn open_table_with<F: FileSystem>(
     let meta_bytes = fs.read(&table_dir.join("_meta"))?;
     let txn_bytes = fs.read(&table_dir.join("_txn"))?;
     let meta = parse_meta(&meta_bytes)?;
+    if meta.wal_enabled != wal {
+        return Err(Error::new("missing or inconsistent private WAL"));
+    }
     let txn = parse_txn(&txn_bytes)?;
     let symbol_columns = meta
         .columns
@@ -76,7 +106,14 @@ pub fn open_table_with<F: FileSystem>(
         }
     }
     let mut columns = meta.columns.iter().map(|_| Vec::new()).collect::<Vec<_>>();
-    for partition in &partitions {
+    for (index, partition) in partitions.iter().enumerate() {
+        if selected.is_some_and(|timestamp| {
+            txn.partitions
+                .get(index)
+                .is_none_or(|p| p.timestamp != timestamp)
+        }) {
+            continue;
+        }
         let partition_dir = table_dir.join(&partition.dir);
         if !fs.is_dir(&partition_dir) {
             return Err(Error::new(format!(
@@ -184,7 +221,10 @@ fn partition_slices(meta: &TableMeta, txn: &TxnHeader) -> Result<Vec<PartitionSl
     Ok(slices)
 }
 
-fn partition_dir(meta: &TableMeta, partition: &PartitionRecord) -> Result<String, Error> {
+pub(crate) fn partition_dir(
+    meta: &TableMeta,
+    partition: &PartitionRecord,
+) -> Result<String, Error> {
     let mut dir = partition_dir_name(meta.partition_by, partition.timestamp).ok_or_else(|| {
         Error::new(format!(
             "_txn: partition timestamp {} is outside the {} calendar",
@@ -346,6 +386,34 @@ mod tests {
         assert_eq!(day[1], Scalar::Null);
         assert_eq!(day[2], Scalar::Date(0));
         assert_eq!(day[3], Scalar::Date(1_592_224_200_000));
+    }
+
+    #[test]
+    fn reads_original_week_partitions_across_iso_year() {
+        let root = fixture_root().with_file_name("h3");
+        let table = open_table(&root, "week_probe").unwrap();
+        assert_eq!(table.meta.partition_by, PARTITION_BY_WEEK);
+        assert_eq!(table.txn.fixed_row_count, 2);
+        assert_eq!(table.txn.transient_row_count, 1);
+        let dirs: Vec<_> = table
+            .txn
+            .partitions
+            .iter()
+            .map(|part| partition_dir(&table.meta, part).unwrap())
+            .collect();
+        assert_eq!(dirs, ["2020-W53", "2021-W01"]);
+        assert_eq!(
+            table.columns[0],
+            [Scalar::Int(1), Scalar::Int(2), Scalar::Int(3)]
+        );
+        assert_eq!(
+            table.columns[1],
+            [
+                Scalar::Timestamp(1_609_459_199_000_000),
+                Scalar::Timestamp(1_609_718_399_000_000),
+                Scalar::Timestamp(1_609_718_400_000_000),
+            ]
+        );
     }
 
     #[test]

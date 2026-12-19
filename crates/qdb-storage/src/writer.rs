@@ -6,6 +6,7 @@
 //! holds the original blocks and file lengths until the new _txn is durable.
 
 mod undo;
+pub mod wal;
 use crate::meta::ColumnMeta;
 use crate::table::{locate_table, open_table_with};
 use crate::txn::PartitionRecord;
@@ -106,14 +107,16 @@ pub fn append_fixed_row(data_dir: &Path, table_name: &str, values: &[Scalar]) ->
     append_fixed_row_with_hook(data_dir, table_name, values, |_| Ok(()))
 }
 
-/// Rebuilds a non-WAL, unpartitioned table from its committed rows and atomically publishes
-/// the replacement directory. All staged data remains in QuestDB's native table format.
+/// Publishes a replacement event for WAL or rebuilds an unpartitioned non-WAL table.
 pub fn replace_table_rows(
     data_dir: &Path,
     table_name: &str,
     rows: &[Vec<Scalar>],
 ) -> Result<(), Error> {
     let table = open_table(data_dir, table_name)?;
+    if table.meta.wal_enabled {
+        return wal::replace(data_dir, table_name, rows);
+    }
     let definitions = table
         .meta
         .columns
@@ -243,10 +246,8 @@ pub fn drop_table(data_dir: &Path, table_name: &str) -> Result<(), Error> {
     recover_database_rewrite(data_dir)?;
     recover_table_rewrite(data_dir, table_name)?;
     let table = open_table(data_dir, table_name)?;
-    if table.meta.partition_by != PARTITION_BY_NONE || table.meta.wal_enabled {
-        return Err(Error::new(
-            "DROP TABLE currently requires a non-WAL PARTITION BY NONE table",
-        ));
+    if table.meta.partition_by != PARTITION_BY_NONE && !table.meta.wal_enabled {
+        return Err(Error::new("DROP TABLE currently requires a non-WAL PARTITION BY NONE table or a private WAL table"));
     }
     let table_dir = locate_table(&StdFs, data_dir, table_name)?;
     let parent = table_dir
@@ -445,7 +446,7 @@ fn append_fixed_row_with_hook(
         .columns
         .iter()
         .zip(values)
-        .map(|(column, value)| encode_fixed_value(&table, column, value))
+        .map(|(column, value)| encode_fixed_value(&table.symbol_maps, column, value))
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut plan = AppendPlan::default();
@@ -912,13 +913,8 @@ fn append_varchar_column(
     plan: &mut AppendPlan,
 ) -> Result<(), Error> {
     const AUX_WIDTH: usize = 16;
-    const FLAG_ASCII: u32 = 2;
     const FLAG_INLINED: u32 = 1;
     const FLAG_NULL: u32 = 4;
-    const MAX_INLINE: usize = 9;
-    const MAX_LENGTH: usize = 1 << 28;
-    const MAX_DATA_OFFSET: usize = 1 << 48;
-
     let index_path = table_dir
         .join(partition_dir)
         .join(format!("{}.i", column.name));
@@ -960,6 +956,31 @@ fn append_varchar_column(
             .checked_add(previous_size)
             .ok_or_else(|| Error::new("VARCHAR previous data end overflow"))?
     };
+    let (aux, payload) = encode_varchar(column, value, data_offset)?;
+    if !payload.is_empty() {
+        plan.push(data_path, data_offset, &payload, AppendStage::ColumnData);
+    }
+
+    let row_at = row
+        .checked_mul(AUX_WIDTH)
+        .ok_or_else(|| Error::new("VARCHAR auxiliary row position overflow"))?;
+    plan.push(&index_path, row_at, &aux, AppendStage::ColumnIndex);
+    Ok(())
+}
+
+fn encode_varchar(
+    column: &ColumnMeta,
+    value: &Scalar,
+    data_offset: usize,
+) -> Result<([u8; 16], Vec<u8>), Error> {
+    const AUX_WIDTH: usize = 16;
+    const FLAG_ASCII: u32 = 2;
+    const FLAG_INLINED: u32 = 1;
+    const FLAG_NULL: u32 = 4;
+    const MAX_INLINE: usize = 9;
+    const MAX_LENGTH: usize = 1 << 28;
+    const MAX_DATA_OFFSET: usize = 1 << 48;
+
     if data_offset >= MAX_DATA_OFFSET {
         return Err(Error::new(
             "VARCHAR data column exceeds the 48-bit offset limit",
@@ -1008,15 +1029,7 @@ fn append_varchar_column(
     let offset = u64::try_from(data_offset)
         .map_err(|_| Error::new("VARCHAR data offset does not fit u64"))?;
     aux[10..16].copy_from_slice(&offset.to_le_bytes()[..6]);
-    if !payload.is_empty() {
-        plan.push(data_path, data_offset, &payload, AppendStage::ColumnData);
-    }
-
-    let row_at = row
-        .checked_mul(AUX_WIDTH)
-        .ok_or_else(|| Error::new("VARCHAR auxiliary row position overflow"))?;
-    plan.push(&index_path, row_at, &aux, AppendStage::ColumnIndex);
-    Ok(())
+    Ok((aux, payload))
 }
 
 fn append_string_column(
@@ -1778,7 +1791,7 @@ fn put_i64(bytes: &mut [u8], offset: usize, value: i64) {
 }
 
 fn encode_fixed_value(
-    table: &Table,
+    symbol_maps: &[Vec<String>],
     column: &ColumnMeta,
     value: &Scalar,
 ) -> Result<Vec<u8>, Error> {
@@ -1805,8 +1818,7 @@ fn encode_fixed_value(
             let symbol_index = column
                 .symbol_index
                 .ok_or_else(|| Error::new("SYMBOL column has no map index"))?;
-            let map = table
-                .symbol_maps
+            let map = symbol_maps
                 .get(symbol_index)
                 .ok_or_else(|| Error::new("SYMBOL column map is missing"))?;
             let key = map

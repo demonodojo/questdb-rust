@@ -3567,6 +3567,17 @@ pub fn parse_query(sql: &str) -> Result<Query, Error> {
             Some(long_sequence_count(&args)?),
             None,
         )
+    } else if parser.starts_named_call("wal_tables") {
+        parser.ident()?;
+        parser.skip();
+        if !parser.eat(b'(') {
+            return Err(Error::new("expected wal_tables()"));
+        }
+        parser.skip();
+        if !parser.eat(b')') {
+            return Err(Error::new("wal_tables() takes no arguments"));
+        }
+        (String::from("wal_tables()"), None, None)
     } else if parser.starts_named_call("generate_series") {
         let (_, args) = parser.parse_generate_series_call()?;
         (

@@ -1,4 +1,4 @@
-//! Creation of empty, non-WAL QuestDB 10.1.0 tables.
+//! Creation of native tables and private WAL tables.
 //!
 //! Supports `PARTITION BY NONE`, `HOUR`, `DAY`, `WEEK`, `MONTH` and `YEAR`. A partitioned
 //! table starts with no partition directory or partition record, matching QuestDB.
@@ -70,6 +70,47 @@ pub fn create_table_with_rows(
     partition_by: i32,
     rows: &[Vec<Scalar>],
 ) -> Result<(), Error> {
+    create_with_mode(
+        data_dir,
+        table_name,
+        columns,
+        timestamp_index,
+        partition_by,
+        None,
+        rows,
+    )
+}
+
+/// Creates a partitioned table with this port's private WAL. An empty key list disables deduplication.
+pub fn create_wal_table(
+    data_dir: &Path,
+    table_name: &str,
+    columns: &[ColumnDefinition],
+    timestamp_index: i32,
+    partition_by: i32,
+    keys: &[usize],
+    rows: &[Vec<Scalar>],
+) -> Result<(), Error> {
+    create_with_mode(
+        data_dir,
+        table_name,
+        columns,
+        timestamp_index,
+        partition_by,
+        Some(keys),
+        rows,
+    )
+}
+
+fn create_with_mode(
+    data_dir: &Path,
+    table_name: &str,
+    columns: &[ColumnDefinition],
+    timestamp_index: i32,
+    partition_by: i32,
+    wal: Option<&[usize]>,
+    rows: &[Vec<Scalar>],
+) -> Result<(), Error> {
     validate_name(table_name, "table")?;
     validate_columns(columns)?;
     let db_dir = data_dir.join("db");
@@ -127,8 +168,15 @@ pub fn create_table_with_rows(
         partition_by,
     )
     .and_then(|()| {
-        for row in rows {
-            crate::writer::append_fixed_row(&temporary, table_name, row)?;
+        if let Some(keys) = wal {
+            crate::writer::wal::initialize(&staged_table, nonce, keys)?;
+            if !rows.is_empty() {
+                crate::writer::wal::append_wal_rows(&temporary, table_name, rows)?;
+            }
+        } else {
+            for row in rows {
+                crate::writer::append_fixed_row(&temporary, table_name, row)?;
+            }
         }
         sync_directory(&staged_table)
     })

@@ -3407,6 +3407,29 @@ El primer `tools/check.sh` aislado encontró 31 fallos al abrir sockets locales 
 
 Alcance de las pruebas de fallo de energía: daños simulados en bloques de 4096 bytes y pérdida del rename anterior a la barrera, además de SIGKILL real. No se desconectó el dispositivo físico. Se presupone que el sistema de archivos respeta fsync y rename atómico. La recuperación idempotente no evita duplicados si el cliente reenvía una escritura ya confirmada. Se mantiene el alcance no-WAL, sin paridad completa PostgreSQL ni compatibilidad general de escritura QuestDB.
 
+## Tarea cerrada el 2026-12-15
+
+La fixture `tests/fixtures/h3` verifica apertura cruzada de una tabla WEEK con QuestDB 10.1.0, incluidos directorios ISO, recuentos y timestamps. WAL se inició más adelante y su plan y alcance están en la sección del 2026-12-15.
+
+
+## 2026-12-15 — WAL privado del port, primer corte
+
+`docs/wal.md` documenta fases, barreras y criterios. `CREATE TABLE ... TIMESTAMP(ts) PARTITION BY unit WAL` escribe eventos tipados y checksum en `.qdb-rust-wal`; sincroniza el evento antes de publicar el número confirmado. `open_table` combina el checkpoint con eventos pendientes, ordena O3 y conserva el orden de llegada en timestamps empatados. DEDUP conserva la última fila para claves compuestas. Un worker aplica lotes, sincroniza columnas y directorios, publica `_txn` y después limpia segmentos. `wal-apply --data-dir DIR` permite forzar el drenado y `wal_tables()` expone el estado de la cola.
+
+El corte integra CREATE, CTAS, INSERT, UPDATE, DELETE y TRUNCATE mediante eventos de reemplazo, transacciones PostgreSQL y merge de lotes concurrentes compatibles, además de ILP/TCP y recuperación de arranque. La suite completa `TMPDIR="$PWD/target" tools/check.sh` pasó el 2026-12-15 con formato, Clippy, 228 pruebas del servidor, 5 de reinicio, 2 HTTP/ILP, 422 SQL, 36 storage, 5 types y 1 plataforma. Pasaron también las pruebas focalizadas WAL con 20 puntos SIGKILL, corrupción, concurrencia, O3 y deduplicación.
+
+El formato es privado y no es compatible con el WAL binario QuestDB. Se rechazan WAL ajenos. El alcance admite tablas particionadas y los tipos codificables. Quedan fuera DDL en tablas WAL, dedup `ON CONFLICT`, aplicación incremental de particiones y límites de memoria para cargas grandes.
+
+## 2026-12-19 — Checkpoint WAL incremental y deduplicación diferencial
+
+La comprobación inicial `tools/check.sh` falló en Clippy por `needless_range_loop` en la secuencia de reemplazos DEDUP del árbol de trabajo ya modificado. El oráculo vivo, cuyo jar y fuente coinciden con el commit fijado, mostró que la última versión de una clave mantiene el slot de la primera, mientras las claves nuevas de un lote se ordenan dentro del timestamp. Se corrigió el orden para claves adicionales INT, LONG, STRING y VARCHAR. Los comparadores de texto reproducen longitud seguida de bytes de almacenamiento (UTF-8 o UTF-16 LE). Las capturas `tests/fixtures/wal/timestamp_ties_oracle.json` y `tests/fixtures/wal/composite_text_keys_oracle.json` conservan SQL, tipos, filas y recuentos, incluyendo claves negativas, NULL, vacío, Unicode y reemplazos. Las pruebas comparan las filas antes y después de aplicar cada lote.
+
+El checkpoint indexa los segmentos pendientes por partición y reconstruye una sola partición cada vez; las intactas conservan su directorio. La escritura usa un directorio con sufijo de secuencia y conserva el checkpoint anterior hasta persistir el nuevo `_txn`. Antes se sobreescribían columnas referenciadas por el checkpoint anterior, por lo que un SIGKILL durante una escritura O3 podía volver a aplicar el evento contra datos alterados. El ensayo ahora comienza por modificar la partición previamente publicada y restaura la imagen del `_txn` anterior cuando se pierde el último rename. El replay tras reemplazos y vaciados se coteja con la lectura completa antes de aplicar. El mapa DEDUP mantiene solamente las claves del timestamp en curso.
+
+La aplicación ya no necesita materializar las filas de toda la tabla. Su memoria de datos depende de la mayor partición afectada, sus filas pendientes y del mayor segmento, además de los metadatos y el índice de segmentos por partición. Un segmento que cruza varias particiones se vuelve a decodificar por partición. La lectura SQL sigue cargando todas las filas; falta presupuesto absoluto de memoria y procesamiento en bloques de particiones y segmentos grandes.
+
+Pasaron las ocho pruebas focalizadas `cargo test -p qdb-storage writer::wal::tests -- --test-threads=1`, incluida la recuperación en 20 puntos SIGKILL; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all -- --check`; y `git diff --check`. `TMPDIR="$PWD/target/oracle-tmp" tools/run_differential.sh` cotejó 5654 consultas con capturas previas; el bloque general vivo no se ejecutó. Los nuevos cotejos de WAL vivo se hicieron por separado. La ejecución final de `TMPDIR="$PWD/target" tools/check.sh` pasó formato, Clippy y 705 pruebas: 228 del servidor, 2 HTTP/ILP, 2 CLI/fixture, 5 de reinicio, 422 SQL, 40 storage, 5 types y 1 plataforma. La repetición final del runner diferencial también pasó las 5654 consultas capturadas, con el bloque general vivo sin ejecutar.
+
 ## Próxima tarea
 
-Contrastar en una copia aislada de una tabla WEEK de QuestDB 10.1.0 la lectura nativa al cambiar de semana ISO y comparar directorios, recuentos y timestamps. Mantener el foco no-WAL.
+Implementar un presupuesto explícito de memoria para el replay WAL (lectura de segmentos y aplicación de particiones grandes por bloques) y purga acotada. Cotejar el orden cuando el oráculo agrupa varios lotes antes de aplicar y claves DEDUP adicionales. Después ampliar columnas y pruebas cruzadas BYPASS WAL.

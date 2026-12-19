@@ -1,0 +1,343 @@
+{
+  "version": "10.1.0",
+  "commit": "e11c837f8a169b533540bd6fa57ef3d520b68ad9",
+  "cases": [
+    {
+      "sql": "create table capture_plain (id int, ts timestamp, note varchar) timestamp(ts) partition by day wal",
+      "response": {
+        "ddl": "OK"
+      }
+    },
+    {
+      "sql": "insert into capture_plain values (1,'1970-01-01','first'),(2,'1970-01-01','second'),(1,'1970-01-01','winner')",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "select * from capture_plain",
+      "response": {
+        "query": "select * from capture_plain",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INT"
+          },
+          {
+            "name": "ts",
+            "type": "TIMESTAMP"
+          },
+          {
+            "name": "note",
+            "type": "VARCHAR"
+          }
+        ],
+        "timestamp": 1,
+        "dataset": [
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "first"
+          ],
+          [
+            2,
+            "1970-01-01T00:00:00.000000Z",
+            "second"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "winner"
+          ]
+        ],
+        "count": 3
+      }
+    },
+    {
+      "sql": "insert into capture_plain values (8,'1970-01-01','a'),(7,'1970-01-01','b'),(1,'1970-01-01','updated')",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "select * from capture_plain",
+      "response": {
+        "query": "select * from capture_plain",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INT"
+          },
+          {
+            "name": "ts",
+            "type": "TIMESTAMP"
+          },
+          {
+            "name": "note",
+            "type": "VARCHAR"
+          }
+        ],
+        "timestamp": 1,
+        "dataset": [
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "first"
+          ],
+          [
+            2,
+            "1970-01-01T00:00:00.000000Z",
+            "second"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "winner"
+          ],
+          [
+            8,
+            "1970-01-01T00:00:00.000000Z",
+            "a"
+          ],
+          [
+            7,
+            "1970-01-01T00:00:00.000000Z",
+            "b"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "updated"
+          ]
+        ],
+        "count": 6
+      }
+    },
+    {
+      "sql": "insert into capture_plain values (0,'1970-01-01','zero'),(-1,'1970-01-01','negative')",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "select * from capture_plain",
+      "response": {
+        "query": "select * from capture_plain",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INT"
+          },
+          {
+            "name": "ts",
+            "type": "TIMESTAMP"
+          },
+          {
+            "name": "note",
+            "type": "VARCHAR"
+          }
+        ],
+        "timestamp": 1,
+        "dataset": [
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "first"
+          ],
+          [
+            2,
+            "1970-01-01T00:00:00.000000Z",
+            "second"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "winner"
+          ],
+          [
+            8,
+            "1970-01-01T00:00:00.000000Z",
+            "a"
+          ],
+          [
+            7,
+            "1970-01-01T00:00:00.000000Z",
+            "b"
+          ],
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "updated"
+          ],
+          [
+            0,
+            "1970-01-01T00:00:00.000000Z",
+            "zero"
+          ],
+          [
+            -1,
+            "1970-01-01T00:00:00.000000Z",
+            "negative"
+          ]
+        ],
+        "count": 8
+      }
+    },
+    {
+      "sql": "create table capture_dedup (id int, ts timestamp, note varchar) timestamp(ts) partition by day wal dedup upsert keys(ts,id)",
+      "response": {
+        "ddl": "OK"
+      }
+    },
+    {
+      "sql": "insert into capture_dedup values (1,'1970-01-01','first'),(2,'1970-01-01','second'),(1,'1970-01-01','winner')",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "select * from capture_dedup",
+      "response": {
+        "query": "select * from capture_dedup",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INT"
+          },
+          {
+            "name": "ts",
+            "type": "TIMESTAMP"
+          },
+          {
+            "name": "note",
+            "type": "VARCHAR"
+          }
+        ],
+        "timestamp": 1,
+        "dataset": [
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "winner"
+          ],
+          [
+            2,
+            "1970-01-01T00:00:00.000000Z",
+            "second"
+          ]
+        ],
+        "count": 2
+      }
+    },
+    {
+      "sql": "insert into capture_dedup values (8,'1970-01-01','a'),(7,'1970-01-01','b'),(1,'1970-01-01','updated')",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "select * from capture_dedup",
+      "response": {
+        "query": "select * from capture_dedup",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INT"
+          },
+          {
+            "name": "ts",
+            "type": "TIMESTAMP"
+          },
+          {
+            "name": "note",
+            "type": "VARCHAR"
+          }
+        ],
+        "timestamp": 1,
+        "dataset": [
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "updated"
+          ],
+          [
+            2,
+            "1970-01-01T00:00:00.000000Z",
+            "second"
+          ],
+          [
+            7,
+            "1970-01-01T00:00:00.000000Z",
+            "b"
+          ],
+          [
+            8,
+            "1970-01-01T00:00:00.000000Z",
+            "a"
+          ]
+        ],
+        "count": 4
+      }
+    },
+    {
+      "sql": "insert into capture_dedup values (0,'1970-01-01','zero'),(-1,'1970-01-01','negative')",
+      "response": {
+        "dml": "OK"
+      }
+    },
+    {
+      "sql": "select * from capture_dedup",
+      "response": {
+        "query": "select * from capture_dedup",
+        "columns": [
+          {
+            "name": "id",
+            "type": "INT"
+          },
+          {
+            "name": "ts",
+            "type": "TIMESTAMP"
+          },
+          {
+            "name": "note",
+            "type": "VARCHAR"
+          }
+        ],
+        "timestamp": 1,
+        "dataset": [
+          [
+            1,
+            "1970-01-01T00:00:00.000000Z",
+            "updated"
+          ],
+          [
+            2,
+            "1970-01-01T00:00:00.000000Z",
+            "second"
+          ],
+          [
+            7,
+            "1970-01-01T00:00:00.000000Z",
+            "b"
+          ],
+          [
+            8,
+            "1970-01-01T00:00:00.000000Z",
+            "a"
+          ],
+          [
+            -1,
+            "1970-01-01T00:00:00.000000Z",
+            "negative"
+          ],
+          [
+            0,
+            "1970-01-01T00:00:00.000000Z",
+            "zero"
+          ]
+        ],
+        "count": 6
+      }
+    }
+  ]
+}

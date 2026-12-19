@@ -70,9 +70,10 @@ pub fn parse_meta(bytes: &[u8]) -> Result<TableMeta, Error> {
         return Err(Error::new("_meta: file is shorter than the header"));
     }
     let wal_enabled = bytes[META_OFFSET_WAL_ENABLED] != 0;
-    if wal_enabled {
+    let private_wal = bytes.get(64..72) == Some(b"QRWAL001");
+    if wal_enabled != private_wal || bytes[META_OFFSET_WAL_ENABLED] > 1 {
         return Err(Error::new(
-            "WAL tables are not supported by this reader; column data may still sit in wal segments",
+            "foreign or invalid WAL metadata is not supported",
         ));
     }
 
